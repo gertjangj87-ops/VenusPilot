@@ -82,6 +82,8 @@ class ScenarioSpec:
     # Optional heatwave midday airco load (+W during 12:00-17:00 on [start_day, end_day] inclusive, 0-indexed)
     airco_heatwave_days: tuple[int, int] | None = None
     airco_power_w: float = 900.0
+    # 1-indexed representative day captured in the report's sample day trace
+    trace_day: int = 12
 
 
 @dataclass
@@ -345,6 +347,7 @@ class ScenarioResult:
     final_measured_rte: float
     rte_updates: int
     airco_adapt_day: int | None = None
+    trace_day: int = 12
     # Sanity checks
     anomalies: list[str] = field(default_factory=list)
     sample_day_trace: list[dict[str, Any]] = field(default_factory=list)
@@ -418,8 +421,8 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
     daily_dis_vp = 0.0
     daily_savings_series: list[float] = []
     sample_day_trace: list[dict[str, Any]] = []
-    # Capture a representative middle day (day 12, 0-indexed=11) for inspection in the report
-    trace_day_idx = min(11, max(0, days - 1))
+    # Capture the scenario's configured representative day (1-indexed -> 0-indexed)
+    trace_day_idx = min(max(0, spec.trace_day - 1), max(0, days - 1))
 
     for i in range(n_sim):
         slot = world.slots[i]
@@ -705,6 +708,7 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
         final_measured_rte=final_cal.measured_rte,
         rte_updates=rte_updates,
         airco_adapt_day=airco_adapt_day,
+        trace_day=trace_day_idx + 1,
         anomalies=anomalies,
         sample_day_trace=sample_day_trace,
         daily_savings_series=daily_savings_series,
@@ -851,6 +855,7 @@ def default_scenarios() -> list[ScenarioSpec]:
             true_base_load_w=420.0,
             initial_days_since_balance=14.0,
             init_soc_pct=12.0,
+            trace_day=1,
         ),
         ScenarioSpec(
             key="zomer_airco",
@@ -877,6 +882,7 @@ def default_scenarios() -> list[ScenarioSpec]:
             true_base_load_w=340.0,
             airco_heatwave_days=(20, 29),
             airco_power_w=900.0,
+            trace_day=26,
         ),
     ]
 
@@ -1018,8 +1024,8 @@ def render_markdown_report(results: list[ScenarioResult]) -> str:
         if r.missed_high_price_pv_mask_kwh >= 1.0:
             lines.append(
                 f"- **PV-maskering op avond-/dagpieken:** `{r.missed_high_price_pv_mask_kwh:.1f} kWh` aan werkelijke "
-                f"netafname bleef ongedekt in `NEUTRAAL` (bij `SoC > 30%`) omdat de verwachte PV boven de vlakke P25 "
-                f"`base_load_w` lag (waardoor de LP `net_load = 0` zag)."
+                f"netafname bleef ongedekt in `NEUTRAAL` (bij `SoC > 30%`) omdat de verwachte PV boven het "
+                f"5-dagdelenprofiel `load_profile_w` lag (waardoor de LP `net_load = 0` zag)."
             )
         if r.anomalies:
             lines.append(f"- **Geconstateerde aandachtspunten:** {'; '.join(r.anomalies)}")
@@ -1029,7 +1035,7 @@ def render_markdown_report(results: list[ScenarioResult]) -> str:
 
         # Compact 24-hour trace of representative day (every 2 hours to keep table crisp)
         lines.append("<details>")
-        lines.append(f"<summary>Voorbeelddag (dag 12, om de 2 uur) — klik om uit te klappen</summary>")
+        lines.append(f"<summary>Voorbeelddag (dag {r.trace_day}, om de 2 uur) — klik om uit te klappen</summary>")
         lines.append("")
         lines.append("| Tijd | Inkoop | Terugl. | PV (W) | Huis+EV (W) | Modus | Accu (W) | SoC | Reden |")
         lines.append("| :---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | :--- |")

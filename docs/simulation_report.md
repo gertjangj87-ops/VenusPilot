@@ -120,7 +120,7 @@ Wisselvallig voorjaar met 12 EV-laadsessies van 7,4 kW (2–3 uur, vaak rond 18:
 - **Financieel (30d):** Energierekening zonder accu `€ 116.78` → Domme zelfconsumptie netto `€ 15.49` (`107.8 kWh` ontladen) → **VenusPilot netto `€ 17.41`** (`109.8 kWh` ontladen, verschil **`+1.92 €`**).
 - **EV-bescherming:** Domme zelfconsumptie pompte `21.62 kWh` uit de thuisaccu in de auto tijdens EV-sessies; VenusPilot blokkeerde dit volledig via `EV-PAUZE` (`0.00 kWh` ontladen tijdens EV).
 - **Schakelen & 13:15 horizon-sprong:** `6.0` moduswissels/dag (`179` totaal, waarvan `70` bij een prijsverschil `< € 0,015/kWh`); van de `30` dagelijkse 13:15-sprongen leidde `0` keer direct tot een moduswissel op dat kwartier.
-- **PV-maskering op avond-/dagpieken:** `1.1 kWh` aan werkelijke netafname bleef ongedekt in `NEUTRAAL` (bij `SoC > 30%`) omdat de verwachte PV boven de vlakke P25 `base_load_w` lag (waardoor de LP `net_load = 0` zag).
+- **PV-maskering op avond-/dagpieken:** `1.1 kWh` aan werkelijke netafname bleef ongedekt in `NEUTRAAL` (bij `SoC > 30%`) omdat de verwachte PV boven het 5-dagdelenprofiel `load_profile_w` lag (waardoor de LP `net_load = 0` zag).
 - **Sanity checks:** Geen anomalieën (geen ontladen tijdens EV, laadprijs < ontlaadprijs).
 
 <details>
@@ -149,7 +149,7 @@ Wisselvallig voorjaar met 12 EV-laadsessies van 7,4 kW (2–3 uur, vaak rond 18:
 
 - **Financieel (30d):** Energierekening zonder accu `€ 70.09` → Domme zelfconsumptie netto `€ 3.22` (`64.7 kWh` ontladen) → **VenusPilot netto `€ 2.75`** (`65.1 kWh` ontladen, verschil **`-0.47 €`**).
 - **Schakelen & 13:15 horizon-sprong:** `2.7` moduswissels/dag (`82` totaal, waarvan `78` bij een prijsverschil `< € 0,015/kWh`); van de `30` dagelijkse 13:15-sprongen leidde `2` keer direct tot een moduswissel op dat kwartier.
-- **PV-maskering op avond-/dagpieken:** `3.1 kWh` aan werkelijke netafname bleef ongedekt in `NEUTRAAL` (bij `SoC > 30%`) omdat de verwachte PV boven de vlakke P25 `base_load_w` lag (waardoor de LP `net_load = 0` zag).
+- **PV-maskering op avond-/dagpieken:** `3.1 kWh` aan werkelijke netafname bleef ongedekt in `NEUTRAAL` (bij `SoC > 30%`) omdat de verwachte PV boven het 5-dagdelenprofiel `load_profile_w` lag (waardoor de LP `net_load = 0` zag).
 - **Sanity checks:** Geen anomalieën (geen ontladen tijdens EV, laadprijs < ontlaadprijs).
 
 <details>
@@ -210,22 +210,22 @@ Start op dag 14 zonder 100%-balancering bij 12% SoC met donkere decemberdagen en
 - **Sanity checks:** Geen anomalieën (geen ontladen tijdens EV, laadprijs < ontlaadprijs).
 
 <details>
-<summary>Voorbeelddag (dag 12, om de 2 uur) — klik om uit te klappen</summary>
+<summary>Voorbeelddag (dag 1, om de 2 uur) — klik om uit te klappen</summary>
 
 | Tijd | Inkoop | Terugl. | PV (W) | Huis+EV (W) | Modus | Accu (W) | SoC | Reden |
 | :---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | :--- |
-| 00:00 | € 0.205 | € 0.085 | 0 | 442 | `LADEN` | +800 | 36% | Goedkoop netladen (€ 0.20) voor piek (€ 0.50) |
-| 02:00 | € 0.216 | € 0.094 | 0 | 336 | `NEUTRAAL` | +0 | 43% | Hold — accu bewaren voor duurdere uren (€ 0.50) |
-| 04:00 | € 0.220 | € 0.097 | 0 | 339 | `NEUTRAAL` | +0 | 61% | Hold — accu bewaren voor duurdere uren (€ 0.50) |
-| 06:00 | € 0.273 | € 0.141 | 0 | 391 | `NEUTRAAL` | +0 | 67% | Hold — accu bewaren voor duurdere uren (€ 0.50) |
-| 08:00 | € 0.479 | € 0.311 | 0 | 626 | `ONTLADEN` | -626 | 52% | Zelfconsumptie — duur kwartier (€ 0.48/kWh) |
-| 10:00 | € 0.297 | € 0.161 | 42 | 365 | `NEUTRAAL` | +0 | 36% | Hold — accu bewaren voor duurdere uren (€ 0.50) |
-| 12:00 | € 0.199 | € 0.080 | 118 | 349 | `LADEN` | +800 | 39% | Goedkoop netladen (€ 0.20) voor piek (€ 0.50) |
-| 14:00 | € 0.219 | € 0.096 | 78 | 416 | `NEUTRAAL` | +0 | 60% | Hold — accu bewaren voor duurdere uren (€ 0.51) |
-| 16:00 | € 0.267 | € 0.136 | 11 | 1762 | `NEUTRAAL` | +0 | 64% | Hold — accu bewaren voor duurdere uren (€ 0.51) |
-| 18:00 | € 0.463 | € 0.298 | 0 | 1029 | `ONTLADEN` | -800 | 50% | Zelfconsumptie — duur kwartier (€ 0.46/kWh) |
-| 20:00 | € 0.416 | € 0.259 | 0 | 673 | `ONTLADEN` | -673 | 21% | Zelfconsumptie — duur kwartier (€ 0.42/kWh) |
-| 22:00 | € 0.253 | € 0.125 | 0 | 1684 | `NEUTRAAL` | +0 | 14% | Hold — accu bewaren voor duurdere uren (€ 0.51) |
+| 00:00 | € 0.201 | € 0.082 | 0 | 444 | `LADEN` | +800 | 15% | 100%-balancering actief (€ 0.20/kWh) |
+| 02:00 | € 0.202 | € 0.083 | 0 | 455 | `LADEN` | +800 | 39% | 100%-balancering actief (€ 0.20/kWh) |
+| 04:00 | € 0.215 | € 0.093 | 0 | 470 | `LADEN` | +800 | 64% | 100%-balancering actief (€ 0.22/kWh) |
+| 06:00 | € 0.288 | € 0.154 | 0 | 452 | `LADEN` | +800 | 88% | 100%-balancering actief (€ 0.29/kWh) |
+| 08:00 | € 0.482 | € 0.314 | 0 | 642 | `NEUTRAAL` | +0 | 97% | 100%-balancering gepauzeerd — prijspiek (€ 0.48/kWh) |
+| 10:00 | € 0.305 | € 0.167 | 116 | 350 | `LADEN` | +0 | 100% | 100%-balancering actief (€ 0.30/kWh) |
+| 12:00 | € 0.209 | € 0.089 | 371 | 473 | `NEUTRAAL` | +0 | 100% | Hold — accu bewaren voor duurdere uren (€ 0.51) |
+| 14:00 | € 0.205 | € 0.084 | 285 | 345 | `NEUTRAAL` | +0 | 100% | Hold — accu bewaren voor duurdere uren (€ 0.53) |
+| 16:00 | € 0.266 | € 0.136 | 45 | 567 | `NEUTRAAL` | +0 | 100% | Hold — accu bewaren voor duurdere uren (€ 0.53) |
+| 18:00 | € 0.459 | € 0.295 | 0 | 986 | `ONTLADEN` | -800 | 85% | Zelfconsumptie — duur kwartier (€ 0.46/kWh) |
+| 20:00 | € 0.434 | € 0.274 | 0 | 695 | `ONTLADEN` | -695 | 56% | Zelfconsumptie — duur kwartier (€ 0.43/kWh) |
+| 22:00 | € 0.246 | € 0.119 | 0 | 494 | `NEUTRAAL` | +0 | 46% | Hold — accu bewaren voor duurdere uren (€ 0.53) |
 
 </details>
 
@@ -238,22 +238,22 @@ Identiek aan Zomer, maar met een 10-daagse hittegolf (dagen 21–30) waarin een 
 - **Sanity checks:** Geen anomalieën (geen ontladen tijdens EV, laadprijs < ontlaadprijs).
 
 <details>
-<summary>Voorbeelddag (dag 12, om de 2 uur) — klik om uit te klappen</summary>
+<summary>Voorbeelddag (dag 26, om de 2 uur) — klik om uit te klappen</summary>
 
 | Tijd | Inkoop | Terugl. | PV (W) | Huis+EV (W) | Modus | Accu (W) | SoC | Reden |
 | :---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | :--- |
-| 00:00 | € 0.257 | € 0.128 | 0 | 374 | `ONTLADEN` | -374 | 65% | Zelfconsumptie — hysterese (€ 0.26/kWh) |
-| 02:00 | € 0.237 | € 0.112 | 0 | 250 | `NEUTRAAL` | +0 | 65% | Hold — accu bewaren voor duurdere uren (€ 0.41) |
-| 04:00 | € 0.244 | € 0.117 | 0 | 357 | `NEUTRAAL` | +0 | 65% | Hold — accu bewaren voor duurdere uren (€ 0.41) |
-| 06:00 | € 0.272 | € 0.141 | 35 | 376 | `NEUTRAAL` | +0 | 65% | Hold — hysterese (€ 0.27/kWh) |
-| 08:00 | € 0.282 | € 0.149 | 312 | 595 | `ONTLADEN` | -284 | 55% | Zelfconsumptie — duur kwartier (€ 0.28/kWh) |
-| 10:00 | € 0.248 | € 0.120 | 658 | 301 | `ONTLADEN` | +357 | 57% | Zelfconsumptie — hysterese (€ 0.25/kWh) |
-| 12:00 | € 0.187 | € 0.070 | 864 | 398 | `NEUTRAAL` | +467 | 68% | Hold — PV-overschot gratis opvangen |
-| 14:00 | € 0.172 | € 0.058 | 1010 | 389 | `NEUTRAAL` | +621 | 84% | Hold — PV-overschot gratis opvangen |
-| 16:00 | € 0.228 | € 0.104 | 818 | 338 | `ONTLADEN` | +473 | 100% | Zelfconsumptie — PV laden + stand-by voor piekvraag (€ 0.23/kWh) |
-| 18:00 | € 0.394 | € 0.241 | 609 | 1016 | `ONTLADEN` | -407 | 95% | Zelfconsumptie — duur kwartier (€ 0.39/kWh) |
-| 20:00 | € 0.362 | € 0.214 | 162 | 1625 | `ONTLADEN` | -800 | 70% | Zelfconsumptie — duur kwartier (€ 0.36/kWh) |
-| 22:00 | € 0.274 | € 0.142 | 0 | 498 | `ONTLADEN` | -498 | 53% | Zelfconsumptie — duur kwartier (€ 0.27/kWh) |
+| 00:00 | € 0.257 | € 0.128 | 0 | 354 | `ONTLADEN` | -354 | 58% | Zelfconsumptie — duur kwartier (€ 0.26/kWh) |
+| 02:00 | € 0.262 | € 0.132 | 0 | 276 | `ONTLADEN` | -276 | 46% | Zelfconsumptie — duur kwartier (€ 0.26/kWh) |
+| 04:00 | € 0.263 | € 0.133 | 0 | 314 | `ONTLADEN` | -314 | 32% | Zelfconsumptie — duur kwartier (€ 0.26/kWh) |
+| 06:00 | € 0.266 | € 0.135 | 89 | 369 | `ONTLADEN` | -279 | 20% | Zelfconsumptie — duur kwartier (€ 0.27/kWh) |
+| 08:00 | € 0.304 | € 0.167 | 830 | 657 | `ONTLADEN` | +173 | 19% | Zelfconsumptie — PV laden + stand-by voor piekvraag (€ 0.30/kWh) |
+| 10:00 | € 0.235 | € 0.109 | 1490 | 335 | `ONTLADEN` | +800 | 27% | Zelfconsumptie — hysterese (€ 0.23/kWh) |
+| 12:00 | € 0.083 | € -0.016 | 1726 | 1282 | `NEUTRAAL` | +444 | 50% | Hold — PV-overschot gratis opvangen |
+| 14:00 | € 0.020 | € -0.068 | 2437 | 1145 | `NEUTRAAL` | +800 | 72% | Hold — PV-overschot gratis opvangen |
+| 16:00 | € 0.204 | € 0.084 | 2136 | 1228 | `ONTLADEN` | +800 | 96% | Zelfconsumptie — PV laden + stand-by voor piekvraag (€ 0.20/kWh) |
+| 18:00 | € 0.400 | € 0.246 | 1269 | 882 | `ONTLADEN` | +0 | 100% | Zelfconsumptie — PV laden + stand-by voor piekvraag (€ 0.40/kWh) |
+| 20:00 | € 0.380 | € 0.229 | 574 | 688 | `ONTLADEN` | -114 | 99% | Zelfconsumptie — duur kwartier (€ 0.38/kWh) |
+| 22:00 | € 0.278 | € 0.145 | 0 | 434 | `ONTLADEN` | -434 | 77% | Zelfconsumptie — duur kwartier (€ 0.28/kWh) |
 
 </details>
 

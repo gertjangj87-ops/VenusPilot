@@ -16,7 +16,7 @@ Headless tactisch & strategisch aansturingssysteem voor de **Marstek Venus E 3.0
 ## Documentatie
 
 * **[Diepgaande aansturingsdocumentatie](docs/architecture_and_control.md)** — volledige technische uitleg van de 3 lagen, DSMR/CRC16 P1-bridge, 2027 Zonneplan tariefformule, LP-wiskunde, PV-unmasking, Marstek Modbus TCP registermap + schrijfvolgordes, watchdogs, celbalancering, zelfkalibratie en faalmodus-matrix.
-* **[30-daags simulatieverslag](docs/simulation_report.md)** — gesloten-lus resultaten over 5 scenario's (Winter, Zomer, Lente+EV, Vlak, Extreem; 14.400 kwartieren), reproduceerbaar met `python scripts/simulate.py`.
+* **[30-daags simulatieverslag](docs/simulation_report.md)** — gesloten-lus resultaten over 7 scenario's (Winter, Zomer, Lente+EV, Vlak, Extreem, Hard-balance, Zomer+Airco; 20.160 kwartieren), reproduceerbaar met `python scripts/simulate.py`.
 
 ## Snelstart (Proxmox / Docker)
 
