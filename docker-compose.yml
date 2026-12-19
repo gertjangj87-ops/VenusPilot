@@ -14,6 +14,23 @@ services:
       - P1_LISTEN_PORT=8081
     ports:
       - "127.0.0.1:8081:8081"   # Alleen lokaal op host voor AstraMeter (network_mode: host)
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request, sys; r = urllib.request.urlopen('http://127.0.0.1:8081/health', timeout=5); sys.exit(0 if r.status == 200 else 1)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     networks:
       - venuspilot-net
 
@@ -21,10 +38,16 @@ services:
   astrameter:
     image: ghcr.io/tomquist/astrameter:latest
     container_name: astrameter
+    command: ["astrameter", "-c", "/config/config.ini"]
     restart: unless-stopped
     network_mode: host          # Verplicht voor UDP-broadcast discovery door de Marstek
     volumes:
       - ./config/astrameter:/config:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     depends_on:
       - p1-bridge
 
@@ -43,6 +66,23 @@ services:
     volumes:
       - ./config/config.yaml:/app/config/config.yaml:ro
       - venuspilot-data:/data   # SQLite WAL-database (/data/venuspilot.db)
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request, sys; r = urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=5); sys.exit(0 if r.status == 200 else 1)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     networks:
       - venuspilot-net
     depends_on:

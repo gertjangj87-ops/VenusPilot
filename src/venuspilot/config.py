@@ -108,8 +108,11 @@ class PlannerConfig(BaseModel):
     mode_threshold_kwh: float = Field(default=0.025, ge=0.0)
     min_arbitrage_margin_eur: float = Field(default=0.02, ge=0.0)
     tie_breaker_eur_per_kwh: float = Field(default=0.001, ge=0.0)
+    mode_hysteresis_eur: float = Field(default=0.015, ge=0.0, le=0.20)
+    min_charge_block_quarters: int = Field(default=2, ge=1, le=8)
     ev_release_debounce_s: int = Field(default=45, ge=0, le=300)
     ev_max_pause_hours: float = Field(default=12.0, gt=0.0, le=48.0)
+    ev_block_grid_charging: bool = False
     allow_grid_export_arbitrage: bool = False
 
 
@@ -140,6 +143,7 @@ class ModbusConfig(BaseModel):
     port: int = Field(default=502, ge=1, le=65535)
     unit_id: int = Field(default=1, ge=0, le=255)
     timeout_s: float = Field(default=5.0, gt=0.5)
+    inter_request_delay_ms: int = Field(default=50, ge=0, le=500)
     poll_interval_s: int = Field(default=30, ge=5)
     dry_run: bool = True
     neutral_strategy: NeutralStrategy = NeutralStrategy.MAX_DISCHARGE_ZERO
@@ -187,10 +191,11 @@ class HomeyInsightsConfig(BaseModel):
 
 
 class HomeyConfig(BaseModel):
-    base_url: str = "http://192.168.1.10"
+    base_url: str = ""
     api_key: str = ""
     avd_device_id: str = ""
     push_interval_s: int = Field(default=60, ge=15)
+    homey_webhook_path: str = "/webhook"
     alert_webhook_event: str = "venuspilot_alert"
     alert_cooldown_s: int = Field(default=1800, ge=60)
     homey_power_invert_sign: bool = False
@@ -275,6 +280,8 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         settings.homey.api_key = v
     if v := os.getenv("HOMEY_AVD_DEVICE_ID"):
         settings.homey.avd_device_id = v
+    if v := os.getenv("HOMEY_WEBHOOK_PATH"):
+        settings.homey.homey_webhook_path = v
     if v := os.getenv("WEBHOOK_SECRET"):
         settings.api.webhook_secret = v
     if v := os.getenv("API_HOST"):

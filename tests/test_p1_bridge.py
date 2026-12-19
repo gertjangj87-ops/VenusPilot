@@ -150,3 +150,39 @@ def test_p1_bridge_stale_http_mode_zero() -> None:
     body = resp.json()
     assert body["power_w"] == 0.0
     assert body["stale"] is True
+
+
+def test_stream_buffer_no_oom_on_leading_slash_garbage_and_preserves_valid_telegram() -> None:
+    """Audit 7.4: Leading `/` + 40 KiB garbage without `!` drops cleanly; valid telegram extracted first."""
+    buf = DsmrStreamBuffer()
+    # Leading `/` at index 0 + 40 KiB garbage without `!` or another `/` -> MUST NOT leak memory!
+    out = buf.feed("/" + ("X" * 40000))
+    assert out == []
+    assert len(buf._buf) == 0
+
+    # Valid telegram followed by 40 KiB garbage + trailing `/` -> valid telegram MUST still be extracted!
+    valid = _make_dsmr(import_kw="00.900", export_kw="00.000")
+    out2 = buf.feed(valid + ("Z" * 40000) + "/XMX5PARTIAL")
+    assert len(out2) == 1
+    parsed = parse_dsmr_telegram(out2[0])
+    assert parsed is not None and parsed.power_w == 900.0
+    assert buf._buf == "/XMX5PARTIAL"
+
+
+def test_stale_log_reflects_zero_mode(caplog) -> None:
+    """Audit 7.4: Stale warning log matches `stale_http_mode='zero'` (not hardcoded HTTP 503)."""
+    cfg = P1BridgeConfig(stale_after_s=15.0, stale_http_mode="zero")
+    app, state = create_p1_bridge_app(cfg, start_ws_task=False)
+    old_reading = parse_dsmr_telegram(
+        _make_dsmr(import_kw="00.500", export_kw="00.000"),
+        now=datetime.now(timezone.utc) - timedelta(seconds=30),
+    )
+    assert old_reading is not None
+    state.latest = old_reading
+
+    client = TestClient(app)
+    with caplog.at_level("WARNING", logger="venuspilot.p1_bridge"):
+        resp = client.get("/api/p1")
+    assert resp.status_code == 200
+    assert any("stale_http_mode=zero" in r.message for r in caplog.records)
+    assert not any("returning HTTP 503" in r.message for r in caplog.records)

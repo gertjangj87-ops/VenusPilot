@@ -17,7 +17,7 @@ import numpy as np
 from scipy.optimize import linprog
 from scipy.sparse import lil_matrix
 
-from venuspilot.config import BatteryConfig, PlannerConfig
+from venuspilot.config import BatteryConfig, PlannerConfig, TariffConfig
 from venuspilot.models import (
     BatteryMode,
     CalibrationSnapshot,
@@ -205,25 +205,35 @@ def _pick_soft_balance_slot(
 def _identify_peak_slots(
     slots: list[PriceSlot],
     *,
+    reference_slots: list[PriceSlot] | None = None,
     tz_name: str = "Europe/Amsterdam",
 ) -> set[int]:
-    """Identify expensive peak quarters (top quartile of the local day, strictly above mean).
+    """Identify expensive peak quarters (top quartile of the full local day, strictly above mean).
 
+    Uses `reference_slots` (all 96 quarters of each local calendar day) when available so
+    short evening horizons (e.g. 20:00-00:00) do not misclassify cheap evening hours as peaks.
     Flat-price days return an empty set so hard 14-day balancing is never stuck paused.
     """
     if len(slots) < 2:
         return set()
 
     tz = ZoneInfo(tz_name)
+    ref_pool = reference_slots if reference_slots else slots
+    ref_day_prices: dict[str, list[float]] = {}
+    for s in ref_pool:
+        day_key = s.start_utc.astimezone(tz).strftime("%Y-%m-%d")
+        ref_day_prices.setdefault(day_key, []).append(s.buy_eur_kwh)
+    all_ref_prices = [s.buy_eur_kwh for s in ref_pool]
+
     day_groups: dict[str, list[int]] = {}
     for idx, slot in enumerate(slots):
         day_key = slot.start_utc.astimezone(tz).strftime("%Y-%m-%d")
         day_groups.setdefault(day_key, []).append(idx)
 
-    all_prices = [s.buy_eur_kwh for s in slots]
     peaks: set[int] = set()
-    for indices in day_groups.values():
-        ref_prices = [slots[i].buy_eur_kwh for i in indices] if len(indices) >= 8 else all_prices
+    for day_key, indices in day_groups.items():
+        day_ref = ref_day_prices.get(day_key, [])
+        ref_prices = day_ref if len(day_ref) >= 8 else all_ref_prices
         p75 = float(np.percentile(ref_prices, 75))
         avg = float(np.mean(ref_prices))
         for i in indices:
@@ -231,6 +241,48 @@ def _identify_peak_slots(
             if price >= p75 and price > avg + 0.005:
                 peaks.add(i)
     return peaks
+
+
+def _compute_terminal_value(
+    slots: list[PriceSlot],
+    *,
+    reference_slots: list[PriceSlot] | None,
+    tz_name: str,
+    degradation: float,
+    min_arbitrage_margin: float,
+    rte: float,
+    fixed_buy_floor: float,
+) -> float:
+    """Compute drift-free, conservative terminal energy value `v_end` (EUR/kWh AC-out).
+
+    Anchors on the last FULL local calendar day (>= 92 quarters) present in the horizon
+    (falling back to all reference slots in short synthetic tests):
+        v_end = max(0, min(avg_last_day - c_deg, (max(p10_last_day, fixed_buy_floor) + m_arb) / rte))
+    Prevents intraday drift, prevents phantom grid-charging at horizon end without a following peak,
+    allows charging on negative spot prices (`p_buy < fixed_buy_floor`), and avoids collapse to 0 on storm days.
+    """
+    tz = ZoneInfo(tz_name)
+    horizon_days = {s.start_utc.astimezone(tz).strftime("%Y-%m-%d") for s in slots}
+    ref_pool = reference_slots if reference_slots else slots
+
+    day_prices: dict[str, list[float]] = {}
+    for s in ref_pool:
+        day_key = s.start_utc.astimezone(tz).strftime("%Y-%m-%d")
+        if day_key in horizon_days:
+            day_prices.setdefault(day_key, []).append(s.buy_eur_kwh)
+
+    full_days = [day for day in sorted(day_prices.keys()) if len(day_prices[day]) >= 92]
+    if full_days:
+        target_prices = day_prices[full_days[-1]]
+    else:
+        target_prices = [s.buy_eur_kwh for s in ref_pool if s.start_utc.astimezone(tz).strftime("%Y-%m-%d") in horizon_days]
+        if not target_prices:
+            target_prices = [s.buy_eur_kwh for s in slots]
+
+    avg_last_day = float(np.mean(target_prices))
+    p10_last_day = float(np.percentile(target_prices, 10))
+    cap_no_phantom = (max(p10_last_day, fixed_buy_floor) + min_arbitrage_margin) / max(rte, 0.5)
+    return max(0.0, min(avg_last_day - degradation, cap_no_phantom))
 
 
 def build_plan(
@@ -241,6 +293,9 @@ def build_plan(
     calibration: CalibrationSnapshot,
     battery_cfg: BatteryConfig,
     planner_cfg: PlannerConfig,
+    tariff_cfg: TariffConfig | None = None,
+    day_reference_slots: list[PriceSlot] | None = None,
+    prev_mode: BatteryMode | None = None,
     ev_charging: bool = False,
     balancing_soft: bool = False,
     balancing_hard: bool = False,
@@ -295,11 +350,22 @@ def build_plan(
     max_dis_kwh = (battery_cfg.max_discharge_w / 1000.0) * _QUARTER_HOURS
     rte = calibration.measured_rte
     deg = battery_cfg.degradation_eur_per_kwh
+    tariff = tariff_cfg or TariffConfig()
+    fixed_buy_floor = tariff.buy_markup_eur_kwh + tariff.energy_tax_eur_kwh
+    ref_slots = day_reference_slots if day_reference_slots else slots
 
-    # Conservative terminal value based on average all-in buy price minus wear cost.
-    # Prevents dumping energy at end-of-horizon without triggering spurious grid charging.
-    avg_buy = float(np.mean(buy_prices))
-    terminal_value = max(0.0, avg_buy - deg)
+    # Drift-free, conservative terminal value anchored on the last full calendar day in horizon.
+    terminal_value = _compute_terminal_value(
+        slots,
+        reference_slots=ref_slots,
+        tz_name=tz_name,
+        degradation=deg,
+        min_arbitrage_margin=planner_cfg.min_arbitrage_margin_eur,
+        rte=rte,
+        fixed_buy_floor=fixed_buy_floor,
+    )
+
+    ev_blocked_chg: set[int] = {0} if (ev_charging and planner_cfg.ev_block_grid_charging) else set()
 
     # Solve unconstrained base LP first
     c_grid, c_pv, d, e_next = _solve_lp(
@@ -317,6 +383,7 @@ def build_plan(
         tie_breaker=planner_cfg.tie_breaker_eur_per_kwh,
         terminal_value=terminal_value,
         allow_grid_export_arbitrage=planner_cfg.allow_grid_export_arbitrage,
+        blocked_grid_charge_slots=ev_blocked_chg or None,
     )
 
     balancing_active = False
@@ -327,8 +394,9 @@ def build_plan(
         # Hard balance (>=14d): charge to 100%, but pause in NEUTRAAL during price peaks
         # (no grid-charging and no discharging on peaks so progress toward 100% is kept).
         balancing_active = True
-        peak_slots = _identify_peak_slots(slots, tz_name=tz_name)
-        non_peak_indices = [i for i in range(n) if i not in peak_slots]
+        peak_slots = _identify_peak_slots(slots, reference_slots=ref_slots, tz_name=tz_name)
+        hard_blocked_chg = peak_slots | ev_blocked_chg
+        non_peak_indices = [i for i in range(n) if i not in hard_blocked_chg]
         min_slots = (
             math.ceil(max(0.0, e_max - e_init) / (max_chg_kwh * rte))
             if max_chg_kwh * rte > 0
@@ -357,7 +425,7 @@ def build_plan(
                     terminal_value=terminal_value,
                     allow_grid_export_arbitrage=planner_cfg.allow_grid_export_arbitrage,
                     force_full_at_slot=hard_balance_end_idx,
-                    blocked_grid_charge_slots=peak_slots,
+                    blocked_grid_charge_slots=hard_blocked_chg,
                     blocked_discharge_slots=blocked_dis,
                 )
             except RuntimeError as exc:
@@ -381,7 +449,7 @@ def build_plan(
                     tie_breaker=planner_cfg.tie_breaker_eur_per_kwh,
                     terminal_value=max(buy_prices) / max(rte, 0.5) + 1.0,
                     allow_grid_export_arbitrage=planner_cfg.allow_grid_export_arbitrage,
-                    blocked_grid_charge_slots=peak_slots,
+                    blocked_grid_charge_slots=hard_blocked_chg,
                     blocked_discharge_slots=set(range(n)),
                 )
             except RuntimeError as exc:
@@ -396,7 +464,11 @@ def build_plan(
             if bal_slot is not None:
                 needed_ac = max(0.0, e_max - e_init)
                 short_horizon = (max_chg_kwh * rte > 0) and (math.ceil(needed_ac / (max_chg_kwh * rte)) > n)
-                soft_blocked_chg = _identify_peak_slots(slots, tz_name=tz_name) if short_horizon else None
+                soft_blocked_chg = (
+                    (_identify_peak_slots(slots, reference_slots=ref_slots, tz_name=tz_name) | ev_blocked_chg)
+                    if short_horizon
+                    else (ev_blocked_chg or None)
+                )
                 try:
                     c_grid, c_pv, d, e_next = _solve_lp(
                         buy_prices=buy_prices,
@@ -429,6 +501,12 @@ def build_plan(
     raw_modes: list[BatteryMode] = []
     raw_charge_w: list[int] = []
     expected_socs: list[float] = [battery_cfg.usable_kwh_to_soc(float(e)) for e in e_next]
+    soft_taper_active_t0 = False
+    soft_peaks = (
+        _identify_peak_slots(slots, reference_slots=ref_slots, tz_name=tz_name)
+        if balancing_soft
+        else set()
+    )
 
     for t in range(n):
         cg = float(c_grid[t])
@@ -447,11 +525,12 @@ def build_plan(
             and t == 0
             and current_soc_pct >= 99.0
             and pv_surpluses_kwh[0] * 4000.0 <= 100.0
-            and 0 not in _identify_peak_slots(slots, tz_name=tz_name)
+            and 0 not in soft_peaks
         ):
-            # Hold LADEN at >=99% SoC so BalanceMonitor can finish its 10-min CV taper
+            # Hold LADEN at >=99% SoC across consecutive quarters until BalanceMonitor finishes taper
             mode = BatteryMode.LADEN
             chg_w = battery_cfg.round_power_w(battery_cfg.max_charge_w, battery_cfg.max_charge_w)
+            soft_taper_active_t0 = True
         elif balancing_hard and t <= hard_balance_end_idx and t in peak_slots:
             mode = BatteryMode.NEUTRAAL
             chg_w = 0
@@ -467,12 +546,38 @@ def build_plan(
             mode = BatteryMode.NEUTRAAL
             chg_w = 0
 
-        # EV-PAUZE overrides current non-LADEN slot when EV charger is active
-        if ev_charging and t == 0 and mode != BatteryMode.LADEN:
+        # EV-PAUZE overrides current non-LADEN slot (and also LADEN when `ev_block_grid_charging=True`)
+        if ev_charging and t == 0 and (mode != BatteryMode.LADEN or planner_cfg.ev_block_grid_charging):
             mode = BatteryMode.EV_PAUZE
+            chg_w = 0
 
         raw_modes.append(mode)
         raw_charge_w.append(chg_w)
+
+    # Anti-fragmentation guard (`min_charge_block_quarters`, default 2):
+    # Suppress isolated 1-quarter LADEN noise spikes (e.g. 02:30 dip) UNLESS:
+    #   - already continuing an active LADEN block (`prev_mode == LADEN` at t=0),
+    #   - balancing_hard or balancing_soft taper is active, or
+    #   - buy price is genuinely negative spot (`p_buy < fixed_buy_floor`).
+    min_chg_q = planner_cfg.min_charge_block_quarters
+    if min_chg_q > 1 and not balancing_hard:
+        t = 0
+        while t < n:
+            if raw_modes[t] != BatteryMode.LADEN:
+                t += 1
+                continue
+            end_t = t
+            while end_t + 1 < n and raw_modes[end_t + 1] == BatteryMode.LADEN:
+                end_t += 1
+            run_len = end_t - t + 1
+            is_continuing_laden = (t == 0 and prev_mode == BatteryMode.LADEN)
+            is_soft_taper = (t == 0 and soft_taper_active_t0)
+            has_negative_spot = any(buy_prices[k] < fixed_buy_floor for k in range(t, end_t + 1))
+            if run_len < min_chg_q and not is_continuing_laden and not is_soft_taper and not has_negative_spot:
+                for k in range(t, end_t + 1):
+                    raw_modes[k] = BatteryMode.EV_PAUZE if (ev_charging and k == 0) else BatteryMode.NEUTRAAL
+                    raw_charge_w[k] = 0
+            t = end_t + 1
 
     # Second pass: unmask PV-masked NEUTRAAL quarters (`net_load < mode_threshold_kwh` and `pv_pred > 0`).
     # In ONTLADEN (self-consumption + AstraMeter), excess PV is STILL absorbed for free, while real
@@ -511,6 +616,31 @@ def build_plan(
             raw_modes[t] = BatteryMode.ONTLADEN
             pv_unmasked_slots.add(t)
 
+    # Pass 2.5: Slot-0 cutoff hysteresis on NEUTRAAL <-> ONTLADEN (protects Modbus register 44003
+    # from micro-price chatter without ever overriding EV-PAUZE, LADEN, balancing_hard, or min_soc).
+    hysteresis_held_t0 = False
+    hyst = planner_cfg.mode_hysteresis_eur
+    if (
+        hyst > 0.0
+        and prev_mode in {BatteryMode.NEUTRAAL, BatteryMode.ONTLADEN}
+        and raw_modes[0] in {BatteryMode.NEUTRAAL, BatteryMode.ONTLADEN}
+        and raw_modes[0] != prev_mode
+        and not ev_charging
+        and not balancing_hard
+        and current_soc_pct > battery_cfg.min_soc_pct + 0.5
+    ):
+        lookahead_end = min(n, 49)  # next 12 hours
+        on_prices = [buy_prices[k] for k in range(1, lookahead_end) if raw_modes[k] == BatteryMode.ONTLADEN]
+        ne_prices = [buy_prices[k] for k in range(1, lookahead_end) if raw_modes[k] == BatteryMode.NEUTRAAL]
+        if on_prices and ne_prices:
+            cutoff = 0.5 * (min(on_prices) + max(ne_prices))
+        else:
+            cutoff = terminal_value + deg
+        if abs(buy_prices[0] - cutoff) < hyst:
+            raw_modes[0] = prev_mode
+            pv_unmasked_slots.discard(0)
+            hysteresis_held_t0 = True
+
     # Third pass: compute end-of-contiguous-LADEN-block target_soc_pct (for Modbus 42011)
     # and generate clear Dutch reason strings for the /schedule widget.
     planned_slots: list[PlannedSlot] = []
@@ -543,12 +673,19 @@ def build_plan(
             else:
                 reason = f"Goedkoop netladen (€ {slot.buy_eur_kwh:.2f}) voor piek (€ {peak_buy:.2f})"
         elif mode == BatteryMode.ONTLADEN:
-            if t in pv_unmasked_slots:
-                reason = f"Zelfconsumptie — piekvraag dekken bij zon (€ {slot.buy_eur_kwh:.2f}/kWh)"
+            if t == 0 and hysteresis_held_t0:
+                reason = f"Zelfconsumptie — hysterese (€ {slot.buy_eur_kwh:.2f}/kWh)"
+            elif t in pv_unmasked_slots:
+                if pv_surpluses_kwh[t] > 0.0:
+                    reason = f"Zelfconsumptie — PV laden + stand-by voor piekvraag (€ {slot.buy_eur_kwh:.2f}/kWh)"
+                else:
+                    reason = f"Zelfconsumptie — piekvraag dekken bij zon (€ {slot.buy_eur_kwh:.2f}/kWh)"
             else:
                 reason = f"Zelfconsumptie — duur kwartier (€ {slot.buy_eur_kwh:.2f}/kWh)"
         else:
-            if balancing_hard and t <= hard_balance_end_idx and t in peak_slots:
+            if t == 0 and hysteresis_held_t0:
+                reason = f"Hold — hysterese (€ {slot.buy_eur_kwh:.2f}/kWh)"
+            elif balancing_hard and t <= hard_balance_end_idx and t in peak_slots:
                 reason = f"100%-balancering gepauzeerd — prijspiek (€ {slot.buy_eur_kwh:.2f}/kWh)"
             elif float(c_pv[t]) >= thresh:
                 reason = "Hold — PV-overschot gratis opvangen"

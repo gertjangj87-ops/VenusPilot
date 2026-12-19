@@ -4,10 +4,11 @@ FROM python:3.12-slim AS builder
 WORKDIR /build
 RUN pip install --no-cache-dir --upgrade pip build wheel
 
-COPY pyproject.toml README.md ./
+COPY pyproject.toml README.md requirements.lock ./
 COPY src ./src
 
-RUN pip wheel --no-cache-dir --wheel-dir /wheels .
+RUN pip wheel --no-cache-dir --wheel-dir /wheels -r requirements.lock \
+    && pip wheel --no-cache-dir --no-deps --wheel-dir /wheels .
 
 # ---- Runtime stage ----
 FROM python:3.12-slim

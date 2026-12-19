@@ -20,9 +20,9 @@ flowchart TD
     VP <-->|"Modbus TCP :502 (Unit ID 1, enkele socket + Lock)"| Marstek
 
     Homey["Homey Pro / Self-Hosted (Local API Bearer)"] -->|"POST /api/ev & /api/override (API-key/token)"| VP
-    Homey -->|"GET Insights 7d (03:10) + optioneel live PV / EV-poll"| VP
+    Homey -->|"GET Insights 7d (03:10, URL-encoded) + optioneel live PV / EV-poll"| VP
     VP -->|"PUT 7 AVD-capabilities (60s + bij moduswissel)"| Homey
-    VP -->|"GET Logic Webhook alert (30m cooldown)"| Homey
+    VP -->|"GET /webhook?event=...&tag=... (30m cooldown)"| Homey
     Homey -.->|"Dashboard iframe /schedule (lokaal LAN / Tailscale)"| VP
 ```
 
@@ -35,7 +35,7 @@ flowchart TD
 | **Presentatie & events** | `Homey` | `60 s` + event-driven | Homey Local REST API | Toont 7 kerngetallen + Insights, verstuurt push-alerts en meldt direct start/stop van de EV-laadpaal. |
 
 * **Procesisolatie:** `p1-bridge` draait in een eigen container op dezelfde `venuspilot:local` image (`command: python -m venuspilot.p1_bridge`). Herstarts of deploys van `venuspilot` raken AstraMeter's 1-seconde-lus dus niet.
-* **Netwerk & VLAN:** `astrameter` draait op `network_mode: host` omdat Marstek CT002/Shelly discovery via **UDP-broadcasts** verloopt (die steken geen router/VLAN-grens over). `p1-bridge` bindt binnen de container op `0.0.0.0:8081`, publiceert op de Docker-host uitsluitend `127.0.0.1:8081:8081` voor `astrameter`, en is voor `venuspilot` intern bereikbaar via `http://p1-bridge:8081/api/p1`.
+* **Netwerk, Docker & log-rotatie:** `astrameter` draait op `network_mode: host` (verplicht voor Marstek UDP-broadcast discovery) met `command: ["astrameter", "-c", "/config/config.ini"]` en `DASHBOARD_ALLOW_WRITE = False` in `config.ini`. `p1-bridge` bindt op `0.0.0.0:8081`, publiceert uitsluitend `127.0.0.1:8081:8081` voor `astrameter`, en is intern bereikbaar via `http://p1-bridge:8081/api/p1`. Alle 3 services draaien met Docker log-rotatie (`max-size: 10m`, `max-file: 5`), en `p1-bridge` + `venuspilot` hebben een echte Docker `healthcheck` op `/health` (plus gepinde `requirements.lock`).
 
 ---
 
@@ -45,9 +45,10 @@ De Homey Energy Dongle (met **Local API** ingeschakeld) opent een lokale WebSock
 
 ### 2.1 Frame-herassemblage en CRC16-IBM validatie
 WebSocket-pakketten kunnen willekeurig zijn opgeknipt. `DsmrStreamBuffer` in [p1_bridge.py](../src/venuspilot/p1_bridge.py):
-1. Buffert binnenkomende ASCII-chunks (begrensd op 32 KiB om geheugengroei bij ruis te voorkomen).
-2. Snijdt volledige telegrammen uit van `/` tot en met `!<4 hex-tekens>`.
-3. Berekent **CRC16-IBM** (`poly = 0xA001`, init `0x0000`) over alle bytes van `/` t/m `!` (inclusief). Bij een checksum-mismatch wordt het telegram direct verworpen en wordt de `crc_errors`-teller verhoogd (voorkomt dat verminkte Watt-pieken de Marstek in worden gestuurd).
+1. Buffert binnenkomende ASCII-chunks (non-ASCII bytes worden veilig genegeerd).
+2. Snijdt eerst **alle volledige telegrammen** uit van `/` tot en met `!<4 hex-tekens>`.
+3. Knipt pas **ná** het uitlezen hard af zodra de buffer boven `32 KiB` komt (bewaart hoogstens een begrensde staart vanaf een latere `/` met index `> 0`, en leegt volledig als er alleen ruis zonder `!` staat — voorkomt onbegrensde geheugengroei/OOM).
+4. Berekent **CRC16-IBM** (`poly = 0xA001`, init `0x0000`) over alle bytes van `/` t/m `!` (inclusief). Bij een checksum-mismatch wordt het telegram direct verworpen en wordt de `crc_errors`-teller verhoogd (voorkomt dat verminkte Watt-pieken de Marstek in worden gestuurd).
 
 ### 2.2 Strikt gesaldeerd netto totaalvermogen & DSMR kWh-tellers
 Slimme 3-fasenmeters geven zowel losse fasevermogens (`21.7.0`, `41.7.0`, `61.7.0`) als het direct door de meter gesaldeerde totaalvermogen door. `parse_dsmr_telegram()` gebruikt **uitsluitend** de totaalregisters:
@@ -57,9 +58,9 @@ $$P_{\text{net}} = \big(\text{OBIS } \texttt{1-0:1.7.0} - \text{OBIS } \texttt{1
 * Positief (`+`): netto afname uit het net (huis vraagt stroom).
 * Negatief (`-`): netto teruglevering naar het net (PV-overschot).
 * Ontbreekt `1-0:1.7.0` of `1-0:2.7.0`, dan wordt het telegram verworpen — er wordt **nooit** stilzwijgend teruggevallen op het optellen van losse fasen.
-* Daarnaast worden de cumulatieve kWh-tellers (`1.8.1`, `1.8.2`, `2.8.1`, `2.8.2`) meegeparsed en via `/api/p1` aangeboden. Bij het afsluiten van elk kwartier berekent `venuspilot` de exacte `grid_avg_w` primair uit de tellerdelta:
-  $$\Delta E_{\text{net}} = (1.8.1 + 1.8.2 - 2.8.1 - 2.8.2)_{\text{eind}} - (1.8.1 + 1.8.2 - 2.8.1 - 2.8.2)_{\text{start}}, \quad P_{\text{grid,avg}} = \Delta E_{\text{net}} \cdot 4000\text{ W}$$
-  Ontbreken de tellers, beslaat het kwartier `< 12 min` (bijv. na herstart), of is $|\Delta E_{\text{net}}| > 10\text{ kWh}$ (teller-reset), dan valt `QuarterAccumulator` automatisch terug op het gemiddelde van de 30s-samples.
+* Daarnaast worden de cumulatieve kWh-tellers (`1.8.1`, `1.8.2`, `2.8.1`, `2.8.2`) meegeparsed en via `/api/p1` aangeboden. Bij het afsluiten van elk kwartier berekent `venuspilot` de exacte `grid_avg_w` primair uit de tellerdelta (geschaald op de werkelijk verstreken tijd $\Delta t_s$, met rollover-overdracht naar het nieuwe kwartier):
+  $$\Delta E_{\text{net}} = (1.8.1 + 1.8.2 - 2.8.1 - 2.8.2)_{\text{eind}} - (1.8.1 + 1.8.2 - 2.8.1 - 2.8.2)_{\text{start}}, \quad P_{\text{grid,avg}} = \Delta E_{\text{net}} \cdot \frac{3\,600\,000}{\Delta t_s}\text{ W}$$
+  Ontbreken de tellers, beslaat het kwartier `< 12 min` ($\Delta t_s < 720\text{ s}$), of is $|\Delta E_{\text{net}}| > 10\text{ kWh}$ (teller-reset), dan valt `QuarterAccumulator` automatisch terug op het gemiddelde van de 30s-samples.
 
 ### 2.3 Stale-afhandeling, WebSocket-reconnect & gedempte logging
 * **Receive timeout:** Als er langer dan `max(30 s, 2 × stale_after_s)` geen data binnenkomt (bijv. half-open TCP-socket na herstart van de dongle), wordt de WebSocket actief afgebroken en opnieuw opgezet met exponentiële backoff (`1 s → 2 s → 4 s → 8 s → 16 s → max 30 s`).
@@ -77,9 +78,9 @@ $$P_{\text{net}} = \big(\text{OBIS } \texttt{1-0:1.7.0} - \text{OBIS } \texttt{1
 
 | Databron | Endpoint & parameters | Resolutie | Validatie, uitlijning & fallback |
 | :--- | :--- | :--- | :--- |
-| **EPEX kwartierprijzen** | `https://public.api.energyzero.nl/public/v1/prices` (`energyType=ENERGY_TYPE_ELECTRICITY`, `interval=INTERVAL_QUARTER`) | **96 kwartieren/dag** (kale EPEX `base`) | Logt het aantal kwartieren per lokale dag en waarschuwt bij afwijking van `96` (`92`/`100` bij DST). Faalt dit endpoint of levert het uren, dan valt VenusPilot terug op het legacy-endpoint en expandeert elk uur naar 4×15m met een warning. |
+| **EPEX kwartierprijzen** | `https://public.api.energyzero.nl/public/v1/prices` (`energyType=ENERGY_TYPE_ELECTRICITY`, `interval=INTERVAL_QUARTER`) | **96 kwartieren/dag** (kale EPEX `base`) | Behoudt alle 96 kwartieren van vandaag (`include_past_today=True`) als volledige-dag referentie voor `v_end` en piekdetectie. Logt het aantal kwartieren per lokale dag en waarschuwt bij afwijking van `96` (`92`/`100` bij DST). Faalt dit endpoint of levert het uren, dan valt VenusPilot terug op het legacy-endpoint (4×15m expansie met warning). |
 | **Open-Meteo PV** | `https://api.open-meteo.com/v1/forecast` (`minutely_15=global_tilted_irradiance`, `timezone=UTC`, `forecast_days=3`) | **15 min** in UTC (`-15 min` uitgelijnd) | Open-Meteo `global_tilted_irradiance` is het gemiddelde over het **voorafgaande** kwartier (`12:00Z` = `11:45Z–12:00Z`), terwijl EPEX-slots op kwartier**start** staan (`11:45Z`). `_align_open_meteo_quarter_start()` verschuift elke Open-Meteo timestamp daarom met **`-15 min`** zodat PV en EPEX exact hetzelfde kwartier beschrijven. Ruwe voorspelling: $P_{\text{pv,raw}}(t) = \sum_s \text{GTI}_s(t) \cdot \text{kWp}_s$. Open-Meteo `azimuth`: `0 = Zuid`, `-90 = Oost`, `+90 = West`. |
-| **Homey Insights** | `GET /api/manager/insights/log/<uri>/<id>/entry?resolution=last7Days` | 1 uur (7d) of live poll | 1×/dag om `03:10` (plus koude start). Uurdata wordt via `INSERT OR IGNORE` (en `UPDATE ... WHERE pv_actual_w IS NULL`) ge-backfilled zodat eigen 15m-metingen nooit worden overschreven. |
+| **Homey Insights** | `GET /api/manager/insights/log/<quote(uri)>/<quote(id)>/entry?resolution=last7Days` | 1 uur (7d) of live poll | 1×/dag om `03:10` (plus koude start). `<uri>` en `<id>` worden percent-encoded (`urllib.parse.quote`). Uurdata wordt via `INSERT OR IGNORE` + `UPDATE ... WHERE grid_avg_w/pv_actual_w IS NULL` ge-backfilled zodat eigen 15m-metingen nooit worden overschreven. |
 
 ### 3.2 Zonneplan 2027 tariefformule (zonder saldering)
 Omdat saldering per 2027 vervalt, rekent VenusPilot direct met aparte inkoop- en terugleverprijzen (alle constanten instelbaar in `config.yaml`):
@@ -135,7 +136,10 @@ Met de standaardparameters:
 * $c_{\text{deg}} = €\ 0{,}06/\text{kWh}$ batterij-afschrijving (uitsluitend op ontladen kWh $d_t$).
 * $m_{\text{arb}} = €\ 0{,}02/\text{kWh}$ (`min_arbitrage_margin_eur`): extra veiligheidsmarge **uitsluitend op netladen (`c_grid`, AC-in)** — effectief komt dat bij `RTE = 0,80` neer op `€ 0,02 / 0,80 = € 0,025/kWh` marge per ontladen kWh. Op PV-opslag (`c_pv`) wordt deze marge niet toegepast.
 * $\varepsilon = €\ 0{,}001/\text{kWh}$ (`tie_breaker`): voorkomt willekeurige stromen bij exact gelijke prijzen.
-* $v_{\text{end}} = \max(0,\; \bar{p}_{\text{buy}} - c_{\text{deg}})$: conservatieve restwaarde van een opgeslagen AC-ontlaadbare kWh aan het einde van de horizon.
+* $v_{\text{end}}$: **volledige-dag geankerde, conservatieve restwaarde** over de laatste volledige kalenderdag ($\ge 92$ kwartieren) in de horizon (geen intraday drift doordat alle 96 kwartieren van die dag meetellen):
+  $$p_{\text{floor}} = c_{\text{inkoop}} + c_{\text{EB}} = 0{,}1265 \quad (p_{\text{spot}} = 0)$$
+  $$v_{\text{end}} = \max\!\left(0,\; \min\!\left(\bar{p}_{\text{buy,laatste dag}} - c_{\text{deg}},\; \frac{\max(P_{10,\text{laatste dag}},\; p_{\text{floor}}) + m_{\text{arb}}}{\text{RTE}}\right)\right)$$
+  Hierdoor triggert $v_{\text{end}}$ nooit fantoom-netladen op gewone prijzen aan het einde van de horizon zonder bewezen piek erna, blijft netladen bij negatieve spotprijzen ($p_{\text{buy}} < 0{,}1265$) wél toegestaan, en zakt $v_{\text{end}}$ op stormdagen niet naar `0`.
 
 **Economische break-even die hier direct uit volgt (bij `RTE = 0.80`):**
 * **Netladen** loont pas als de latere piekprijs voldoet aan:
@@ -144,22 +148,26 @@ Met de standaardparameters:
   $$p_{\text{piek}} > \frac{p_{\text{sell}}}{0{,}80} + 0{,}06 \quad (\text{bijv. teruglevering } €\,0{,}10 \implies \text{piek} > €\,0{,}185)$$
 
 ### 3.5 Horizon vóór en ná ~13:05 CET (geen nep-morgen)
-* **Vóór ~13:05 CET (`tomorrow_available = False`):** De EPEX-prijzen van morgen zijn nog niet gepubliceerd. VenusPilot kopieert **nooit** vandaag als schatting, maar plant uitsluitend over de resterende kwartieren van vandaag met eindwaarde $v_{\text{end}} = \max(0,\; \bar{p}_{\text{buy,vandaag}} - c_{\text{deg}})$.
+* **Vóór ~13:05 CET (`tomorrow_available = False`):** De EPEX-prijzen van morgen zijn nog niet gepubliceerd. VenusPilot kopieert **nooit** vandaag als schatting, maar plant over de resterende kwartieren van vandaag met $v_{\text{end}}$ en piekdetectie geankerd op alle 96 kwartieren van vandaag (zero intraday drift).
 * **Vanaf ~13:05 CET (`tomorrow_available = True`):** Zodra EnergyZero de 96 kwartierprijzen van morgen vrijgeeft, springt de horizon van ~44 naar ~140 kwartieren. In [scheduler.py](../src/venuspilot/scheduler.py) wordt bij deze overgang automatisch één compacte **`HORIZON-SPRONG SNAPSHOT`** gelogd met de stand vlak ervoor (`VOOR`) en direct erna (`NA`), inclusief `v_end`, aantallen blokken en de eerste 8 standen + reden.
 
-### 3.6 Van LP-oplossing naar 4 standen (3-pass beslislogica)
+### 3.6 Van LP-oplossing naar 4 standen (multi-pass beslislogica + anti-klapper)
 
-1. **Pass 1 — Basisclassificatie (drempel `mode_threshold_kwh = 0,025 kWh` = `100 W` gem. over 15 min):**
+1. **Pass 1 — Basisclassificatie (`mode_threshold_kwh = 0,025 kWh` = `100 W` gem. over 15 min) & `balancing_soft`:**
+   * Bij **`balancing_soft`** op een korte horizon (waarop 100% niet volledig gehaald kan worden) worden dagpieken toegevoegd aan `blocked_grid_charge_slots` (gebaseerd op de volledige 96-kwartier dagreferentie). Zodra `SoC >= 99%` tijdens `balancing_soft` (zonder PV-overschot `> 100 W` en buiten een piek), houdt Pass 1 `LADEN` over **opeenvolgende kwartieren** vast totdat `BalanceMonitor` de 10-minuten CV-taper afrondt.
    * Als `balancing_hard` actief is op $t = 0$: `NEUTRAAL` wanneer $t$ een piekblok is (zie §4.4), anders `LADEN` op `max_charge_w`.
    * Als $c_{\text{grid}, t} \ge 0{,}025\text{ kWh}$ → **`LADEN`** (doelvermogen afgerond op `50 W`, begrensd op `max_charge_w`).
    * Als $d_t \ge 0{,}025\text{ kWh}$ → **`ONTLADEN`**.
    * Anders → **`NEUTRAAL`**.
-   * Als `ev_charging == True` op $t = 0$ en stand $\neq$ `LADEN` → **`EV-PAUZE`**.
+   * **EV-bescherming (`ev_block_grid_charging`):** Als `ev_charging == True` op $t = 0$ wordt elke niet-`LADEN`-stand omgezet naar **`EV-PAUZE`**. Met default `ev_block_grid_charging: false` mag de accu op goedkope EV-nachten wél meeladen (`LADEN`); zet `ev_block_grid_charging: true` op een **1-fase aansluiting of gedeelde groep zonder dynamische load-balancing**, zodat ook `LADEN` tijdens EV-laden wordt geblokkeerd naar `EV-PAUZE` (voorkomt overbelasting van de zekering).
+   * **Anti-fragmentatie (`min_charge_block_quarters = 2`):** Geïsoleerde 1-kwartier `LADEN`-spikes uit 15m-prijsruis worden onderdrukt naar `NEUTRAAL` (of `EV-PAUZE`), **behalve** bij voortzetting van een lopend `LADEN`-blok (`prev_mode == LADEN`), tijdens `balancing_hard`/`balancing_soft`-taper, of bij negatieve spotprijzen ($p_{\text{buy}} < p_{\text{floor}}$).
 2. **Pass 2 — Unmasking van PV-gemaskeerde kwartieren (`net_load_t < 0,025 kWh` én `pv_pred > 0`):**
    * Wanneer de zon een groot deel van de vlakke P25 `base_load_w` afdekt (`net_load < 100 W` gem., zoals bijv. `PV = 350 W` bij `base_load = 400 W`, of `PV = 600 W` om 18:00), blijft $d_t$ in Pass 1 onder de `0,025 kWh`-drempel en kiest Pass 1 `NEUTRAAL` — ook tijdens een dure avondkookpiek.
    * Omdat de Marstek in `ONTLADEN` (*Zelfconsumptie* + AstraMeter) PV-overschot óók gratis opvangt, bepaalt Pass 2 voor elk dergelijk `NEUTRAAL`-kwartier (met `SoC > min_soc + 0,5%`, geen EV-pauze en geen harde balans-piekpauze) de drempelprijs `min_discharge_price` = de laagste `price_buy_eur` van een gepland `ONTLADEN`-kwartier vóór het eerstvolgende `LADEN`-blok of lege accu (of `v_end + c_deg` als er geen is).
-   * Zodra `price_buy_eur >= min_discharge_price` **óf** (`SoC >= 95%` én `price_buy_eur > price_sell_eur / RTE + c_deg`), wordt het kwartier omgezet naar **`ONTLADEN`**.
-3. **Pass 3 — Crash-vangnet `target_soc_pct` (`42011`) & uitleg:**
+   * Zodra `price_buy_eur >= min_discharge_price` **óf** (`SoC >= 95%` én `price_buy_eur > price_sell_eur / RTE + c_deg`), wordt het kwartier omgezet naar **`ONTLADEN`** (met nauwkeurige reden: `"PV laden + stand-by voor piekvraag"` bij PV-overschot, of `"piekvraag dekken bij zon"` bij klein nettotekort).
+3. **Pass 2.5 — Cutoff-hysterese (`mode_hysteresis_eur = 0,015`):**
+   * Beschermt Modbus-register `44003` (en eventuele EEPROM/relais) tegen kwartier-op-kwartier `NEUTRAAL ↔ ONTLADEN`-klapperen op kleine prijsverschillen. Bepaalt op $t = 0$ de lokale cutoff uit de komende 12 uur (`0,5 * (min(ONTLADEN) + max(NEUTRAAL))`, fallback `v_end + c_deg`); ligt `|p_buy(0) - cutoff| < 0,015`, dan blijft `prev_mode` behouden. Overschrijft **nooit** `EV-PAUZE`, `LADEN`, `balancing_hard` of `min_soc`.
+4. **Pass 3 — Crash-vangnet `target_soc_pct` (`42011`) & uitleg:**
    * Voor elk `LADEN`-kwartier wordt gekeken naar de geplande eind-SoC van het aaneengesloten `LADEN`-blok (naar boven afgerond op hele procenten; bij balancering altijd `100%`). Dit getal wordt naar Modbus-register `42011` geschreven.
 
 ### 3.7 Toestandsmachine van de 4 standen
@@ -257,19 +265,22 @@ sequenceDiagram
     end
 ```
 
-* **Per-register write-on-change (`last_verified_registers`):** Na elke geslaagde read-back slaat de driver de werkelijk teruggelezen waarden van `42000`, `42010`, `42011`, `42020`, `43000`, `44002` en `44003` op. Een wissel tussen `ONTLADEN ↔ NEUTRAAL` schrijft daardoor **uitsluitend register `44003`**. Bij opstarten, na een Modbus-reconnect of na een read-back mismatch wordt `last_verified_registers` volledig gewist zodat direct weer de complete reeks wordt geschreven.
+* **Per-register write-on-change, cold-start seeding & drift-detectie (`last_verified_registers`):**
+  * De eerste succesvolle `poll()` op koude start vult `last_verified_registers`, zodat `42010 = 0` wordt overgeslagen als `42010` al `0` is (en tussen opeenvolgende Modbus-requests zit `inter_request_delay_ms = 50 ms`).
+  * Na elke geslaagde read-back slaat de driver de werkelijk teruggelezen waarden van `42000`, `42010`, `42011`, `42020`, `43000`, `44002` en `44003` op. Een wissel tussen `ONTLADEN ↔ NEUTRAAL` schrijft daardoor **uitsluitend register `44003`**. `apply_mode()` slaat alleen over als alle gewenste registerwaarden in `full_writes` exact matchen met `last_verified_registers` (voorkomt het overslaan van een nieuw identiek `LADEN`-commando nadat de firmware eerder `42010 -> 0` zette).
+  * **30s drift-detectie:** Elke `poll()` vergelijkt de 7 controleregisters met het laatst opgelegde commando. Bij een externe wijziging (Bypass-fout, app-wijziging) wist de driver de cache, logt een warning en triggert `scheduler.py` direct een herstel-write. **Uitzondering:** `42010 == 0` tijdens `LADEN` wanneer `SoC >= target_soc - 1%` (of `>= 99%`) wordt als reguliere voltooiing behandeld en níét als drift.
 * **Slimme target-SoC read-back:** Zodra de Marstek tijdens `LADEN` de opgegeven `42011 TARGET_SOC` (of `>= 99%`) bereikt, zet de firmware zelf `42010` terug naar `0`. De watchdog herkent dit (`force_mode == 0` terwijl `SoC >= target_soc - 1%` of `>= 99%`) als reguliere voltooiing.
 
 ### 4.4 BMS 0%-glitchfilter & 100% LFP-celbalancering
 * **BMS-glitchfilter (`SocGlitchFilter`):** Incidentele `0%`-uitlezingen of sprongen groter dan `15%` binnen één 30s-poll worden genegeerd en op de laatst geldige SoC vastgehouden, totdat **3 opeenvolgende polls** binnen **`±2%`** van elkaar liggen (zo reset een normale 1%-verspringing tijdens laden/ontladen de bevestigingsteller niet).
 * **Periodieke 100%-celbalancering (`BalanceMonitor`):**
-  * **Dag 7–13 (soft trigger):** Als het normale 36-uurs plan niet vanzelf `99,5%` SoC aantikt, voegt de LP een zachte doelbeperking met **slack-variabele $s \ge 0$** (`e_{t*} + s >= E_max - 0,01`, strafkosten `10,0 · s`) toe. Hierdoor blijft de LP **altijd oplosbaar** (nooit `INFEASIBLE`), ook op een korte horizon vóór 13:05 CET, en kiest hij op normale horizons de goedkoopste/zonnigste blokken.
-  * **Dag 14+ (hard trigger):** Forceert `LADEN` (`42011 = 100%`), maar **pauzeert automatisch in `NEUTRAAL` tijdens prijspieken** (`price_buy >= P75` én `> daggemiddelde + € 0,005`). De accu ontlaadt dan niet, behoudt zijn voortgang richting 100%, en hervat `LADEN` zodra de piek zakt.
-  * **Aangescherpte afrondvoorwaarde (`BalanceMonitor.observe`):** Zowel de 10-minuten taper-timer (`SoC >= 99%` én `|AC-vermogen| <= 50 W`) als de 120-minuten veiligheidstimeout (`SoC >= 98%`) lopen **uitsluitend** wanneer de accu daadwerkelijk in een laadcontext zit:
-    1. in stand `LADEN` (tijdens `balancing_soft` wordt bij `SoC >= 99%` zonder PV-overschot en buiten een piek nog één taper-kwartier `LADEN` vastgehouden zodat de 10-minuten taper kan afronden), óf
+  * **Dag 7–13 (soft trigger):** Als het normale 36-uurs plan niet vanzelf `99,5%` SoC aantikt, voegt de LP een zachte doelbeperking met **slack-variabele $s \ge 0$** (`e_{t*} + s >= E_max - 0,01`, strafkosten `10,0 · s`) toe (op korte horizons met `blocked_grid_charge_slots` op volledige-dag pieken). Hierdoor blijft de LP **altijd oplosbaar** (nooit `INFEASIBLE`), ook op een korte horizon vóór 13:05 CET.
+  * **Dag 14+ (hard trigger):** Forceert `LADEN` (`42011 = 100%`), maar **pauzeert automatisch in `NEUTRAAL` tijdens prijspieken** (`price_buy >= P75` én `> daggemiddelde + € 0,005`, altijd berekend over de volledige 96-kwartier kalenderdag). De accu ontlaadt dan niet, behoudt zijn voortgang richting 100%, en hervat `LADEN` zodra de piek zakt.
+  * **Aangescherpte afrondvoorwaarde (`BalanceMonitor.observe`):** Zowel de 10-minuten taper-timer (`SoC >= 99%` én `|AC-vermogen| <= 50 W`) als de cumulatieve 120-minuten veiligheidstimeout (`SoC >= 98%`) lopen **uitsluitend** wanneer de accu daadwerkelijk in een laadcontext zit:
+    1. in stand `LADEN` (tijdens `balancing_soft` wordt bij `SoC >= 99%` zonder PV-overschot en buiten een piek over **meerdere opeenvolgende kwartieren** `LADEN` vastgehouden totdat de 10-minuten taper afrondt), óf
     2. in `NEUTRAAL` of `ONTLADEN` (Zelfconsumptie) met reëel PV-overschot (`> 100 W`), óf
     3. wanneer de firmware tijdens `LADEN` zelf `42010` naar `0` heeft teruggezet bij `SoC >= 99%`.
-    Tijdens een piekpauze in `NEUTRAAL` op 99% / 0 W worden de timers gereset zodat balancering nooit voortijdig afrondt.
+    Tijdens een piekpauze in `NEUTRAAL` wordt de cumulatieve 120m-teller **gepauzeerd** (niet gewist zolang `SoC >= 98%`) zodat al opgebouwde balansvoortgang behouden blijft; de 10m-tapertimer reset pas na **2 opeenvolgende polls met `|AC| > 80 W`** zodat schommelende BMS-balansstromen (`40–120 W`) de afronding niet steeds weggooien.
 
 ---
 
@@ -284,9 +295,9 @@ VenusPilot draait op **SQLite in WAL-mode** (`journal_mode=WAL`, `synchronous=NO
 
 | Parameter | Start | Clamp | Timing & voorwaarden | Exacte berekening |
 | :--- | :---: | :---: | :--- | :--- |
-| **`base_load_w`** | `400 W` | `[200, 700] W` | Dagelijks om **`03:15`** (na `03:10` Insights sync); P25 over 7d, **min. 48 kwartieren (12 u)** | Reconstrueert het echte huisverbruik excl. EV-blokken: $P_{\text{house}} = P_{\text{grid}} + P_{\text{pv,actual}} - P_{\text{batt,ac}}$ (zonder live PV-meter alleen op donkere uren met `pv_raw < 20 W`). |
+| **`base_load_w`** | `400 W` | `[200, 700] W` | Dagelijks om **`03:15`** (na `03:10` Insights sync); P25 over 7d, **min. 48 kwartieren (12 u)** | Reconstrueert huisverbruik excl. EV: $P_{\text{house}} = P_{\text{grid}} + P_{\text{pv,actual}} - P_{\text{batt,ac}}$ met eis $P_{\text{house}} \ge 50\text{ W}$. Slaat `batt_ac_avg_w IS NULL` (outage-backfill) over zodra Modbus-metingen bestaan; bij koude start (vóór 1e Modbus-poll) toegestaan maar afgetopt op $\le 2500\text{ W}$ tegen EV-pieken. |
 | **`pv_factor`** | `0,85` | `[0,50, 1,30]` | Dagelijks om **`03:15`** over gisteren (max. 1×/dag); **min. 1,0 kWh** ruwe forecast én **≥ 80% dekking** van daglichtkwartieren (`pv_raw > 20 W`) met geldige `pv_actual_w` | $\text{ratio} = \text{clip}(\text{kWh}_{\text{pv,actual}} / \text{kWh}_{\text{pv,raw}},\; 0{,}50,\; 1{,}30)$, gevolgd door EWMA ($\alpha = 0{,}10$): $\text{pv\_factor}_{\text{nieuw}} = 0{,}10 \cdot \text{ratio} + 0{,}90 \cdot \text{pv\_factor}_{\text{oud}}$. |
-| **`measured_rte`** | `0,80` | `[0,74, 0,86]` | Gecheckt tijdens elke **`30 s` poll**; update & anker-reset zodra **≥ 7 dagen én ≥ 15,0 kWh** geladen | Uit cumulatieve Marstek-tellers (`33000`/`33002`), SoC-gecompenseerd in AC-ontlaadbare kWh: $\text{RTE}_{\text{window}} = \frac{\Delta E_{\text{dis}} + \Delta E_{\text{soc,ac}}}{\Delta E_{\text{chg}}}$, EWMA ($\alpha = 0{,}05$). |
+| **`measured_rte`** | `0,80` | `[0,74, 0,86]` | Gecheckt tijdens elke **`30 s` poll**; update/anker-reset alleen bij **rustige accu (`|AC| <= 50 W`) én schone SoC (`soc_raw == soc_filtered`)** of direct na 100%-balans; vereist **≥ 7 dagen én ≥ 15,0 kWh** geladen | Uit cumulatieve Marstek-tellers (`33000`/`33002`), SoC-gecompenseerd in AC-ontlaadbare kWh: $\text{RTE}_{\text{window}} = \frac{\Delta E_{\text{dis}} + \Delta E_{\text{soc,ac}}}{\Delta E_{\text{chg}}}$, EWMA ($\alpha = 0{,}05$). |
 
 * **Teller-reset & sanity check op `measured_rte`:** Bij een negatieve tellerdelta ($\Delta E_{\text{chg}} < 0$ of $\Delta E_{\text{dis}} < 0$, bijv. na firmware-reset) — níét bij $\Delta E_{\text{chg}} = 0$ — of wanneer $\text{RTE}_{\text{window}}$ buiten `[0,50; 1,00]` valt, logt VenusPilot een waarschuwing en reset hij het anker **zonder** `measured_rte` aan te passen.
 * **Standby-eigenverbruik in stille weken:** Het omvormer-eigenverbruik van `~10–12 W` (`~1,8 kWh/week`) drukt de gemeten RTE in stille weken optisch iets omlaag; dit wordt bewust rustig gedempt door de trage EWMA (`α = 0,05`) en ondergrens `0,74`.
@@ -296,17 +307,19 @@ VenusPilot draait op **SQLite in WAL-mode** (`journal_mode=WAL`, `synchronous=NO
 ## 6. Tijdslijn, Homey-koppeling & Faalmodus-matrix
 
 ### 6.1 Dagelijkse ritmiek, API & Homey-koppeling (`scheduler.py`, `homey.py`, `api.py`)
-* **Elke 30 s:** P1-bridge poll (incl. kWh-tellers), Modbus-poll (`32100–44003`), BMS-filter, `BalanceMonitor`-check, `measured_rte`-ankercheck, EV-safetycheck (12u timeout + optionele 10-min EV-polling fallback), optionele Homey live PV-poll en kwartier-aggregatie.
-* **Elke 60 s (+ direct bij moduswissel):** Push van de 7 velden (`SoC`, `Vermogen`, `Modus`, `Base load`, `PV-factor`, `RTE`, `Besparing vandaag`) naar het Homey Advanced Virtual Device via `PUT /api/manager/devices/device/<id>/capability/<cap>` met `Authorization: Bearer <HOMEY_API_KEY>`.
+* **Elke 30 s:** P1-bridge poll (incl. kWh-tellers + rollover-overdracht), Modbus-poll (`32100–44003`, `50 ms` pauze tussen requests, drift-detectie + direct herstel), BMS-filter, `BalanceMonitor`-check, `measured_rte`-ankercheck (alleen bij `|AC| <= 50 W` + schone SoC of post-balans), EV-safetycheck (persistente `ev_release_at_utc` + 12u timeout + optionele 10-min EV-polling fallback), optionele Homey live PV-poll en kwartier-aggregatie.
+* **Elke 60 s (+ direct bij moduswissel):** Push van de 7 velden (`SoC`, `Vermogen`, `Modus`, `Base load`, `PV-factor`, `RTE`, `Besparing vandaag`) naar het Homey Advanced Virtual Device via `PUT /api/manager/devices/device/<id>/capability/<cap>` met `Authorization: Bearer <HOMEY_API_KEY>`. Verifieer vooraf read-only met `python -m venuspilot.cli probe-homey`.
+  * **Alerts (Homey Pro 2023+ / Self-Hosted):** Stuurt `GET <HOMEY_BASE_URL>/webhook?event=<alert_webhook_event>&tag=<bericht>` (configureerbaar via `homey_webhook_path`; legacy Homey Pro 2016–2019: `/api/manager/logic/webhook/{event}`).
   * **Tekenconventie voor Homey Energy:** Intern gebruikt VenusPilot `+ laden / - ontladen`. Met `homey_power_invert_sign: true` in `config.yaml` wordt uitsluitend het gepushte AVD-vermogen omgekeerd (`+ ontladen / - laden`) zonder interne logs of SQLite aan te passen.
-* **Elk kwartier (`:00/:15/:30/:45 + 3s`):** EPEX/Open-Meteo cache-check (met extra retry na `13:05 CET` tot morgen binnen is), LP-herplanning, per-register Modbus write-on-change + read-back verificatie.
-* **Inkomende endpoints (`POST /api/ev` & `POST /api/override`):** Beide muterende endpoints worden beschermd door `WEBHOOK_SECRET` (meegeven als header `X-API-Key: <secret>` of query-param `?token=<secret>`).
-  * `POST /api/ev`: `charging: true` schakelt **direct (`< 1 s`)** naar `EV-PAUZE` en slaat `ev_charging_since` persistent op in SQLite; `charging: false` laat na **`45 s`** debounce los.
+* **Elk kwartier (`:00/:15/:30/:45 + 3s`):** EPEX/Open-Meteo cache-check (met extra retry na `13:05 CET` tot morgen binnen is), LP-herplanning (offloaded via `asyncio.to_thread` zodat de event loop nooit blokkeert), per-register Modbus write-on-change + read-back verificatie.
+* **Inkomende endpoints (`POST /api/ev` & `POST /api/override`):** Beide muterende endpoints worden beschermd door `WEBHOOK_SECRET` (header `X-API-Key: <secret>` of `?token=<secret>`). Bij een lege `WEBHOOK_SECRET` logt Shadow Mode (`DRY_RUN=true`) een luide `WARNING`; in live mode (`DRY_RUN=false`) zijn beide endpoints **fail-closed (`HTTP 503`)** tot een secret is ingesteld.
+  * `POST /api/ev`: `charging: true` schakelt **direct (`< 1 s`)** naar `EV-PAUZE` en slaat `ev_charging_since` persistent op in SQLite; `charging: false` persisteert `ev_release_at_utc` in SQLite en laat na **`45 s`** debounce los (overleeft dus ook een container-herstart tijdens de 45 s!).
   * **Beveiliging tegen vastlopende `EV-PAUZE`:** Als een stop-webhook gemist wordt (bijv. tijdens een Homey-herstart), controleert de optionele Homey EV-polling fallback (`ev_device_id` + `ev_power_capability`, drempel `500 W`, elke 10 min) of de laadpaal nog laadt; daarnaast geeft de persistente **`ev_max_pause_hours: 12`** timeout `EV-PAUZE` sowieso vrij (ook na een container-herstart) met een Homey-alert.
-  * `POST /api/override`: tijdelijke handmatige stand (`AUTO`, `LADEN`, `NEUTRAAL`, `ONTLADEN`) met optionele duur in minuten (`duration_minutes`).
+  * `POST /api/override`: tijdelijke handmatige stand (`AUTO`, `LADEN`, `NEUTRAAL`, `ONTLADEN`), volledig geserialiseerd onder `_plan_lock`. Een handmatige override wint bewust van `EV-PAUZE`, maar logt daarbij een `WARNING` en meldt `"ev_charging_active": true` in de API-response.
+* **24/7 Liveness (`/health` & crash-supervisor):** Elke achtergrondtaak (ook in `p1-bridge`) draait met een volledige `try/except`-loop én een `done_callback` die bij een fatale crash `CRITICAL` logt en `SIGTERM` naar het eigen proces stuurt voor een schone Docker-herstart. `GET /health` controleert of alle taken leven én of `last_poll_at < 120 s` en `last_plan_at < 25 min` zijn (met `120 s` startup-graceperiod) en geeft anders **HTTP `503`** terug aan de Docker `healthcheck`.
 * **Homey Dashboard widget (`/schedule`):** Kale HTML/SVG-pagina zonder externe CDN's. **Let op:** deze iframe laadt uitsluitend lokaal op je LAN (of via Tailscale/VPN); als je Homey Dashboard via `https://` opent, kunnen sommige browsers een `http://`-iframe blokkeren (*mixed content* — gebruik dan lokaal `http` of een interne reverse proxy met TLS).
-* **`03:10` lokaal:** 7-dagen Homey Insights sync (`INSERT OR IGNORE`).
-* **`03:15` lokaal:** Kalibratie `base_load_w` + `pv_factor` (over gisteren), wegschrijven `daily_summary` spiegelrij en opschonen van `telemetry_15m` ouder dan 90 dagen.
+* **`03:10` lokaal:** 7-dagen Homey Insights sync (via `asyncio.to_thread` + thread-safe `Storage` `RLock`).
+* **`03:15` lokaal:** Kalibratie `base_load_w` + `pv_factor` (over gisteren), wegschrijven `daily_summary` spiegelrij en opschonen van `telemetry_15m` ouder dan 90 dagen (via `asyncio.to_thread`).
 
 ### 6.2 Faalmodus-matrix
 

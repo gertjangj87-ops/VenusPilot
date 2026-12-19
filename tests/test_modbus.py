@@ -313,3 +313,91 @@ async def test_per_register_write_on_change_and_reconnect_reset() -> None:
     assert fake.writes[0] == (REG_FORCE_MODE, FORCE_MODE_STOP)
     assert fake.writes[1] == (REG_RS485_CONTROL, RS485_DISABLE)
     assert fake.writes[-1] == (REG_MAX_DISCHARGE_W, 0)
+
+
+def test_balance_monitor_pauses_cumulative_timeout_and_tolerates_single_oscillation() -> None:
+    """Audit 2.2a: Peak pause preserves cumulative high-SoC time; taper survives single >80W spike."""
+    mon = BalanceMonitor(
+        ModbusConfig(
+            balance_taper_w=50,
+            balance_taper_minutes=10,
+            balance_timeout_minutes=120,
+        )
+    )
+    t0 = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
+
+    # Accumulate 70 min at SoC 98.5% in LADEN
+    assert mon.observe(soc_pct=98.5, ac_power_w=120, is_actively_charging_context=True, now_utc=t0) is False
+    assert mon.observe(soc_pct=98.5, ac_power_w=120, is_actively_charging_context=True, now_utc=t0 + timedelta(minutes=70)) is False
+
+    # 30-min peak pause in NEUTRAAL at SoC 98.5% / 0 W -> pauses without completing OR wiping 70m!
+    assert mon.observe(soc_pct=98.5, ac_power_w=0, is_actively_charging_context=False, now_utc=t0 + timedelta(minutes=85)) is False
+    assert mon.observe(soc_pct=98.5, ac_power_w=0, is_actively_charging_context=False, now_utc=t0 + timedelta(minutes=100)) is False
+
+    # Resume LADEN -> needs only 50 more minutes (70 + 50 = 120 min), not a full 120 min!
+    assert mon.observe(soc_pct=98.5, ac_power_w=120, is_actively_charging_context=True, now_utc=t0 + timedelta(minutes=105)) is False
+    assert mon.observe(soc_pct=98.5, ac_power_w=120, is_actively_charging_context=True, now_utc=t0 + timedelta(minutes=155)) is True
+
+    # Taper oscillation test (40 W -> single 110 W spike -> 40 W -> completes at 10 min!)
+    assert mon.observe(soc_pct=99.0, ac_power_w=40, is_actively_charging_context=True, now_utc=t0) is False
+    assert mon.observe(soc_pct=99.0, ac_power_w=110, is_actively_charging_context=True, now_utc=t0 + timedelta(minutes=5)) is False
+    assert mon.observe(soc_pct=99.0, ac_power_w=40, is_actively_charging_context=True, now_utc=t0 + timedelta(minutes=10)) is True
+
+    # Two consecutive polls > 80 W DO reset taper timer!
+    assert mon.observe(soc_pct=99.0, ac_power_w=40, is_actively_charging_context=True, now_utc=t0) is False
+    assert mon.observe(soc_pct=99.0, ac_power_w=110, is_actively_charging_context=True, now_utc=t0 + timedelta(minutes=3)) is False
+    assert mon.observe(soc_pct=99.0, ac_power_w=115, is_actively_charging_context=True, now_utc=t0 + timedelta(minutes=4)) is False
+    assert mon.observe(soc_pct=99.0, ac_power_w=40, is_actively_charging_context=True, now_utc=t0 + timedelta(minutes=10)) is False
+    assert mon.observe(soc_pct=99.0, ac_power_w=40, is_actively_charging_context=True, now_utc=t0 + timedelta(minutes=20)) is True
+
+
+@pytest.mark.asyncio
+async def test_poll_seeds_cold_start_cache_detects_drift_and_retries_laden_after_auto_reset() -> None:
+    """Audit 3.1, 3.3, 3.4: Cold-start poll avoids 42010=0 write; drift triggers recovery; LADEN not skipped after 42010->0."""
+    fake = _FakeModbusClient(auto_reset_force_at_target=True)
+    driver = MarstekModbusDriver(
+        ModbusConfig(dry_run=False, readback_delay_s=0.0, inter_request_delay_ms=0),
+        BatteryConfig(),
+        client=fake,
+    )
+
+    # 1. Audit 3.3: Cold-start poll seeds cache (42010=0, 42000=0x55BB, 43000=1, 44002=800, 44003=800)
+    await driver.poll()
+    # Applying NEUTRAAL now writes ONLY 44003=0 (does NOT write 42010=0 while 42000==0x55BB!)
+    ok, did_write = await driver.apply_mode(ModeCommand(mode=BatteryMode.NEUTRAAL))
+    assert ok is True and did_write is True
+    assert fake.writes == [(REG_MAX_DISCHARGE_W, 0)]
+
+    # 2. Audit 3.1: External change (e.g. Marstek app or Bypass reset flips 44003 back to 800)
+    fake.regs[REG_MAX_DISCHARGE_W] = 800
+    await driver.poll()
+    assert driver.consume_drift() is True
+    assert driver.last_verified_registers == {}
+    # Recovery apply_mode re-writes full NEUTRAAL sequence
+    fake.writes.clear()
+    ok2, did_write2 = await driver.apply_mode(ModeCommand(mode=BatteryMode.NEUTRAAL))
+    assert ok2 is True and did_write2 is True
+    assert fake.regs[REG_MAX_DISCHARGE_W] == 0
+
+    # 3. Audit 3.1 exemption + 3.4 LADEN-skip fix:
+    # Ramp SoC smoothly (avoiding >15% BMS glitch filter) up to 85%, then enter LADEN (target=85)
+    # -> firmware auto-resets 42010 -> 0
+    for soc_step in (62, 74, 85):
+        fake.regs[REG_BATT_SOC] = soc_step
+        await driver.poll()
+    cmd_laden = ModeCommand(mode=BatteryMode.LADEN, charge_power_w=800, target_soc_pct=85)
+    ok3, _ = await driver.apply_mode(cmd_laden)
+    assert ok3 is True
+    assert fake.regs[REG_FORCE_MODE] == FORCE_MODE_STOP
+
+    # Poll at SoC=85 with 42010=0 MUST NOT flag drift (target SoC reached exemption)
+    await driver.poll()
+    assert driver.consume_drift() is False
+
+    # Later SoC drops smoothly to 70% and planner emits the EXACT SAME LADEN command -> MUST NOT skip!
+    fake.regs[REG_BATT_SOC] = 72
+    fake.writes.clear()
+    ok4, did_write4 = await driver.apply_mode(cmd_laden)
+    assert ok4 is True and did_write4 is True
+    assert (REG_FORCE_MODE, FORCE_MODE_CHARGE) in fake.writes
+    assert fake.regs[REG_FORCE_MODE] == FORCE_MODE_CHARGE

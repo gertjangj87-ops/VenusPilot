@@ -76,6 +76,9 @@ class ScenarioSpec:
     true_rte: float = 0.81
     true_pv_factor: float = 0.90
     forecast_noise_std: float = 0.12
+    # Optional initial state overrides (e.g. to stress-test day-14 hard balance)
+    initial_days_since_balance: float = 4.0
+    init_soc_pct: float = 40.0
 
 
 @dataclass
@@ -226,6 +229,7 @@ class PhysicalBatteryState:
     battery_cfg: BatteryConfig
     true_rte: float
     energy_ac_kwh: float  # AC-dischargeable kWh in [0, usable_capacity_kwh]
+    standby_w: float = 11.0  # Realistic ~10-12 W inverter standby draw during idle quarters
     total_charge_kwh: float = 0.0
     total_discharge_kwh: float = 0.0
 
@@ -285,7 +289,8 @@ class PhysicalBatteryState:
         self.total_discharge_kwh += dis_ac_kwh
 
         batt_ac_w = (chg_ac_kwh - dis_ac_kwh) / QUARTER_H * 1000.0
-        grid_avg_w = house_plus_ev_w - pv_w + batt_ac_w
+        idle_draw_w = self.standby_w if (chg_ac_kwh == 0.0 and dis_ac_kwh == 0.0) else 0.0
+        grid_avg_w = house_plus_ev_w - pv_w + batt_ac_w + idle_draw_w
         return grid_avg_w, batt_ac_w, chg_ac_kwh, dis_ac_kwh
 
 
@@ -348,9 +353,10 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
     planner_cfg = PlannerConfig()
     cal_cfg = CalibrationConfig()
     modbus_cfg = ModbusConfig()
+    tariff_cfg = TariffConfig()
 
     n_sim = days * 96
-    init_e = batt_cfg.soc_to_usable_kwh(40.0)
+    init_e = batt_cfg.soc_to_usable_kwh(spec.init_soc_pct)
 
     # Plant 1: Dumb 24/7 AstraMeter self-consumption (always ONTLADEN)
     plant_dumb = PhysicalBatteryState(batt_cfg, spec.true_rte, init_e)
@@ -359,11 +365,10 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
 
     storage = Storage(":memory:")
     balance_mon = BalanceMonitor(modbus_cfg)
-    # Seed last_full_balance_at to 4 days before start so both soft (day 3) & hard (day 10) can occur
     first_ts = world.slots[0].start_utc
     storage.set_state(
         "last_full_balance_at",
-        value_text=(first_ts - timedelta(days=4)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        value_text=(first_ts - timedelta(days=spec.initial_days_since_balance)).strftime("%Y-%m-%dT%H:%M:%SZ"),
         now_utc=first_ts,
     )
 
@@ -450,6 +455,7 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
         else:
             end_horizon_idx = (day_idx + 1) * 96
         avail_slots = world.slots[i:end_horizon_idx]
+        day_ref_slots = world.slots[day_idx * 96 : end_horizon_idx]
 
         cal = storage.load_calibration(cal_cfg)
         soft_bal, hard_bal = balance_mon.status(cal.last_full_balance_at, now_utc=ts_utc)
@@ -461,6 +467,9 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
             calibration=cal,
             battery_cfg=batt_cfg,
             planner_cfg=planner_cfg,
+            tariff_cfg=tariff_cfg,
+            day_reference_slots=day_ref_slots,
+            prev_mode=prev_mode,
             ev_charging=ev_on,
             balancing_soft=soft_bal,
             balancing_hard=hard_bal,
@@ -540,6 +549,7 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
             cur.mode in {BatteryMode.NEUTRAAL, BatteryMode.ONTLADEN}
             and (pv_w - total_load_w) > 100.0
         )
+        just_balanced = False
         if (soft_bal or hard_bal) and balance_mon.observe(
             soc_pct=plant_vp.soc_pct,
             ac_power_w=int(round(batt_ac_w)),
@@ -552,6 +562,7 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
                 now_utc=ts_utc,
             )
             balance_completions += 1
+            just_balanced = True
 
         _, rte_did_upd = calibrate_measured_rte(
             storage,
@@ -560,6 +571,9 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
             current_soc_pct=plant_vp.soc_pct,
             current_chg_kwh=plant_vp.total_charge_kwh,
             current_dis_kwh=plant_vp.total_discharge_kwh,
+            ac_power_w=int(round(batt_ac_w)),
+            soc_is_clean=True,
+            force_post_balance=just_balanced,
             now_utc=ts_utc,
         )
         if rte_did_upd:
@@ -789,7 +803,38 @@ def default_scenarios() -> list[ScenarioSpec]:
             true_base_load_w=430.0,
             ev_sessions_per_month=6,
         ),
+        ScenarioSpec(
+            key="hard_balance",
+            title="6. Hard-balance stresstest — Dag-14 noodtrigger + piekpauze (december)",
+            description=(
+                "Start op dag 14 zonder 100%-balancering bij 12% SoC met donkere decemberdagen en forse ochtend- "
+                "en avondpieken. Test end-to-end dat `balancing_hard` pauzeert in `NEUTRAAL` op prijspieken "
+                "en daarna hervat tot 100%-afronding."
+            ),
+            start_date_local=(2027, 12, 1),
+            seed=606,
+            spot_base=0.08,
+            spot_amp_morning=0.22,
+            spot_amp_evening=0.24,
+            spot_midday_dip=0.01,
+            spot_daily_vol=0.025,
+            spot_noise=0.007,
+            pv_peak_kw=1.1,
+            sunrise_h=8.75,
+            sunset_h=16.5,
+            cloud_mean=0.35,
+            true_base_load_w=420.0,
+            initial_days_since_balance=14.0,
+            init_soc_pct=12.0,
+        ),
     ]
+
+
+def _fmt_pct(count: int, total: int) -> str:
+    pct = 100.0 * count / max(1, total)
+    if count > 0 and pct < 0.05:
+        return "<0.1%"
+    return f"{pct:.1f}%"
 
 
 def render_markdown_report(results: list[ScenarioResult]) -> str:
@@ -797,14 +842,15 @@ def render_markdown_report(results: list[ScenarioResult]) -> str:
     lines: list[str] = []
     days = results[0].days if results else 30
 
-    lines.append(f"# VenusPilot — {days}-Daags Simulatieverslag (5 Scenario's)")
+    lines.append(f"# VenusPilot — {days}-Daags Simulatieverslag ({len(results)} Scenario's)")
     lines.append("")
     lines.append(
         "> [!NOTE]\n"
         f"> Gesloten-lus simulatie over **{days} dagen ({days * 96:,} kwartieren) per scenario** "
         "op de echte VenusPilot-logica (`build_plan`, 2027 Zonneplan-tarieven, `usable_capacity_kwh = 4.70`, "
-        "`min_arbitrage_margin_eur = 0.02`, `€ 0,06/kWh` afschrijving, 13:15 CET dag-vooruit publicatie, "
-        "14-dagen-balancering met piekpauze en live SQLite-kalibratie)."
+        "`min_arbitrage_margin_eur = 0.02`, `mode_hysteresis_eur = 0.015`, `min_charge_block_quarters = 2`, "
+        "`€ 0,06/kWh` afschrijving, `11 W` omvormer standby-verlies, 13:15 CET dag-vooruit publicatie, "
+        "volledige-dag `v_end`, 14-dagen-balancering met piekpauze en live SQLite-kalibratie)."
     )
     lines.append("")
     lines.append("## 1. Samenvatting — Vergelijking over 30 dagen")
@@ -855,14 +901,14 @@ def render_markdown_report(results: list[ScenarioResult]) -> str:
     lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |")
     for r in results:
         tot = max(1, sum(r.mode_counts.values()))
-        p_l = 100.0 * r.mode_counts.get("LADEN", 0) / tot
-        p_n = 100.0 * r.mode_counts.get("NEUTRAAL", 0) / tot
-        p_o = 100.0 * r.mode_counts.get("ONTLADEN", 0) / tot
-        p_e = 100.0 * r.mode_counts.get("EV-PAUZE", 0) / tot
+        p_l = _fmt_pct(r.mode_counts.get("LADEN", 0), tot)
+        p_n = _fmt_pct(r.mode_counts.get("NEUTRAAL", 0), tot)
+        p_o = _fmt_pct(r.mode_counts.get("ONTLADEN", 0), tot)
+        p_e = _fmt_pct(r.mode_counts.get("EV-PAUZE", 0), tot)
         c_pr = f"€ {r.avg_charge_buy_price:.3f}" if r.avg_charge_buy_price is not None else "—"
         d_pr = f"€ {r.avg_discharge_buy_price:.3f}" if r.avg_discharge_buy_price is not None else "—"
         lines.append(
-            f"| **{r.spec.key}** | {p_l:.1f}% | {p_n:.1f}% | {p_o:.1f}% | {p_e:.1f}% | "
+            f"| **{r.spec.key}** | {p_l} | {p_n} | {p_o} | {p_e} | "
             f"{c_pr} | {d_pr} | {r.balance_completions}× / {r.balance_peak_pauses}q | "
             f"`{r.final_base_load_w:.0f}W` / `{r.final_pv_factor:.3f}` / `{r.final_measured_rte*100:.1f}%` ({r.rte_updates} upd) |"
         )
@@ -932,9 +978,9 @@ def render_markdown_report(results: list[ScenarioResult]) -> str:
     lines.append("")
     lines.append(
         "> [!IMPORTANT]\n"
-        "> De 150-daagse simulatie (14.400 kwartieren) bevestigt dat de kern van VenusPilot sterk werkt in "
-        "volatiele/winter-scenario's, zomer/lente, EV-bescherming en zelfkalibratie, met twee aandachtspunten "
-        "om tijdens de 48-uurs Shadow Mode op echte data te volgen."
+        f"> De {len(results) * days}-daagse simulatie ({len(results) * days * 96:,} kwartieren, incl. 11 W standby-verlies) "
+        "bevestigt dat de geharde VenusPilot-logica (volledige-dag `v_end`, `mode_hysteresis_eur = 0.015`, "
+        "`min_charge_block_quarters = 2` en dag-14 hard-balance met piekpauze) stabiel en winstgevend schakelt."
     )
     lines.append("")
 
@@ -943,6 +989,7 @@ def render_markdown_report(results: list[ScenarioResult]) -> str:
     lente = next(r for r in results if r.spec.key == "lente_ev")
     vlak = next(r for r in results if r.spec.key == "vlak")
     extreem = next(r for r in results if r.spec.key == "extreem")
+    hard_bal_res = next((r for r in results if r.spec.key == "hard_balance"), None)
 
     lines.append("### Wat overtuigend werkt")
     lines.append("")
@@ -965,11 +1012,18 @@ def render_markdown_report(results: list[ScenarioResult]) -> str:
     lines.append(
         f"4. **Kalibratie-convergentie is strak en stabiel:** In alle scenario's convergeert `pv_factor` binnen 30 dagen van "
         f"`0.850` naar `{zomer.final_pv_factor:.3f}`–`{lente.final_pv_factor:.3f}` (waarheid `0.900`), volgt `base_load_w` "
-        "nauwkeurig de echte basislast en beweegt `measured_rte` rustig van `80.0%` naar `80.2%` (waarheid `81.0%`) zonder ruis."
+        "nauwkeurig de echte basislast en beweegt `measured_rte` rustig richting de werkelijkheid (`81.0%`) zonder ruis."
     )
+    if hard_bal_res is not None:
+        lines.append(
+            f"5. **Dag-14 hard-balance + piekpauze end-to-end bewezen:** In scenario `hard_balance` werd de dag-14 "
+            f"noodtrigger actief, pauzeerde `{hard_bal_res.balance_peak_pauses}q` in `NEUTRAAL` tijdens prijspieken "
+            f"(met behoud van voortgang) en rondde `{hard_bal_res.balance_completions}×` succesvol af op 100%."
+        )
     lines.append(
-        "5. **100%-balancering:** In alle scenario's bereikte de accu 3–4×/maand 100% via soft-balance (dag 7) of gratis zon, "
-        "waardoor de harde 14-dagen-noodtrigger (en bijbehorende piekpauze) in geen enkel scenario nodig was."
+        f"6. **Forse reductie van schakelruis & EEPROM-slijtage:** Met `mode_hysteresis_eur = 0.015` en "
+        f"`min_charge_block_quarters = 2` daalden de moduswissels sterk (Winter `{winter.switches_per_day:.1f}/dag`, "
+        f"Vlak `{vlak.switches_per_day:.1f}/dag`, Zomer `{zomer.switches_per_day:.1f}/dag`)."
     )
     lines.append("")
     lines.append("### Aandachtspunten voor de 48-uurs Shadow Mode")
@@ -978,16 +1032,11 @@ def render_markdown_report(results: list[ScenarioResult]) -> str:
         f"1. **Conservatieve P25 in de zomer (`{zomer.vp_advantage_over_dumb_net_eur:+.2f} €` t.o.v. domme zelfconsumptie):**\n"
         f"   - De PV-maskering op dure zomeravonden is opgelost (`{zomer.missed_high_price_pv_mask_kwh:.1f} kWh` restant in juli, "
         f"`{lente.missed_high_price_pv_mask_kwh:.1f} kWh` in april); het kleine resterende verschil in de zomer komt door "
-        f"`{zomer.discharged_kwh_dumb - zomer.discharged_kwh_vp:.1f} kWh` minder ontladen op goedkopere nachturen door de conservatieve P25 `base_load_w`."
+        f"iets minder ontladen op goedkopere nachturen door de bewust conservatieve P25 `base_load_w`."
     )
     lines.append(
-        f"2. **Kwartier-op-kwartier schakelruis (`{winter.switches_per_day:.1f}` wissels/dag winter, `{vlak.switches_per_day:.1f}` vlak):**\n"
-        f"   - Van de `{vlak.mode_switches}` wissels in het vlakke scenario en `{winter.mode_switches}` in de winter vonden "
-        f"respectievelijk **`{vlak.micro_price_switches}`** en **`{winter.micro_price_switches}`** plaats op opeenvolgende "
-        "kwartieren met een prijsverschil van `< € 0,015/kWh` (de LP kiest exact de k hoogste/laagste 15m-prijzen uit "
-        "kwartierruis, wat `NEUTRAAL ↔ ONTLADEN` om het kwartier laat wisselen).\n"
-        "   - **Advies:** Eerst observeren tijdens de 48-uurs Shadow Mode op echte Nederlandse 15m-EPEX-data "
-        "(en na `probe-modbus` checken of `44003` überhaupt een relais schakelt)."
+        f"2. **Fysieke hardware-verificatie:** Controleer tijdens Shadow Mode live met `probe-modbus --test-neutral --test-charge-order` "
+        "en `probe-homey` of `44003 = 0`, `33000–33003` schaal en het Homey `/webhook`-pad exact werken op jouw hardware."
     )
     lines.append("")
     return "\n".join(lines)

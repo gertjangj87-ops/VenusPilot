@@ -139,7 +139,8 @@ async def test_homey_local_api_pushes_7_avd_fields_and_dedupes_alerts() -> None:
             url__startswith="http://192.168.1.10/api/manager/devices/device/avd-uuid-1/capability/"
         ).mock(return_value=httpx.Response(200, json={"ok": True}))
         alert_route = respx.get(
-            "http://192.168.1.10/api/manager/logic/webhook/venuspilot_alert"
+            "http://192.168.1.10/webhook",
+            params__contains={"event": "venuspilot_alert"},
         ).mock(return_value=httpx.Response(200, json={"ok": True}))
 
         client = HomeyClient(cfg)
@@ -163,6 +164,10 @@ async def test_homey_local_api_pushes_7_avd_fields_and_dedupes_alerts() -> None:
         # Recovery bypasses cooldown
         assert await client.send_alert("modbus_outage", "Back up", bypass_cooldown=True, now_utc=t0 + timedelta(minutes=6)) is True
         assert alert_route.call_count == 2
+        # Homey Pro 2023+ /webhook sends event+tag query params without requiring Authorization header
+        assert "Authorization" not in alert_route.calls[0].request.headers
+        assert alert_route.calls[0].request.url.params["event"] == "venuspilot_alert"
+        assert alert_route.calls[0].request.url.params["tag"] == "Down"
 
 
 @pytest.mark.asyncio
@@ -217,7 +222,7 @@ async def test_empty_epex_cache_falls_back_to_ontladen_and_alerts(monkeypatch) -
 
     with respx.mock:
         alert_route = respx.get(
-            "http://192.168.1.10/api/manager/logic/webhook/venuspilot_alert"
+            "http://192.168.1.10/webhook"
         ).mock(return_value=httpx.Response(200, json={"ok": True}))
 
         engine = _seed_engine(settings)
@@ -260,7 +265,7 @@ async def test_ev_pause_timeout_survives_restart_and_homey_poll_fallback(tmp_pat
 
     with respx.mock:
         alert_route = respx.get(
-            "http://192.168.1.10/api/manager/logic/webhook/venuspilot_alert"
+            "http://192.168.1.10/webhook"
         ).mock(return_value=httpx.Response(200, json={"ok": True}))
 
         # Construct brand-new engine from persisted DB (container restart)
@@ -371,3 +376,126 @@ async def test_homey_power_invert_sign_only_inverts_pushed_value() -> None:
         assert ok is True
         assert power_route.call_count == 1
         assert power_route.calls[0].request.content == b'{"value":650}'
+
+
+def test_dsmr_counter_delta_scales_by_actual_elapsed_seconds() -> None:
+    """Audit 2.3: Partial 720s quarter uses 3_600_000 / elapsed_s (no -20% bias from *4000)."""
+    # 0.200 kWh over 720 s (12 min = 0.2 h) is EXACTLY 1000 W (NOT 0.200 * 4000 = 800 W!)
+    assert compute_grid_avg_w_from_counters(100.0, 100.200, [990.0], elapsed_s=720.0) == 1000.0
+    # 0.250 kWh over 870 s -> 1034.5 W
+    assert compute_grid_avg_w_from_counters(100.0, 100.250, [1000.0], elapsed_s=870.0) == pytest.approx(1034.5, abs=0.1)
+
+
+def test_webhook_secret_fail_closed_in_live_mode_and_real_health_check() -> None:
+    """Audit 5.2 & 5.4: Empty WEBHOOK_SECRET fails closed (503) in live mode; /health checks liveness."""
+    settings = Settings()
+    settings.modbus.dry_run = False
+    settings.api.webhook_secret = ""
+    engine = _seed_engine(settings)
+    app = create_app(engine, manage_lifecycle=False)
+    client = TestClient(app)
+
+    # Live mode with empty WEBHOOK_SECRET -> mutating endpoints MUST fail closed (503)
+    assert client.post("/api/ev", json={"charging": True}).status_code == 503
+    assert client.post("/api/override", json={"mode": "ONTLADEN", "duration_minutes": 30}).status_code == 503
+
+    # Real /health: stale last_poll_at past startup grace -> HTTP 503!
+    now = datetime.now(timezone.utc)
+    engine._started_at = now - timedelta(minutes=10)
+    engine.last_poll_at = now - timedelta(seconds=300)  # > 120s stale
+    engine.last_plan_at = now - timedelta(seconds=60)
+    resp_unhealthy = client.get("/health")
+    assert resp_unhealthy.status_code == 503
+    assert resp_unhealthy.json()["status"] == "unhealthy"
+
+    # Fresh poll & plan -> HTTP 200!
+    engine.last_poll_at = now - timedelta(seconds=10)
+    resp_ok = client.get("/health")
+    assert resp_ok.status_code == 200
+    assert resp_ok.json()["status"] == "ok"
+    engine.storage.close()
+
+
+@pytest.mark.asyncio
+async def test_override_warns_during_ev_and_persisted_ev_debounce_survives_restart(tmp_path, caplog, monkeypatch) -> None:
+    """Audit 5.5: Override reports ev_charging_active + warns; persisted ev_release_at_utc survives restart."""
+    db_file = tmp_path / "debounce.db"
+    settings = Settings()
+    settings.storage.db_path = str(db_file)
+    settings.modbus.dry_run = True
+    settings.planner.ev_release_debounce_s = 45
+
+    engine = VenusPilotEngine(settings)
+    now_q = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    now_q = now_q.replace(minute=(now_q.minute // 15) * 15)
+    engine._price_slots = [
+        PriceSlot(
+            start_utc=now_q + timedelta(minutes=15 * i),
+            end_utc=now_q + timedelta(minutes=15 * (i + 1)),
+            spot_eur_kwh=0.35,
+            buy_eur_kwh=settings.tariff.buy_price(0.35),
+            sell_eur_kwh=settings.tariff.sell_price(0.35),
+        )
+        for i in range(8)
+    ]
+
+    async def _noop_refresh(*, force: bool = False) -> None:
+        return None
+
+    monkeypatch.setattr(engine, "_refresh_external_forecasts", _noop_refresh)
+    try:
+        await engine.handle_ev_event(charging=True, power_w=7400)
+        with caplog.at_level("WARNING", logger="venuspilot.scheduler"):
+            ov = await engine.set_override(mode="ONTLADEN", duration_minutes=30)
+        assert ov["ev_charging_active"] is True
+        assert ov["active_mode"] == "ONTLADEN"
+        assert any("EV-PAUZE" in r.message for r in caplog.records)
+
+        # Stop EV -> persists ev_release_at_utc in SQLite, then simulate immediate container crash/restart
+        await engine.set_override(mode="AUTO")
+        await engine.handle_ev_event(charging=False)
+        assert engine.ev_release_at_utc is not None
+    finally:
+        await engine.stop()
+
+    # Boot fresh engine from same SQLite DB after 60s -> check_ev_pause_safety releases EV-PAUZE!
+    engine2 = VenusPilotEngine(settings)
+    engine2._price_slots = engine._price_slots
+    monkeypatch.setattr(engine2, "_refresh_external_forecasts", _noop_refresh)
+    try:
+        assert engine2.ev_charging is True
+        assert engine2.ev_release_at_utc is not None
+        released = await engine2.check_ev_pause_safety(
+            now_utc=datetime.now(timezone.utc) + timedelta(seconds=60)
+        )
+        assert released is True
+        assert engine2.ev_charging is False
+        assert engine2.ev_release_at_utc is None
+    finally:
+        await engine2.stop()
+
+
+@pytest.mark.asyncio
+async def test_background_task_crash_triggers_sigterm_callback(monkeypatch) -> None:
+    """Audit 5.1: Unexpected task crash logs CRITICAL and signals SIGTERM for clean shutdown."""
+    import signal
+
+    signals_sent: list[int] = []
+    monkeypatch.setattr("venuspilot.scheduler.os.kill", lambda _pid, sig: signals_sent.append(sig))
+
+    settings = Settings()
+    settings.modbus.dry_run = True
+    engine = _seed_engine(settings)
+
+    async def _boom() -> None:
+        raise RuntimeError("simulated fatal loop crash")
+
+    try:
+        task = asyncio.create_task(_boom(), name="vp-test-boom")
+        task.add_done_callback(engine._on_background_task_done)
+        with pytest.raises(RuntimeError):
+            await task
+        await asyncio.sleep(0)  # Let done_callback run
+        assert signals_sent == [signal.SIGTERM]
+    finally:
+        await engine.stop()

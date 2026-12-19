@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -77,19 +78,21 @@ class Storage:
         self.db_path = Path(db_path)
         if str(db_path) != ":memory:":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_db()
 
     def _init_db(self) -> None:
-        with self._conn:
+        with self._lock, self._conn:
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.executescript(SCHEMA_SQL)
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
     # ------------------------------------------------------------------
     # Table 1: telemetry_15m
@@ -116,7 +119,7 @@ class Storage:
         """Insert or merge a 15-minute live telemetry row (preserving non-null existing values when omitted)."""
         key = _iso(slot_start)
         ev_int = None if ev_charging is None else (1 if ev_charging else 0)
-        with self._conn:
+        with self._lock, self._conn:
             self._conn.execute(
                 """
                 INSERT INTO telemetry_15m (
@@ -163,18 +166,25 @@ class Storage:
             )
 
     def backfill_insights_grid(self, rows: list[tuple[datetime, float]]) -> int:
-        """Insert hourly/historical Homey grid power using INSERT OR IGNORE.
+        """Backfill historical Homey grid power without ever overwriting existing live 15m data.
 
-        Guarantees that VenusPilot's own 15-minute live rows are NEVER overwritten.
+        1. `INSERT OR IGNORE` creates missing historical rows.
+        2. Targeted `UPDATE ... WHERE grid_avg_w IS NULL` fills grid power on rows that
+           only have forecast/price columns so far.
         """
         if not rows:
             return 0
-        with self._conn:
-            cur = self._conn.executemany(
+        params = [(_iso(ts), val) for ts, val in rows]
+        with self._lock, self._conn:
+            cur1 = self._conn.executemany(
                 "INSERT OR IGNORE INTO telemetry_15m (slot_start, grid_avg_w) VALUES (?, ?)",
-                [(_iso(ts), val) for ts, val in rows],
+                params,
             )
-            return cur.rowcount
+            cur2 = self._conn.executemany(
+                "UPDATE telemetry_15m SET grid_avg_w = ? WHERE slot_start = ? AND grid_avg_w IS NULL",
+                [(val, key) for key, val in params],
+            )
+            return max(cur1.rowcount, 0) + max(cur2.rowcount, 0)
 
     def backfill_insights_pv(self, rows: list[tuple[datetime, float]]) -> int:
         """Backfill Homey PV power without ever overwriting existing live 15m data.
@@ -186,7 +196,7 @@ class Storage:
         if not rows:
             return 0
         params = [(_iso(ts), val) for ts, val in rows]
-        with self._conn:
+        with self._lock, self._conn:
             cur1 = self._conn.executemany(
                 "INSERT OR IGNORE INTO telemetry_15m (slot_start, pv_actual_w) VALUES (?, ?)",
                 params,
@@ -197,20 +207,29 @@ class Storage:
             )
             return max(cur1.rowcount, 0) + max(cur2.rowcount, 0)
 
+    def has_any_modbus_telemetry(self) -> bool:
+        """Return True once at least one telemetry row contains live Modbus battery power."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM telemetry_15m WHERE batt_ac_avg_w IS NOT NULL LIMIT 1"
+            ).fetchone()
+            return row is not None
+
     def get_telemetry_range(self, start_utc: datetime, end_utc: datetime) -> list[dict[str, Any]]:
-        rows = self._conn.execute(
-            """
-            SELECT * FROM telemetry_15m
-            WHERE slot_start >= ? AND slot_start < ?
-            ORDER BY slot_start ASC
-            """,
-            (_iso(start_utc), _iso(end_utc)),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM telemetry_15m
+                WHERE slot_start >= ? AND slot_start < ?
+                ORDER BY slot_start ASC
+                """,
+                (_iso(start_utc), _iso(end_utc)),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def prune_old_telemetry(self, retention_days: int, *, now_utc: datetime | None = None) -> int:
         cutoff = (now_utc or datetime.now(timezone.utc)) - timedelta(days=retention_days)
-        with self._conn:
+        with self._lock, self._conn:
             cur = self._conn.execute(
                 "DELETE FROM telemetry_15m WHERE slot_start < ?",
                 (_iso(cutoff),),
@@ -229,7 +248,7 @@ class Storage:
         now_utc: datetime | None = None,
     ) -> None:
         ts = _iso(now_utc or datetime.now(timezone.utc))
-        with self._conn:
+        with self._lock, self._conn:
             self._conn.execute(
                 """
                 INSERT INTO calibration_state (key, value_num, value_text, updated_at)
@@ -243,11 +262,12 @@ class Storage:
             )
 
     def get_state_row(self, key: str) -> dict[str, Any] | None:
-        row = self._conn.execute(
-            "SELECT key, value_num, value_text, updated_at FROM calibration_state WHERE key = ?",
-            (key,),
-        ).fetchone()
-        return dict(row) if row else None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT key, value_num, value_text, updated_at FROM calibration_state WHERE key = ?",
+                (key,),
+            ).fetchone()
+            return dict(row) if row else None
 
     def get_state_num(self, key: str, default: float) -> float:
         row = self.get_state_row(key)
@@ -298,7 +318,7 @@ class Storage:
     # Table 3: daily_summary
     # ------------------------------------------------------------------
     def upsert_daily_summary(self, summary: DailySummary) -> None:
-        with self._conn:
+        with self._lock, self._conn:
             self._conn.execute(
                 """
                 INSERT INTO daily_summary (
@@ -339,7 +359,8 @@ class Storage:
             )
 
     def get_daily_summary(self, day: str) -> DailySummary | None:
-        row = self._conn.execute("SELECT * FROM daily_summary WHERE day = ?", (day,)).fetchone()
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM daily_summary WHERE day = ?", (day,)).fetchone()
         if row is None:
             return None
         return DailySummary(

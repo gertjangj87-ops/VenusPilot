@@ -142,18 +142,31 @@ def test_planner_ev_pauze_blocks_discharge_but_allows_laden() -> None:
     )
     assert plan_ev.slots[0].mode == BatteryMode.EV_PAUZE
 
-    # Cheap first -> LADEN must stay LADEN even when EV is charging
-    cheap_first = _make_slots([0.00] * 12 + [0.40] * 12)
+    # Cheap first (6 cheap quarters = 0.96 kWh < 1.50 kWh peak demand, so all 6 are genuinely needed)
+    # -> LADEN stays LADEN when ev_block_grid_charging=False (default), and switches to EV-PAUZE when True!
+    cheap_first = _make_slots([0.00] * 6 + [0.40] * 12)
     plan_cheap_ev = build_plan(
         price_slots=cheap_first,
         pv_forecast={},
         current_soc_pct=15.0,
         calibration=cal,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_block_grid_charging=False),
         ev_charging=True,
     )
     assert plan_cheap_ev.slots[0].mode == BatteryMode.LADEN
+
+    plan_cheap_ev_blocked = build_plan(
+        price_slots=cheap_first,
+        pv_forecast={},
+        current_soc_pct=15.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(ev_block_grid_charging=True),
+        ev_charging=True,
+    )
+    assert plan_cheap_ev_blocked.slots[0].mode == BatteryMode.EV_PAUZE
+    assert plan_cheap_ev_blocked.slots[0].target_charge_w == 0
 
 
 def test_planner_hard_balance_sets_target_soc_100() -> None:
@@ -477,3 +490,275 @@ def test_pv_unmasking_when_net_load_below_threshold_and_pv_positive() -> None:
     )
     assert plan.slots[0].mode == BatteryMode.ONTLADEN
     assert all(s.mode == BatteryMode.ONTLADEN for s in plan.slots[:8])
+
+
+def test_full_day_v_end_has_zero_intraday_drift_and_no_end_of_horizon_phantom_charge() -> None:
+    """Audit 2.1a & 2.1b: Full-day anchored conservative v_end prevents intraday drift and phantom charging."""
+    batt = BatteryConfig()
+    cal = CalibrationSnapshot(base_load_w=400.0, pv_factor=0.85, measured_rte=0.80)
+    tariff = TariffConfig()
+
+    # 1. Full 96-slot winter day (cheap night 0.08, expensive evening 0.30)
+    t_day = datetime(2027, 1, 12, 23, 0, tzinfo=timezone.utc)  # 00:00 CET on 2027-01-13
+    day_spots = [0.08] * 32 + [0.16] * 32 + [0.30] * 20 + [0.12] * 12
+    full_day = _make_slots(day_spots, start=t_day)
+
+    v_00 = build_plan(
+        price_slots=full_day[0:],
+        day_reference_slots=full_day,
+        pv_forecast={},
+        current_soc_pct=40.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(),
+        tariff_cfg=tariff,
+        tomorrow_available=False,
+    ).terminal_value_eur_kwh
+    v_13 = build_plan(
+        price_slots=full_day[52:],  # 13:00 CET (remaining 44 slots)
+        day_reference_slots=full_day,
+        pv_forecast={},
+        current_soc_pct=40.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(),
+        tariff_cfg=tariff,
+        tomorrow_available=False,
+    ).terminal_value_eur_kwh
+    v_22 = build_plan(
+        price_slots=full_day[88:],  # 22:00 CET (remaining 8 slots)
+        day_reference_slots=full_day,
+        pv_forecast={},
+        current_soc_pct=40.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(),
+        tariff_cfg=tariff,
+        tomorrow_available=False,
+    ).terminal_value_eur_kwh
+    assert v_00 == pytest.approx(v_13, abs=1e-9)
+    assert v_00 == pytest.approx(v_22, abs=1e-9)
+
+    # 2. End-of-horizon phantom grid charging check (2.1b):
+    # 28h expensive (buy=0.45) followed by 6h cheap (buy=0.18 > fixed_buy_floor 0.1265) with NO peak after!
+    t0 = datetime(2027, 1, 12, 14, 0, tzinfo=timezone.utc)
+    eoh_slots = []
+    for k in range(34 * 4):
+        buy = 0.45 if k < 28 * 4 else 0.18
+        spot = (buy - 0.1265) / 1.21
+        eoh_slots.append(
+            PriceSlot(
+                start_utc=t0 + timedelta(minutes=15 * k),
+                end_utc=t0 + timedelta(minutes=15 * (k + 1)),
+                spot_eur_kwh=spot,
+                buy_eur_kwh=buy,
+                sell_eur_kwh=spot + 0.02,
+            )
+        )
+    plan_eoh = build_plan(
+        price_slots=eoh_slots,
+        day_reference_slots=eoh_slots,
+        pv_forecast={},
+        current_soc_pct=12.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(),
+        tariff_cfg=tariff,
+        tomorrow_available=True,
+    )
+    assert all(s.mode != BatteryMode.LADEN for s in plan_eoh.slots[-24:])
+
+    # 3. Negative spot at end of horizon (< fixed_buy_floor 0.1265) STILL charges and v_end does NOT collapse to 0!
+    storm_slots = _make_slots([-0.10] * 96, start=t_day)
+    plan_storm = build_plan(
+        price_slots=storm_slots,
+        day_reference_slots=storm_slots,
+        pv_forecast={},
+        current_soc_pct=12.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(),
+        tariff_cfg=tariff,
+    )
+    assert plan_storm.terminal_value_eur_kwh >= 0.0
+    # Negative buy price 0.0055 < fixed_buy_floor 0.1265 -> charging allowed even on negative day
+    storm_mixed = _make_slots([0.15] * 72 + [-0.08] * 24, start=t_day)
+    plan_storm_mixed = build_plan(
+        price_slots=storm_mixed,
+        day_reference_slots=storm_mixed,
+        pv_forecast={},
+        current_soc_pct=12.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(),
+        tariff_cfg=tariff,
+    )
+    assert plan_storm_mixed.terminal_value_eur_kwh > 0.15
+    assert any(s.mode == BatteryMode.LADEN for s in plan_storm_mixed.slots[-24:])
+
+
+def test_short_evening_horizon_uses_full_day_peak_reference() -> None:
+    """Audit 2.2b: 20:00-00:00 horizon with full-day ref does not falsely mark cheap 20:00 as peak."""
+    batt = BatteryConfig()
+    cal = CalibrationSnapshot(base_load_w=400.0, pv_factor=0.85, measured_rte=0.80)
+    t_day = datetime(2027, 1, 12, 23, 0, tzinfo=timezone.utc)  # 00:00 CET
+    # High daytime/evening peak (0.40 at 17:00-19:45), cheap late evening (0.10 at 20:00-20:45, 0.08 at 21:00-23:45)
+    spots = [0.15] * 68 + [0.40] * 12 + [0.10] * 4 + [0.08] * 12
+    full_day = _make_slots(spots, start=t_day)
+
+    # At 20:00 CET (remaining 16 slots = 4h), 20:00 (0.10) is cheap vs full day (mean ~0.17, P75 ~0.15)
+    plan = build_plan(
+        price_slots=full_day[80:],
+        day_reference_slots=full_day,
+        pv_forecast={},
+        current_soc_pct=50.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(),
+        balancing_hard=True,
+        tomorrow_available=False,
+    )
+    # Must NOT pause hard balance at 20:00!
+    assert plan.slots[0].mode == BatteryMode.LADEN
+
+
+def test_min_charge_block_quarters_suppresses_isolated_noise_spike_only() -> None:
+    """Audit 1.1a: Isolated 1-quarter LADEN noise dip is suppressed unless continuing LADEN or negative spot."""
+    batt = BatteryConfig()
+    cal = CalibrationSnapshot(base_load_w=400.0, pv_factor=0.85, measured_rte=0.80)
+    # Single 1-quarter dip (0.01) surrounded by 0.06, followed by peak 0.35 -> LP wants 1q at t=0
+    spots = [0.01] + [0.06] * 15 + [0.35] * 4
+    slots = _make_slots(spots)
+
+    # Starting fresh from NEUTRAAL -> isolated 1-quarter LADEN suppressed to NEUTRAAL!
+    plan_fresh = build_plan(
+        price_slots=slots,
+        pv_forecast={},
+        current_soc_pct=85.0,  # Only ~1 quarter needed to cover small peak
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(min_charge_block_quarters=2),
+        prev_mode=BatteryMode.NEUTRAAL,
+    )
+    assert plan_fresh.slots[0].mode == BatteryMode.NEUTRAAL
+
+    # Continuing an existing LADEN block (prev_mode=LADEN) -> allowed!
+    plan_cont = build_plan(
+        price_slots=slots,
+        pv_forecast={},
+        current_soc_pct=85.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(min_charge_block_quarters=2),
+        prev_mode=BatteryMode.LADEN,
+    )
+    assert plan_cont.slots[0].mode == BatteryMode.LADEN
+
+    # Genuinely negative spot (spot=-0.05 -> buy=0.066 < fixed_buy_floor 0.1265) -> 1q LADEN allowed!
+    neg_spots = [-0.05] + [0.06] * 15 + [0.35] * 4
+    plan_neg = build_plan(
+        price_slots=_make_slots(neg_spots),
+        pv_forecast={},
+        current_soc_pct=85.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(min_charge_block_quarters=2),
+        prev_mode=BatteryMode.NEUTRAAL,
+    )
+    assert plan_neg.slots[0].mode == BatteryMode.LADEN
+
+
+def test_mode_hysteresis_holds_neutraal_ontladen_without_overriding_safety() -> None:
+    """Audit 2.4: Cutoff hysteresis prevents NEUTRAAL<->ONTLADEN chatter but never overrides EV/min_soc."""
+    batt = BatteryConfig()
+    cal = CalibrationSnapshot(base_load_w=400.0, pv_factor=0.85, measured_rte=0.80)
+    t0 = datetime(2027, 1, 12, 12, 0, tzinfo=timezone.utc)
+    # Slot 0 is barely above cutoff (~0.270), followed by mix of NEUTRAAL (0.260) and ONTLADEN (0.280)
+    buys = [0.272] + [0.260] * 12 + [0.280] * 12
+    slots = [
+        PriceSlot(
+            start_utc=t0 + timedelta(minutes=15 * i),
+            end_utc=t0 + timedelta(minutes=15 * (i + 1)),
+            spot_eur_kwh=(b - 0.1265) / 1.21,
+            buy_eur_kwh=b,
+            sell_eur_kwh=(b - 0.1265) / 1.21 + 0.02,
+        )
+        for i, b in enumerate(buys)
+    ]
+
+    # Without hysteresis: LP wants ONTLADEN on slot 0 (0.272 > 0.260, enough charge for 13 slots)
+    plan_no_hyst = build_plan(
+        price_slots=slots,
+        pv_forecast={},
+        current_soc_pct=45.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(mode_hysteresis_eur=0.0),
+        prev_mode=BatteryMode.NEUTRAAL,
+    )
+    assert plan_no_hyst.slots[0].mode == BatteryMode.ONTLADEN
+
+    # With 0.015 hysteresis and prev_mode=NEUTRAAL: |0.272 - 0.270| = 0.002 < 0.015 -> stays NEUTRAAL!
+    plan_hyst = build_plan(
+        price_slots=slots,
+        pv_forecast={},
+        current_soc_pct=45.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(mode_hysteresis_eur=0.015),
+        prev_mode=BatteryMode.NEUTRAAL,
+    )
+    assert plan_hyst.slots[0].mode == BatteryMode.NEUTRAAL
+    assert "hysterese" in plan_hyst.slots[0].reason.lower()
+
+    # Never overrides min_soc (12% stays NEUTRAAL even if prev_mode=ONTLADEN) or EV-PAUZE
+    plan_empty = build_plan(
+        price_slots=slots,
+        pv_forecast={},
+        current_soc_pct=12.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(mode_hysteresis_eur=0.015),
+        prev_mode=BatteryMode.ONTLADEN,
+    )
+    assert plan_empty.slots[0].mode == BatteryMode.NEUTRAAL
+
+    plan_ev = build_plan(
+        price_slots=slots,
+        pv_forecast={},
+        current_soc_pct=45.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(mode_hysteresis_eur=0.015),
+        prev_mode=BatteryMode.ONTLADEN,
+        ev_charging=True,
+    )
+    assert plan_ev.slots[0].mode == BatteryMode.EV_PAUZE
+
+
+def test_pv_unmasked_reason_distinguishes_surplus_charging_from_deficit() -> None:
+    """Audit 1.2b: Summer 16:00 with PV surplus says 'PV laden + stand-by', not misleading discharge text."""
+    batt = BatteryConfig()
+    cal = CalibrationSnapshot(base_load_w=340.0, pv_factor=1.0, measured_rte=0.80)
+    t0 = datetime(2027, 7, 12, 14, 0, tzinfo=timezone.utc)
+    slots = _make_slots([0.22] * 4 + [0.15] * 20, start=t0)
+    pv = {
+        t0 + timedelta(minutes=15 * i): PvForecastSlot(
+            start_utc=t0 + timedelta(minutes=15 * i), raw_w=800.0 if i < 2 else (300.0 if i < 4 else 0.0)
+        )
+        for i in range(24)
+    }
+    plan = build_plan(
+        price_slots=slots,
+        pv_forecast=pv,
+        current_soc_pct=96.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(),
+    )
+    # Slot 0: PV 800 W > 340 W (surplus charging)
+    assert plan.slots[0].mode == BatteryMode.ONTLADEN
+    assert "pv laden + stand-by" in plan.slots[0].reason.lower()
+    # Slot 2: PV 300 W < 340 W (small net deficit < 100 W threshold)
+    assert plan.slots[2].mode == BatteryMode.ONTLADEN
+    assert "piekvraag dekken bij zon" in plan.slots[2].reason.lower()

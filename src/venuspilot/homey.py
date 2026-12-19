@@ -103,9 +103,20 @@ class HomeyClient:
         bypass_cooldown: bool = False,
         now_utc: datetime | None = None,
     ) -> bool:
-        """Send an alert to Homey Logic Webhook (Local API) with per-key cooldown."""
-        if not self.cfg.base_url or not self.cfg.api_key or not self.cfg.alert_webhook_event:
+        """Send an alert to Homey Logic Webhook (Homey Pro 2023+ / Self-Hosted) with cooldown.
+
+        Default path `/webhook` calls `GET {base}/webhook?event={event}&tag={message}`
+        (no Bearer header required on Homey Pro 2023+). If `homey_webhook_path` contains
+        `{event}` (legacy Homey Pro 2016-2019 style), formats the path and includes Bearer auth.
+        """
+        if not self.cfg.base_url or not self.cfg.alert_webhook_event:
             logger.warning("Alert [%s] (Homey not configured): %s", alert_key, message)
+            return False
+
+        raw_path = (self.cfg.homey_webhook_path or "/webhook").strip()
+        is_legacy_template = "{event}" in raw_path
+        if is_legacy_template and not self.cfg.api_key:
+            logger.warning("Alert [%s] (Homey API key missing for legacy path): %s", alert_key, message)
             return False
 
         ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -116,14 +127,20 @@ class HomeyClient:
                 logger.debug("Suppressing duplicate alert '%s' (cooldown %.0fs left)", alert_key, self.cfg.alert_cooldown_s - elapsed)
                 return False
 
-        url = f"{self.cfg.base_url.rstrip('/')}/api/manager/logic/webhook/{self.cfg.alert_webhook_event}"
+        base = self.cfg.base_url.rstrip("/")
+        path = raw_path if raw_path.startswith("/") else f"/{raw_path}"
+        if is_legacy_template:
+            url = f"{base}{path.format(event=self.cfg.alert_webhook_event)}"
+            params = {"tag": message}
+            headers = {"Authorization": f"Bearer {self.cfg.api_key}"}
+        else:
+            url = f"{base}{path}"
+            params = {"event": self.cfg.alert_webhook_event, "tag": message}
+            headers = {}
+
         http, owns = await self._get_http()
         try:
-            resp = await http.get(
-                url,
-                headers={"Authorization": f"Bearer {self.cfg.api_key}"},
-                params={"tag": message},
-            )
+            resp = await http.get(url, headers=headers, params=params)
             resp.raise_for_status()
             self._last_alert_at[alert_key] = ts_now
             logger.info("Sent Homey alert [%s]: %s", alert_key, message)

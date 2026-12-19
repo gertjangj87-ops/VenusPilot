@@ -8,15 +8,17 @@ import httpx
 import pytest
 import respx
 
-from venuspilot.config import LocationConfig, PvPlaneConfig, TariffConfig
+from venuspilot.config import HomeyConfig, LocationConfig, PvPlaneConfig, TariffConfig
 from venuspilot.fetcher import (
     ENERGYZERO_LEGACY_URL,
     ENERGYZERO_PUBLIC_URL,
     OPEN_METEO_URL,
     _expand_insights_to_quarters,
     fetch_epex_prices,
+    fetch_homey_insights_7d,
     fetch_pv_forecast,
     parse_energyzero_public_response,
+    validate_daily_quarter_counts,
 )
 
 
@@ -141,3 +143,52 @@ def test_expand_hourly_homey_insights_to_quarters() -> None:
     assert quarters[0] == (datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc), 420.0)
     assert quarters[3] == (datetime(2026, 12, 18, 10, 45, tzinfo=timezone.utc), 420.0)
     assert quarters[4] == (datetime(2026, 12, 18, 11, 0, tzinfo=timezone.utc), 380.0)
+
+
+@pytest.mark.asyncio
+async def test_homey_insights_url_encodes_uri_and_log_id() -> None:
+    """Audit 4.3: `homey:device:<uuid>` URI must be percent-encoded in the Insights request path."""
+    cfg = HomeyConfig(base_url="http://192.168.1.10", api_key="secret-token")
+    expected_url = (
+        "http://192.168.1.10/api/manager/insights/log/"
+        "homey%3Adevice%3Aabc-123/measure_power/entry"
+    )
+    with respx.mock:
+        route = respx.get(expected_url).mock(
+            return_value=httpx.Response(
+                200,
+                json={"values": [{"t": "2026-12-18T10:00:00.000Z", "v": 410.0}]},
+            )
+        )
+        rows = await fetch_homey_insights_7d(cfg, "homey:device:abc-123", "measure_power")
+
+    assert route.call_count == 1
+    assert len(rows) == 1
+    assert rows[0][1] == 410.0
+
+
+@pytest.mark.asyncio
+async def test_fetch_epex_include_past_today_and_dst_transitions(caplog) -> None:
+    """Audit 2.1a/1.4: `include_past_today=True` keeps all 96 slots; DST 92/100 days emit no warning."""
+    # Spring DST 2027-03-28 (CET -> CEST): 92 quarters starting 2027-03-27T23:00Z
+    spring_start = datetime(2027, 3, 27, 23, 0, tzinfo=timezone.utc)
+    spring_now = datetime(2027, 3, 28, 10, 5, tzinfo=timezone.utc)
+    with respx.mock, caplog.at_level("WARNING", logger="venuspilot.fetcher"):
+        respx.get(ENERGYZERO_PUBLIC_URL).mock(
+            return_value=httpx.Response(200, json=_build_quarter_payload(spring_start, 92))
+        )
+        slots_spring, tom = await fetch_epex_prices(
+            TariffConfig(), now_utc=spring_now, tz_name="Europe/Amsterdam", include_past_today=True
+        )
+    assert tom is False
+    assert len(slots_spring) == 92
+    assert not [r for r in caplog.records if "EPEX slot count" in r.message]
+
+    # Autumn DST 2027-10-31 (CEST -> CET): 100 quarters starting 2027-10-30T22:00Z
+    autumn_start = datetime(2027, 10, 30, 22, 0, tzinfo=timezone.utc)
+    autumn_slots = parse_energyzero_public_response(_build_quarter_payload(autumn_start, 100), TariffConfig())
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="venuspilot.fetcher"):
+        counts = validate_daily_quarter_counts(autumn_slots, tz_name="Europe/Amsterdam")
+    assert counts["2027-10-31"] == 100
+    assert not [r for r in caplog.records if "EPEX slot count" in r.message]

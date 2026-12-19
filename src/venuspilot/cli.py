@@ -8,8 +8,10 @@ import logging
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
+import httpx
+
 from venuspilot.config import load_settings
-from venuspilot.fetcher import fetch_epex_prices, fetch_pv_forecast
+from venuspilot.fetcher import fetch_epex_prices, fetch_homey_insights_7d, fetch_pv_forecast
 from venuspilot.modbus import (
     FORCE_MODE_CHARGE,
     FORCE_MODE_STOP,
@@ -208,6 +210,84 @@ async def _cmd_plan_once(*, config_path: str | None, soc_pct: float, ev: bool) -
     return 0
 
 
+async def _cmd_probe_homey(*, config_path: str | None) -> int:
+    """Read-only diagnostic check for Homey Pro Local API token, AVD device, and Insights."""
+    settings = load_settings(config_path)
+    h = settings.homey
+    print(f"=== Homey Local API Probe (read-only) ===")
+    print(f"  Base URL     : {h.base_url or '(niet ingesteld)'}")
+    print(f"  Webhook pad  : {h.homey_webhook_path} (event={h.alert_webhook_event})")
+    print(f"  AVD device   : {h.avd_device_id or '(niet ingesteld)'}")
+
+    if not h.base_url or not h.api_key:
+        print("FOUT: Stel HOMEY_BASE_URL en HOMEY_API_KEY in via .env of config.yaml.")
+        return 1
+
+    base = h.base_url.rstrip("/")
+    headers = {"Authorization": f"Bearer {h.api_key}"}
+    exit_code = 0
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        # 1. Read-only check on Bearer token + AVD device capabilities
+        if h.avd_device_id:
+            url = f"{base}/api/manager/devices/device/{h.avd_device_id}"
+            try:
+                resp = await client.get(url, headers=headers)
+                resp.raise_for_status()
+                device = resp.json()
+                caps_obj = device.get("capabilitiesObj") or {}
+                print(f"  [OK] Bearer token geldig; AVD gevonden: {device.get('name', '?')!r}")
+                mapped = {
+                    "soc": h.avd_capabilities.soc,
+                    "power": h.avd_capabilities.power,
+                    "mode": h.avd_capabilities.mode,
+                    "base_load": h.avd_capabilities.base_load,
+                    "pv_factor": h.avd_capabilities.pv_factor,
+                    "rte": h.avd_capabilities.rte,
+                    "savings_today": h.avd_capabilities.savings_today,
+                }
+                for field_name, cap_id in mapped.items():
+                    if cap_id in caps_obj:
+                        val = caps_obj[cap_id].get("value")
+                        print(f"    - {field_name:<14} ({cap_id}): OK (huidige waarde={val!r})")
+                    else:
+                        print(f"    - {field_name:<14} ({cap_id}): ONTBREEKT op AVD!")
+                        exit_code = 1
+            except Exception as exc:
+                print(f"  [FOUT] AVD / Bearer token check mislukt ({url}): {exc}")
+                exit_code = 1
+        else:
+            # Generic read-only token check via devices list
+            url = f"{base}/api/manager/devices/device"
+            try:
+                resp = await client.get(url, headers=headers)
+                resp.raise_for_status()
+                data = resp.json()
+                count = len(data) if isinstance(data, dict) else 0
+                print(f"  [OK] Bearer token geldig ({count} Homey devices zichtbaar; geen AVD ID ingesteld)")
+            except Exception as exc:
+                print(f"  [FOUT] Bearer token check mislukt ({url}): {exc}")
+                exit_code = 1
+
+        # 2. Read-only check on 1 Insights log (grid first, else pv)
+        ins = h.insights
+        target_uri = ins.grid_power_uri or ins.pv_power_uri
+        target_id = ins.grid_power_id or ins.pv_power_id
+        target_label = "grid_power" if ins.grid_power_uri else "pv_power"
+        if target_uri and target_id:
+            try:
+                rows = await fetch_homey_insights_7d(h, target_uri, target_id, client=client)
+                sample = f"laatste={rows[-1][0].isoformat()} ({rows[-1][1]} W)" if rows else "leeg"
+                print(f"  [OK] Insights ({target_label}: {target_uri}/{target_id}): {len(rows)} kwartieren ({sample})")
+            except Exception as exc:
+                print(f"  [FOUT] Insights check mislukt ({target_uri}/{target_id}): {exc}")
+                exit_code = 1
+        else:
+            print("  [SKIP] Geen Homey Insights URI/ID geconfigureerd (optioneel)")
+
+    return exit_code
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="venuspilot-cli", description="VenusPilot diagnostics CLI")
     parser.add_argument("--config", default=None, help="Pad naar config.yaml")
@@ -229,6 +309,11 @@ def main() -> None:
     p_plan.add_argument("--soc", type=float, default=40.0, help="Huidige SoC (%) voor simulatie")
     p_plan.add_argument("--ev", action="store_true", help="Simuleer actieve EV-laadsessie")
 
+    sub.add_parser(
+        "probe-homey",
+        help="Read-only check op Homey Local API Bearer token, AVD-device en Insights",
+    )
+
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
 
@@ -243,6 +328,9 @@ def main() -> None:
         raise SystemExit(rc)
     if args.command == "plan-once":
         rc = asyncio.run(_cmd_plan_once(config_path=args.config, soc_pct=args.soc, ev=args.ev))
+        raise SystemExit(rc)
+    if args.command == "probe-homey":
+        rc = asyncio.run(_cmd_probe_homey(config_path=args.config))
         raise SystemExit(rc)
 
 

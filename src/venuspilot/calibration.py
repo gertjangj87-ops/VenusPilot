@@ -70,12 +70,17 @@ def calibrate_base_load_w(
     House demand reconstruction:
         P_house = P_grid + P_pv_actual - P_batt_ac
     (since P_batt_ac < 0 when discharging, subtracting it adds battery output back).
-    Defaults to 400 W, clamped to [200, 700] W; requires at least `base_load_min_samples` (48).
+    Defaults to 400 W, clamped to [200, 700] W; requires at least `base_load_min_samples` (48)
+    and `P_house >= 50 W`. Once Modbus battery telemetry exists, skips rows where
+    `batt_ac_avg_w IS NULL` (preventing AstraMeter outage backfill near 0 W from skewing P25);
+    during cold start before any Modbus poll, allows Insights rows capped at `<= 2500 W` to
+    exclude unlabeled EV charging spikes.
     """
     required_samples = min_samples if min_samples is not None else cfg.base_load_min_samples
     ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     start_utc = ts_now - timedelta(days=cfg.base_load_window_days)
     rows = storage.get_telemetry_range(start_utc, ts_now)
+    has_modbus = storage.has_any_modbus_telemetry()
 
     samples: list[float] = []
     for row in rows:
@@ -85,7 +90,15 @@ def calibrate_base_load_w(
         if grid_w is None:
             continue
 
-        batt_w = float(row.get("batt_ac_avg_w") or 0.0)
+        raw_batt = row.get("batt_ac_avg_w")
+        if raw_batt is None:
+            if has_modbus:
+                # Skip backfilled/outage rows without battery telemetry once battery is online
+                continue
+            batt_w = 0.0
+        else:
+            batt_w = float(raw_batt)
+
         pv_actual = row.get("pv_actual_w")
         pv_raw = row.get("pv_forecast_raw_w")
 
@@ -97,8 +110,12 @@ def calibrate_base_load_w(
                 continue
             p_house = float(grid_w) - batt_w
 
-        if p_house > 0.0:
-            samples.append(p_house)
+        if p_house < 50.0:
+            continue
+        if raw_batt is None and p_house > 2500.0:
+            # Cold-start Insights outlier guard against unlabeled 7.4 kW EV charging sessions
+            continue
+        samples.append(p_house)
 
     current = storage.get_state_num("base_load_w", cfg.base_load_default_w)
     if len(samples) < required_samples:
@@ -217,11 +234,17 @@ def calibrate_measured_rte(
     current_soc_pct: float,
     current_chg_kwh: float,
     current_dis_kwh: float,
+    ac_power_w: int | None = None,
+    soc_is_clean: bool = True,
+    force_post_balance: bool = False,
     now_utc: datetime | None = None,
 ) -> tuple[float, bool]:
     """Update SoC-compensated `measured_rte` using a fixed anchor.
 
-    Anchor only resets once BOTH `elapsed >= 7 days` AND `delta_chg >= 15.0 kWh`.
+    Anchor only initializes/updates/resets when battery is calm (`|ac_power_w| <= 50 W`)
+    AND `soc_is_clean` (`soc_raw == soc_filtered`, no active BMS glitch hold), or directly
+    after a completed 100% cell balance (`force_post_balance=True`).
+    Anchor only updates RTE once BOTH `elapsed >= 7 days` AND `delta_chg >= 15.0 kWh`.
     Because `batt_cfg.usable_capacity_kwh` is already in AC-dischargeable kWh:
         RTE_window = (delta_dis + delta_soc_usable_kwh) / delta_chg
     Uses alpha=0.05 and clamps to [0.74, 0.86].
@@ -231,6 +254,12 @@ def calibrate_measured_rte(
     ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     snap = storage.load_calibration(cal_cfg)
     old_rte = snap.measured_rte
+
+    anchor_ready = force_post_balance or (
+        soc_is_clean and (ac_power_w is None or abs(ac_power_w) <= 50)
+    )
+    if not anchor_ready:
+        return old_rte, False
 
     def _set_anchor() -> None:
         storage.set_state("rte_anchor_ts", value_text=ts_now.strftime("%Y-%m-%dT%H:%M:%SZ"), now_utc=ts_now)

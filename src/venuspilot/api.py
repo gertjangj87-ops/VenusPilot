@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from venuspilot.scheduler import VenusPilotEngine
@@ -52,20 +52,20 @@ def create_app(
     ) -> None:
         secret = engine.settings.api.webhook_secret
         if not secret:
+            if not engine.settings.modbus.dry_run:
+                raise HTTPException(
+                    status_code=503,
+                    detail="WEBHOOK_SECRET must be configured in live mode (DRY_RUN=false)",
+                )
             return
         supplied = x_api_key or token
         if supplied != secret:
             raise HTTPException(status_code=401, detail="Invalid or missing webhook secret")
 
     @app.get("/health")
-    async def health() -> dict[str, Any]:
-        return {
-            "status": "ok",
-            "dry_run": engine.settings.modbus.dry_run,
-            "active_mode": engine.active_mode.value,
-            "has_plan": engine.latest_plan is not None,
-            "has_telemetry": engine.latest_telemetry is not None,
-        }
+    async def health() -> JSONResponse:
+        healthy, payload = engine.health_check()
+        return JSONResponse(status_code=200 if healthy else 503, content=payload)
 
     @app.get("/api/status")
     async def api_status() -> dict[str, Any]:

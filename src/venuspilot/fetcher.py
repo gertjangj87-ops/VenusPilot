@@ -6,6 +6,7 @@ import logging
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -161,11 +162,15 @@ async def fetch_epex_prices(
     *,
     now_utc: datetime | None = None,
     tz_name: str = "Europe/Amsterdam",
+    include_past_today: bool = False,
     client: httpx.AsyncClient | None = None,
 ) -> tuple[list[PriceSlot], bool]:
     """Fetch 15-minute Dutch EPEX day-ahead prices from EnergyZero.
 
-    Returns `(slots_from_current_quarter, tomorrow_available)`.
+    Returns `(slots, tomorrow_available)`.
+    When `include_past_today=False` (default), returns slots from current quarter onwards.
+    When `include_past_today=True`, retains all 96 quarters of `local_today` (plus `local_tomorrow`
+    when available) so the planner can compute full-day `v_end` and peak thresholds without drift.
     Primary source is EnergyZero Public v1 (`INTERVAL_QUARTER`, 96 slots/day).
     Falls back to legacy hourly endpoint (expanded to 4x15m) if primary fails.
     """
@@ -214,14 +219,18 @@ async def fetch_epex_prices(
         tomorrow_available = counts.get(tomorrow_key, 0) >= 92
 
         current_quarter = _floor_to_quarter(ts_now)
-        # Keep only slots from current quarter onwards (and cap at tomorrow end)
-        filtered = [s for s in slots if s.start_utc >= current_quarter]
-
-        # If tomorrow is NOT yet fully available, strictly keep only today's remaining slots
-        if not tomorrow_available:
-            today_key = local_today.strftime("%Y-%m-%d")
+        today_key = local_today.strftime("%Y-%m-%d")
+        allowed_days = {today_key, tomorrow_key} if tomorrow_available else {today_key}
+        if include_past_today:
             filtered = [
-                s for s in filtered if s.start_utc.astimezone(tz).strftime("%Y-%m-%d") == today_key
+                s for s in slots if s.start_utc.astimezone(tz).strftime("%Y-%m-%d") in allowed_days
+            ]
+        else:
+            filtered = [
+                s
+                for s in slots
+                if s.start_utc >= current_quarter
+                and s.start_utc.astimezone(tz).strftime("%Y-%m-%d") in allowed_days
             ]
 
         return filtered, tomorrow_available
@@ -353,7 +362,9 @@ async def fetch_homey_insights_7d(
     if not homey_cfg.api_key or not uri or not log_id:
         return []
 
-    url = f"{homey_cfg.base_url.rstrip('/')}/api/manager/insights/log/{uri}/{log_id}/entry"
+    enc_uri = quote(uri, safe="")
+    enc_log_id = quote(log_id, safe="")
+    url = f"{homey_cfg.base_url.rstrip('/')}/api/manager/insights/log/{enc_uri}/{enc_log_id}/entry"
     headers = {"Authorization": f"Bearer {homey_cfg.api_key}"}
 
     owns_client = client is None

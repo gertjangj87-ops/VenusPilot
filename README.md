@@ -20,7 +20,15 @@ Headless tactisch & strategisch aansturingssysteem voor de **Marstek Venus E 3.0
 
 ## Snelstart (Proxmox / Docker)
 
-### 1. Configuratie aanmaken
+### 1. Eenmalige Marstek-app & configuratie voorbereiden
+
+**Stel eerst eenmalig in de Marstek-app in (vóór koppeling):**
+- **Harde vermogenslimiet:** zet het maximale laad-/ontlaadvermogen in de Marstek-app op **`800 W`** bij aansluiting op een gedeelde 16 A eindgroep (hardwarematig veiligheidsplafond).
+- **Back-up / off-grid poort:** zet **uit** als je deze niet gebruikt (verlaagt standby-eigenverbruik).
+- **Bluetooth:** schakel na eerste installatie **uit** (beperkt lokaal aanvalsoppervlak; alles loopt via bedrade UTP + firmware V144+).
+- **Firmware:** werk eenmalig bij naar een stabiele V144+-versie en **update daarna niet blind** (optioneel de accu in je router blokkeren van internet).
+
+Maak daarna de lokale configuratiebestanden aan:
 
 ```bash
 cp .env.example .env
@@ -32,19 +40,22 @@ Vul in `.env` in:
 - `MARSTEK_HOST` (vast IP van de bedrade Marstek Venus E 3.0)
 - `HOMEY_DONGLE_WS_URL` (zet eerst **Local API** aan op je Homey Energy Dongle)
 - `HOMEY_BASE_URL`, `HOMEY_API_KEY` en `HOMEY_AVD_DEVICE_ID`
+- `WEBHOOK_SECRET` (willekeurige sleutel — **verplicht** zodra `DRY_RUN=false`, anders fail-closed HTTP `503`)
 - Laat **`DRY_RUN=true`** (Shadow Mode) voor dag 1!
 
 Pas in `config/config.yaml` aan:
 - `location` (latitude/longitude) en `pv_planes` (`kwp`, `tilt`, `azimuth` — let op: `0 = Zuid`, `-90 = Oost`, `+90 = West`)
 - `homey.avd_capabilities` en optioneel `homey.insights`
+- Zet `planner.ev_block_grid_charging: true` als je EV-laadpaal op een 1-fase aansluiting of gedeelde groep zonder dynamische load-balancing zit.
 
-### 2. Hardware-check op de Marstek (aanbevolen vóór live-gang)
+### 2. Hardware- & Homey-check (aanbevolen vóór live-gang)
 
-Bouw de image éénmalig en controleer live je Modbus-registers:
+Bouw de image éénmalig en controleer live zowel je Marstek Modbus-registers als je Homey Local API:
 
 ```bash
 docker compose build p1-bridge
 docker compose run --rm venuspilot python -m venuspilot.cli probe-modbus
+docker compose run --rm venuspilot python -m venuspilot.cli probe-homey
 ```
 
 Optioneel kun je met twee veilige korte tests (herstellen automatisch de oorspronkelijke registers) verifiëren of:
@@ -70,12 +81,13 @@ Controleer:
 ### 4. Homey Flows
 
 1. **EV-laadpaal → VenusPilot:**
-   - *ALS* laadpaal start → `POST http://<proxmox-ip>:8080/api/ev` met body `{"charging": true}` (schakelt direct `<1s` naar `EV-PAUZE`).
-   - *ALS* laadpaal stopt → `POST http://<proxmox-ip>:8080/api/ev` met body `{"charging": false}` (laat na 45s debounce weer los).
-2. **Pushmeldingen:**
+   - *ALS* laadpaal start → `POST http://<proxmox-ip>:8080/api/ev` met header `X-API-Key: <WEBHOOK_SECRET>` (of query-param `?token=<WEBHOOK_SECRET>`) en JSON-body `{"charging": true}` (schakelt direct `<1s` naar `EV-PAUZE`).
+   - *ALS* laadpaal stopt → `POST http://<proxmox-ip>:8080/api/ev` met dezelfde `X-API-Key` / `?token=` en body `{"charging": false}` (laat na 45s persistente debounce weer los).
+2. **Pushmeldingen (Homey Pro 2023+ / Self-Hosted):**
+   - VenusPilot roept `GET http://<homey-ip>/webhook?event=venuspilot_alert&tag=<bericht>` aan.
    - *ALS* Logic Webhook `venuspilot_alert` ontvangen → stuur pushmelding met tag.
 3. **Homey Dashboard:**
-   - Voeg een web-widget (iframe) toe met URL `http://<proxmox-ip>:8080/schedule`.
+   - Voeg een web-widget (iframe) toe met URL `http://<proxmox-ip>:8080/schedule` (alleen lokaal LAN / Tailscale; let op mixed-content bij `https://`).
 
 ### 5. Live gaan (Dag 2+)
 

@@ -156,8 +156,12 @@ class BalanceMonitor:
 
     def __init__(self, modbus_cfg: ModbusConfig) -> None:
         self.cfg = modbus_cfg
-        self._high_soc_since: datetime | None = None
+        # Cumulative elapsed seconds at SoC >= 98% in an active charging context
+        # (paused rather than wiped during price-peak pauses in NEUTRAAL).
+        self._high_soc_elapsed_s: float = 0.0
+        self._last_high_soc_obs: datetime | None = None
         self._taper_since: datetime | None = None
+        self._taper_high_power_streak: int = 0
 
     def status(
         self,
@@ -189,48 +193,71 @@ class BalanceMonitor:
         """Observe live telemetry during balancing. Returns `True` when 100% balance is complete.
 
         Only advances/completes timers when the battery is genuinely in a charging context
-        (`LADEN`, `NEUTRAAL` with real PV surplus > 100 W, or firmware auto-reset of `42010 -> 0`
-        during `LADEN` at `SoC >= 99%`). Prevents false completion during a peak pause in `NEUTRAAL`.
+        (`LADEN`, `NEUTRAAL`/`ONTLADEN` with real PV surplus > 100 W, or firmware auto-reset
+        of `42010 -> 0` during `LADEN` at `SoC >= 99%`).
+        During a peak pause in `NEUTRAAL`, `_high_soc_elapsed_s` is paused (preserving progress)
+        while the taper timer is cleared; `_taper_since` only resets after 2 consecutive polls
+        with `|AC| > 80 W` so oscillating BMS balancing currents (40-120 W) do not discard progress.
         """
         if not is_actively_charging_context and not firmware_reset_done:
-            self.reset()
+            # Pause cumulative timeout timer (do NOT wipe accumulated seconds unless SoC drops < 98%)
+            self._last_high_soc_obs = None
+            if soc_pct < 98.0:
+                self._high_soc_elapsed_s = 0.0
+            self._taper_since = None
+            self._taper_high_power_streak = 0
             return False
 
         ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
 
         if soc_pct >= 98.0:
-            if self._high_soc_since is None:
-                self._high_soc_since = ts_now
-            if (ts_now - self._high_soc_since) >= timedelta(minutes=self.cfg.balance_timeout_minutes):
+            if self._last_high_soc_obs is not None:
+                dt_s = max(0.0, (ts_now - self._last_high_soc_obs).total_seconds())
+                self._high_soc_elapsed_s += dt_s
+            self._last_high_soc_obs = ts_now
+            if self._high_soc_elapsed_s >= self.cfg.balance_timeout_minutes * 60.0:
                 logger.info(
-                    "100%% balancing completed via hard safety timeout (%d min at SoC>=98%%)",
+                    "100%% balancing completed via hard safety timeout (%d min cumulative at SoC>=98%%)",
                     self.cfg.balance_timeout_minutes,
                 )
                 self.reset()
                 return True
         else:
-            self._high_soc_since = None
+            self._high_soc_elapsed_s = 0.0
+            self._last_high_soc_obs = None
 
-        if soc_pct >= 99.0 and (firmware_reset_done or abs(ac_power_w) <= self.cfg.balance_taper_w):
-            if self._taper_since is None:
-                self._taper_since = ts_now
-            if (ts_now - self._taper_since) >= timedelta(minutes=self.cfg.balance_taper_minutes):
-                logger.info(
-                    "100%% balancing completed via low taper current (|P|<=%dW for %d min at SoC=%.1f%%)",
-                    self.cfg.balance_taper_w,
-                    self.cfg.balance_taper_minutes,
-                    soc_pct,
-                )
-                self.reset()
-                return True
+        if soc_pct >= 99.0:
+            if firmware_reset_done or abs(ac_power_w) <= self.cfg.balance_taper_w:
+                self._taper_high_power_streak = 0
+                if self._taper_since is None:
+                    self._taper_since = ts_now
+                if (ts_now - self._taper_since) >= timedelta(minutes=self.cfg.balance_taper_minutes):
+                    logger.info(
+                        "100%% balancing completed via low taper current (|P|<=%dW for %d min at SoC=%.1f%%)",
+                        self.cfg.balance_taper_w,
+                        self.cfg.balance_taper_minutes,
+                        soc_pct,
+                    )
+                    self.reset()
+                    return True
+            elif abs(ac_power_w) > 80:
+                self._taper_high_power_streak += 1
+                if self._taper_high_power_streak >= 2:
+                    self._taper_since = None
+            else:
+                # 50 W < |AC| <= 80 W: neither advances start nor breaks an active taper window
+                self._taper_high_power_streak = 0
         else:
             self._taper_since = None
+            self._taper_high_power_streak = 0
 
         return False
 
     def reset(self) -> None:
-        self._high_soc_since = None
+        self._high_soc_elapsed_s = 0.0
+        self._last_high_soc_obs = None
         self._taper_since = None
+        self._taper_high_power_streak = 0
 
 
 @dataclass(frozen=True)
@@ -266,6 +293,7 @@ class MarstekModbusDriver:
         self.balance_monitor = BalanceMonitor(modbus_cfg)
         self._last_applied: ModeCommand | None = None
         self._last_verified_registers: dict[int, int] = {}
+        self._drift_detected: bool = False
         self._first_failure_at: datetime | None = None
         self._outage_alerted: bool = False
         self.poll_successes: int = 0
@@ -277,6 +305,16 @@ class MarstekModbusDriver:
 
     def invalidate_verified_registers(self) -> None:
         self._last_verified_registers.clear()
+
+    def consume_drift(self) -> bool:
+        """Return True once if `poll()` detected external register drift requiring recovery write."""
+        flag = self._drift_detected
+        self._drift_detected = False
+        return flag
+
+    async def _inter_request_pause(self) -> None:
+        if self.cfg.inter_request_delay_ms > 0:
+            await asyncio.sleep(self.cfg.inter_request_delay_ms / 1000.0)
 
     async def close(self) -> None:
         async with self._lock:
@@ -314,20 +352,33 @@ class MarstekModbusDriver:
             raise IOError(f"Modbus write error at reg {address} value={value}: {resp}")
 
     async def poll(self, *, now_utc: datetime | None = None) -> ModbusTelemetry:
-        """Read all live metrics and control registers under the single connection lock."""
+        """Read all live metrics and control registers under the single connection lock.
+
+        Seeds `_last_verified_registers` on cold start (avoiding unnecessary cold-start
+        `42010=0` writes when already `0`) and detects external register drift against
+        `_last_applied` (ignoring firmware auto-reset of `42010 -> 0` when LADEN reached target SoC).
+        """
         self.poll_attempts += 1
         ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         async with self._lock:
             try:
                 await self._ensure_connected()
                 batt_block = await self._read_regs(REG_BATT_VOLTAGE, 5)    # 32100..32104
+                await self._inter_request_pause()
                 ac_block = await self._read_regs(REG_AC_VOLTAGE, 4)        # 32200..32203
+                await self._inter_request_pause()
                 energy_block = await self._read_regs(REG_TOTAL_CHARGE_KWH, 4)  # 33000..33003
+                await self._inter_request_pause()
                 inv_state = (await self._read_regs(REG_INVERTER_STATE, 1))[0]
+                await self._inter_request_pause()
                 rs485_ctrl = (await self._read_regs(REG_RS485_CONTROL, 1))[0]
+                await self._inter_request_pause()
                 force_block = await self._read_regs(REG_FORCE_MODE, 2)     # 42010..42011
+                await self._inter_request_pause()
                 force_chg_w = (await self._read_regs(REG_FORCE_CHARGE_W, 1))[0]
+                await self._inter_request_pause()
                 work_mode = (await self._read_regs(REG_USER_WORK_MODE, 1))[0]
+                await self._inter_request_pause()
                 limit_block = await self._read_regs(REG_MAX_CHARGE_W, 2)   # 44002..44003
             except Exception:
                 if self._first_failure_at is None:
@@ -357,6 +408,17 @@ class MarstekModbusDriver:
         total_chg = round(_to_uint32(energy_block[0], energy_block[1]) * 0.01, 2)
         total_dis = round(_to_uint32(energy_block[2], energy_block[3]) * 0.01, 2)
 
+        polled_ctrl = {
+            REG_RS485_CONTROL: rs485_ctrl,
+            REG_FORCE_MODE: force_block[0],
+            REG_TARGET_SOC: force_block[1],
+            REG_FORCE_CHARGE_W: force_chg_w,
+            REG_USER_WORK_MODE: work_mode,
+            REG_MAX_CHARGE_W: limit_block[0],
+            REG_MAX_DISCHARGE_W: limit_block[1],
+        }
+        self._reconcile_polled_registers(polled_ctrl, soc_filtered=soc_filtered)
+
         return ModbusTelemetry(
             timestamp=ts_now,
             battery_voltage_v=batt_v,
@@ -377,6 +439,56 @@ class MarstekModbusDriver:
             max_charge_reg=limit_block[0],
             max_discharge_reg=limit_block[1],
         )
+
+    def _reconcile_polled_registers(
+        self,
+        polled_ctrl: dict[int, int],
+        *,
+        soc_filtered: float,
+    ) -> None:
+        """Seed cold-start register cache and detect external drift against `_last_applied`."""
+        if not self._last_verified_registers:
+            # Cold-start seeding: prevents writing 42010=0 on boot if already 0
+            self._last_verified_registers = dict(polled_ctrl)
+            return
+
+        if self.cfg.dry_run or self._last_applied is None:
+            # Shadow Mode or before first commanded mode: keep snapshot fresh without flagging drift
+            if self._last_applied is None:
+                self._last_verified_registers = dict(polled_ctrl)
+            return
+
+        cmd = self._last_applied
+        expected = dict(self.build_register_writes(cmd))
+
+        # Exemption: during LADEN, Marstek firmware automatically resets 42010 -> 0 once target SoC reached
+        if cmd.mode == BatteryMode.LADEN:
+            exp_soc = int(
+                max(
+                    self.battery_cfg.min_soc_pct,
+                    min(self.battery_cfg.max_soc_pct, cmd.target_soc_pct),
+                )
+            )
+            target_reached = soc_filtered >= (exp_soc - 1.0) or soc_filtered >= 99.0
+            if polled_ctrl.get(REG_FORCE_MODE) == FORCE_MODE_STOP and target_reached:
+                self._last_verified_registers = dict(polled_ctrl)
+                return
+
+        mismatches = [
+            f"{addr}: got={polled_ctrl.get(addr)} exp={exp_val}"
+            for addr, exp_val in expected.items()
+            if polled_ctrl.get(addr) != exp_val
+        ]
+        if mismatches:
+            logger.warning(
+                "Modbus register drift detected during poll (mode=%s): %s; clearing verified cache for recovery",
+                cmd.mode.value,
+                ", ".join(mismatches),
+            )
+            self._last_verified_registers.clear()
+            self._drift_detected = True
+        else:
+            self._last_verified_registers = dict(polled_ctrl)
 
     def check_outage(self, *, now_utc: datetime | None = None) -> tuple[bool, bool]:
         """Return `(should_alert_outage, should_alert_recovery)`."""
@@ -557,10 +669,12 @@ class MarstekModbusDriver:
         Returns `(verified_ok, did_write)`.
         In Shadow Mode (`dry_run=True`), logs exact register diff and writes NOTHING.
         """
-        if not force and self._last_applied == cmd and self._last_verified_registers:
-            return True, False
-
         full_writes = self.build_register_writes(cmd)
+        cache_matches_all = bool(self._last_verified_registers) and all(
+            self._last_verified_registers.get(addr) == val for addr, val in full_writes
+        )
+        if not force and self._last_applied == cmd and cache_matches_all:
+            return True, False
 
         if self.cfg.dry_run:
             pending = (
@@ -607,7 +721,9 @@ class MarstekModbusDriver:
                 if not pending:
                     self._last_applied = cmd
                     return True, False
-                for addr, val in pending:
+                for idx_w, (addr, val) in enumerate(pending):
+                    if idx_w > 0:
+                        await self._inter_request_pause()
                     await self._write_reg(addr, val)
                 did_write_any = True
 
@@ -617,10 +733,15 @@ class MarstekModbusDriver:
             async with self._lock:
                 await self._ensure_connected()
                 soc_raw = float((await self._read_regs(REG_BATT_SOC, 1))[0])
+                await self._inter_request_pause()
                 rs485_ctrl = (await self._read_regs(REG_RS485_CONTROL, 1))[0]
+                await self._inter_request_pause()
                 force_block = await self._read_regs(REG_FORCE_MODE, 2)
+                await self._inter_request_pause()
                 force_chg_w = (await self._read_regs(REG_FORCE_CHARGE_W, 1))[0]
+                await self._inter_request_pause()
                 work_mode = (await self._read_regs(REG_USER_WORK_MODE, 1))[0]
+                await self._inter_request_pause()
                 limit_block = await self._read_regs(REG_MAX_CHARGE_W, 2)
 
             ok, detail = self._verify_readback(

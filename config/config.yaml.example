@@ -52,11 +52,19 @@ planner:
   # Extra veiligheidsmarge (€/kWh) ALLEEN op netladen (c_grid) in de LP; niet op PV-opslag
   min_arbitrage_margin_eur: 0.02
   tie_breaker_eur_per_kwh: 0.001
+  # Cutoff-hysterese op NEUTRAAL <-> ONTLADEN tegen kwartierruis/EEPROM-slijtage (0 = uit)
+  mode_hysteresis_eur: 0.015
+  # Min. aantal aaneengesloten kwartieren voor een nieuw LADEN-blok (m.u.v. negatieve spot/balans)
+  min_charge_block_quarters: 2
   # Debounce bij EV stoppen (`charging: false`): 30-60s voorkomt klapperen;
   # bij `charging: true` schakelt EV-PAUZE altijd direct (<1s).
   ev_release_debounce_s: 45
   # Harde veiligheidstimeout voor EV-PAUZE (overleeft container-herstarts via SQLite)
   ev_max_pause_hours: 12.0
+  # Laat default op `false` zodat de accu op goedkope EV-nachten mag meeladen.
+  # BELANGRIJK: zet op `true` bij een 1-fase aansluiting of gedeelde groep zonder dynamische
+  # load-balancing op je laadpaal, zodat 800 W netladen + EV-laadpaal de zekering niet overbelast!
+  ev_block_grid_charging: false
   allow_grid_export_arbitrage: false
 
 calibration:
@@ -85,6 +93,7 @@ modbus:
   port: 502
   unit_id: 1
   timeout_s: 5.0
+  inter_request_delay_ms: 50    # Korte pauze tussen opeenvolgende Modbus-requests
   poll_interval_s: 30
   dry_run: true                 # Shadow Mode standaard AAN
   # "max_discharge_zero": Zelfconsumptie (43000=1) met 44003=0 (vangt PV-overschot op!)
@@ -122,6 +131,9 @@ homey:
   api_key: ""                   # Vul in via HOMEY_API_KEY in .env
   avd_device_id: ""             # Vul in via HOMEY_AVD_DEVICE_ID in .env
   push_interval_s: 60
+  # Homey Pro (Early 2023+) / Self-Hosted lokale Logic Webhook URL: GET {base_url}/webhook?event=...&tag=...
+  # (Voor oude Homey Pro 2016-2019: "/api/manager/logic/webhook/{event}")
+  homey_webhook_path: "/webhook"
   alert_webhook_event: "venuspilot_alert"
   alert_cooldown_s: 1800
   # Zet op true om gepushte AVD-vermogen om te keren (+ ontladen / - laden voor Homey Energy)

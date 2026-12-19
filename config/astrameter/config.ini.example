@@ -11,8 +11,9 @@
 [GENERAL]
 # Emuleer Marstek CT002 (aanbevolen voor Venus E 3.0) of shellypro3em
 DEVICE_TYPE = ct002
-POLL_INTERVAL = 1
 THROTTLE_INTERVAL = 0
+# Sluit onbeveiligd wegschrijven via de AstraMeter web-UI (:52500 op host-netwerk) af
+DASHBOARD_ALLOW_WRITE = False
 
 [JSON_HTTP]
 URL = http://127.0.0.1:8081/api/p1

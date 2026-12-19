@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
+import signal
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -138,10 +140,6 @@ class DsmrStreamBuffer:
             text = chunk
 
         self._buf += text
-        if len(self._buf) > _MAX_BUFFER_CHARS:
-            # Keep tail starting at the last `/` to avoid unbounded growth
-            last_slash = self._buf.rfind("/")
-            self._buf = self._buf[last_slash:] if last_slash != -1 else ""
 
         telegrams: list[str] = []
         while True:
@@ -170,6 +168,16 @@ class DsmrStreamBuffer:
             telegrams.append(self._buf[:end])
             self._buf = self._buf[end:]
 
+        # Hard memory cap AFTER extracting any complete valid telegrams:
+        # keep only a bounded tail starting at a later `/` (index > 0), or drop completely
+        # if `/` is at index 0 with > _MAX_BUFFER_CHARS of garbage and no `!` (prevents OOM!).
+        if len(self._buf) > _MAX_BUFFER_CHARS:
+            last_slash = self._buf.rfind("/")
+            if last_slash > 0 and (len(self._buf) - last_slash) <= _MAX_BUFFER_CHARS:
+                self._buf = self._buf[last_slash:]
+            else:
+                self._buf = ""
+
         return telegrams
 
 
@@ -178,6 +186,7 @@ class BridgeState:
     """In-memory live telemetry and health counters for the P1 bridge."""
 
     stale_after_s: float = 15.0
+    stale_http_mode: str = "503"
     latest: P1Reading | None = None
     connected: bool = False
     telegrams_received: int = 0
@@ -217,10 +226,16 @@ class BridgeState:
         stale = age_s > self.stale_after_s
         if stale and not self._was_stale:
             self._was_stale = True
+            action = (
+                "returning 0 W (stale_http_mode=zero)"
+                if self.stale_http_mode == "zero"
+                else "returning HTTP 503"
+            )
             logger.warning(
-                "P1 data became STALE (age=%.1fs > %.1fs threshold); returning HTTP 503",
+                "P1 data became STALE (age=%.1fs > %.1fs threshold); %s",
                 age_s,
                 self.stale_after_s,
+                action,
             )
         return {
             "power_w": self.latest.power_w,
@@ -301,8 +316,23 @@ def create_p1_bridge_app(
     start_ws_task: bool = True,
 ) -> tuple[FastAPI, BridgeState]:
     """Create FastAPI application for the standalone P1-Bridge service."""
-    state = BridgeState(stale_after_s=config.stale_after_s)
+    state = BridgeState(
+        stale_after_s=config.stale_after_s,
+        stale_http_mode=config.stale_http_mode,
+    )
     stop_event = asyncio.Event()
+    ws_task_holder: list[asyncio.Task[None]] = []
+
+    def _on_ws_task_done(done_task: asyncio.Task[None]) -> None:
+        if stop_event.is_set() or done_task.cancelled():
+            return
+        exc = done_task.exception()
+        logger.critical(
+            "Background task '%s' exited unexpectedly (exc=%r); sending SIGTERM for clean restart",
+            done_task.get_name(),
+            exc,
+        )
+        os.kill(os.getpid(), signal.SIGTERM)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -312,6 +342,8 @@ def create_p1_bridge_app(
                 consume_dongle_websocket(config.dongle_ws_url, state, stop_event),
                 name="homey-dongle-ws",
             )
+            task.add_done_callback(_on_ws_task_done)
+            ws_task_holder.append(task)
         try:
             yield
         finally:
@@ -339,10 +371,14 @@ def create_p1_bridge_app(
         return JSONResponse(status_code=200, content=snap)
 
     @app.get("/health")
-    async def get_health() -> dict[str, Any]:
+    async def get_health() -> JSONResponse:
         snap = state.snapshot()
-        return {
-            "status": "ok" if (state.connected and not snap["stale"]) else "degraded",
+        task_alive = not ws_task_holder or not ws_task_holder[0].done()
+        payload = {
+            "status": "ok" if (task_alive and state.connected and not snap["stale"]) else (
+                "unhealthy" if not task_alive else "degraded"
+            ),
+            "task_alive": task_alive,
             "connected": state.connected,
             "stale": snap["stale"],
             "age_s": snap["age_s"],
@@ -352,6 +388,7 @@ def create_p1_bridge_app(
             "reconnects": state.reconnects,
             "last_error": state.last_error,
         }
+        return JSONResponse(status_code=200 if task_alive else 503, content=payload)
 
     return app, state
 
