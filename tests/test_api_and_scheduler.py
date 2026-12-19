@@ -103,7 +103,16 @@ def test_api_endpoints_auth_and_schedule_widget() -> None:
     client = TestClient(app)
 
     assert client.get("/health").status_code == 200
-    assert client.get("/api/status").json()["dry_run"] is True
+    status_body = client.get("/api/status").json()
+    assert status_body["dry_run"] is True
+    assert set(status_body["calibration"]["load_profile_w"].keys()) == {
+        "nacht",
+        "ochtend",
+        "middag",
+        "avondpiek",
+        "late_avond",
+    }
+    assert status_body["calibration"]["base_load_w"] == status_body["calibration"]["load_profile_w"]["nacht"]
     assert client.get("/api/schedule").status_code == 200
 
     widget = client.get("/schedule")

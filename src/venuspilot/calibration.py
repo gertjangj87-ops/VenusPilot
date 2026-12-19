@@ -4,14 +4,15 @@ and daily mirror summary computation."""
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta, timezone
+from collections import defaultdict
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import numpy as np
 
 from venuspilot.config import BatteryConfig, CalibrationConfig
 from venuspilot.models import DailySummary
-from venuspilot.storage import Storage
+from venuspilot.storage import Storage, _parse_iso
 
 logger = logging.getLogger("venuspilot.calibration")
 
@@ -58,31 +59,68 @@ def compute_savings_eur(rows: list[dict]) -> tuple[float, float, float]:
     return round(savings, 4), round(charged_kwh, 3), round(discharged_kwh, 3)
 
 
-def calibrate_base_load_w(
+def _expected_quarters_for_day(
+    local_day: date,
+    cfg: CalibrationConfig,
+    tz: ZoneInfo,
+) -> dict[str, int]:
+    """Compute exact DST-aware 15-minute slot count per load-profile block on `local_day`."""
+    next_day = local_day + timedelta(days=1)
+    start_utc = datetime(local_day.year, local_day.month, local_day.day, 0, 0, tzinfo=tz).astimezone(timezone.utc)
+    end_utc = datetime(next_day.year, next_day.month, next_day.day, 0, 0, tzinfo=tz).astimezone(timezone.utc)
+    counts: dict[str, int] = defaultdict(int)
+    cur = start_utc
+    while cur < end_utc:
+        blk = cfg.block_for_hour(cur.astimezone(tz).hour)
+        counts[blk.name] += 1
+        cur += timedelta(minutes=15)
+    return dict(counts)
+
+
+def calibrate_load_profile_w(
     storage: Storage,
     cfg: CalibrationConfig,
     *,
+    tz_name: str = "Europe/Amsterdam",
     now_utc: datetime | None = None,
-    min_samples: int | None = None,
-) -> float:
-    """Estimate `base_load_w` as P25 of battery-corrected household consumption over 7 days.
+) -> dict[str, float]:
+    """Calibrate the 5 configurable daily load-profile blocks as P50 of daily block means.
 
-    House demand reconstruction:
-        P_house = P_grid + P_pv_actual - P_batt_ac
-    (since P_batt_ac < 0 when discharging, subtracting it adds battery output back).
-    Defaults to 400 W, clamped to [200, 700] W; requires at least `base_load_min_samples` (48)
-    and `P_house >= 50 W`. Once Modbus battery telemetry exists, skips rows where
-    `batt_ac_avg_w IS NULL` (preventing AstraMeter outage backfill near 0 W from skewing P25);
-    during cold start before any Modbus poll, allows Insights rows capped at `<= 2500 W` to
-    exclude unlabeled EV charging spikes.
+    Runs daily at 03:15 local over the last `load_profile_window_days` (7) completed local
+    calendar days `[D-7 00:00, D 00:00)` in `tz_name`:
+      1. Filters valid quarters (`ev_charging == 0`, `grid_avg_w IS NOT NULL`, skips
+         `batt_ac_avg_w IS NULL` once Modbus exists or caps cold-start at `<= 2500 W`,
+         skips daytime `pv_actual_w IS NULL` when `pv_forecast_raw_w >= 20 W`, requires
+         `P_house >= 50 W`, does NOT cap at `max_discharge_w` so airco/cooking stay intact).
+      2. Groups by `(local_date, block_name)` and computes arithmetic daily mean when
+         valid quarter coverage >= `load_profile_min_day_coverage` (0.60) of that DST-exact day.
+      3. Takes median (P50) across valid days once >= `load_profile_min_days` (3) exist,
+         clamped to `[block.min_w, block.max_w]`.
+      4. Fallback when a block has < 3 valid days: calibrated `nacht` (clamped to block bounds),
+         or `block.default_w` if `nacht` itself is not yet calibrated.
+      5. Persists `load_profile_w` JSON and syncs `base_load_w` = `nacht` (Homey AVD / daily_summary).
     """
-    required_samples = min_samples if min_samples is not None else cfg.base_load_min_samples
+    tz = ZoneInfo(tz_name)
     ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    start_utc = ts_now - timedelta(days=cfg.base_load_window_days)
-    rows = storage.get_telemetry_range(start_utc, ts_now)
+    local_today = ts_now.astimezone(tz).date()
+    local_end = datetime(local_today.year, local_today.month, local_today.day, 0, 0, tzinfo=tz)
+    first_day = local_today - timedelta(days=cfg.load_profile_window_days)
+    local_start = datetime(first_day.year, first_day.month, first_day.day, 0, 0, tzinfo=tz)
+
+    expected_per_day_block: dict[tuple[str, str], int] = {}
+    for offset in range(cfg.load_profile_window_days):
+        d = first_day + timedelta(days=offset)
+        d_key = d.strftime("%Y-%m-%d")
+        for blk_name, cnt in _expected_quarters_for_day(d, cfg, tz).items():
+            expected_per_day_block[(d_key, blk_name)] = cnt
+
+    rows = storage.get_telemetry_range(
+        local_start.astimezone(timezone.utc),
+        local_end.astimezone(timezone.utc),
+    )
     has_modbus = storage.has_any_modbus_telemetry()
 
-    samples: list[float] = []
+    grouped: dict[tuple[str, str], list[float]] = defaultdict(list)
     for row in rows:
         if row.get("ev_charging"):
             continue
@@ -93,7 +131,6 @@ def calibrate_base_load_w(
         raw_batt = row.get("batt_ac_avg_w")
         if raw_batt is None:
             if has_modbus:
-                # Skip backfilled/outage rows without battery telemetry once battery is online
                 continue
             batt_w = 0.0
         else:
@@ -101,11 +138,9 @@ def calibrate_base_load_w(
 
         pv_actual = row.get("pv_actual_w")
         pv_raw = row.get("pv_forecast_raw_w")
-
         if pv_actual is not None:
             p_house = float(grid_w) + float(pv_actual) - batt_w
         else:
-            # Without measured PV, only use dark/low-irradiance slots so solar doesn't skew P25
             if pv_raw is not None and float(pv_raw) >= 20.0:
                 continue
             p_house = float(grid_w) - batt_w
@@ -113,25 +148,77 @@ def calibrate_base_load_w(
         if p_house < 50.0:
             continue
         if raw_batt is None and p_house > 2500.0:
-            # Cold-start Insights outlier guard against unlabeled 7.4 kW EV charging sessions
             continue
-        samples.append(p_house)
 
-    current = storage.get_state_num("base_load_w", cfg.base_load_default_w)
-    if len(samples) < required_samples:
-        logger.info(
-            "Keeping base_load_w=%.1f W (only %d/%d valid samples)",
-            current,
-            len(samples),
-            required_samples,
+        slot_dt = _parse_iso(row.get("slot_start"))
+        if slot_dt is None:
+            continue
+        dt_local = slot_dt.astimezone(tz)
+        day_key = dt_local.strftime("%Y-%m-%d")
+        blk = cfg.block_for_hour(dt_local.hour)
+        grouped[(day_key, blk.name)].append(p_house)
+
+    daily_means: dict[str, list[float]] = defaultdict(list)
+    for (day_key, blk_name), vals in grouped.items():
+        expected_q = expected_per_day_block.get((day_key, blk_name), 0)
+        if expected_q > 0 and (len(vals) / expected_q) >= cfg.load_profile_min_day_coverage:
+            daily_means[blk_name].append(float(np.mean(vals)))
+
+    night_blk = cfg.night_block
+    night_means = daily_means.get(night_blk.name, [])
+    if len(night_means) >= cfg.load_profile_min_days:
+        night_val = round(
+            _clamp(float(np.median(night_means)), night_blk.min_w, night_blk.max_w),
+            1,
         )
-        return current
+        night_calibrated = True
+    else:
+        existing_night = storage.get_state_row("base_load_w")
+        if existing_night is not None and existing_night["value_num"] is not None:
+            night_val = round(
+                _clamp(float(existing_night["value_num"]), night_blk.min_w, night_blk.max_w),
+                1,
+            )
+            night_calibrated = True
+        else:
+            night_val = round(float(night_blk.default_w), 1)
+            night_calibrated = False
 
-    p25 = float(np.percentile(samples, 25))
-    calibrated = round(_clamp(p25, cfg.base_load_min_w, cfg.base_load_max_w), 1)
-    storage.set_state("base_load_w", value_num=calibrated, now_utc=ts_now)
-    logger.info("Calibrated base_load_w=%.1f W (raw P25=%.1f W, n=%d)", calibrated, p25, len(samples))
-    return calibrated
+    profile: dict[str, float] = {}
+    summary_parts: list[str] = []
+    for blk in cfg.load_profile_blocks:
+        means = daily_means.get(blk.name, [])
+        if len(means) >= cfg.load_profile_min_days:
+            val = round(_clamp(float(np.median(means)), blk.min_w, blk.max_w), 1)
+            src = f"p50({len(means)}d)"
+        elif night_calibrated:
+            val = round(_clamp(night_val, blk.min_w, blk.max_w), 1)
+            src = f"fb:{night_blk.name}({len(means)}d)"
+        else:
+            val = round(float(blk.default_w), 1)
+            src = f"default({len(means)}d)"
+        profile[blk.name] = val
+        summary_parts.append(f"{blk.name}={val:.0f}W[{src}]")
+
+    storage.save_load_profile(profile, now_utc=ts_now)
+    if night_calibrated:
+        storage.set_state("base_load_w", value_num=profile[night_blk.name], now_utc=ts_now)
+
+    logger.info("Calibrated load_profile_w: %s", ", ".join(summary_parts))
+    return profile
+
+
+def calibrate_base_load_w(
+    storage: Storage,
+    cfg: CalibrationConfig,
+    *,
+    tz_name: str = "Europe/Amsterdam",
+    now_utc: datetime | None = None,
+    min_samples: int | None = None,  # noqa: ARG001 - kept for backwards signature compatibility
+) -> float:
+    """Calibrate 5-block `load_profile_w` and return the `nacht` block value (`base_load_w`)."""
+    profile = calibrate_load_profile_w(storage, cfg, tz_name=tz_name, now_utc=now_utc)
+    return profile[cfg.night_block.name]
 
 
 def calibrate_pv_factor_for_day(

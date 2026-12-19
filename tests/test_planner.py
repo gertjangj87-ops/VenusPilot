@@ -762,3 +762,98 @@ def test_pv_unmasked_reason_distinguishes_surplus_charging_from_deficit() -> Non
     # Slot 2: PV 300 W < 340 W (small net deficit < 100 W threshold)
     assert plan.slots[2].mode == BatteryMode.ONTLADEN
     assert "piekvraag dekken bij zon" in plan.slots[2].reason.lower()
+
+
+def test_planner_per_slot_load_profile_charges_more_for_avondpiek_and_middag_airco() -> None:
+    """5-block load profile uses higher L_t in avondpiek & middag (airco) and charges more when spread pays."""
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo("Europe/Amsterdam")
+    batt = BatteryConfig()
+    # Full winter day (00:00..23:45 CET): cheap midday 12:00-17:00 (spot=0.02), expensive evening 17:00-21:00 (spot=0.35)
+    t0_local = datetime(2027, 1, 15, 0, 0, tzinfo=tz)
+    spots = []
+    for q in range(96):
+        hr = q // 4
+        if 12 <= hr < 17:
+            spots.append(0.02)
+        elif 17 <= hr < 21:
+            spots.append(0.35)
+        else:
+            spots.append(0.08)
+    slots = _make_slots(spots, start=t0_local.astimezone(timezone.utc))
+
+    # Compare flat 400 W vs 5-block profile with 800 W avondpiek
+    cal_flat = CalibrationSnapshot(base_load_w=400.0, pv_factor=1.0, measured_rte=0.80)
+    cal_prof = CalibrationSnapshot(
+        base_load_w=400.0,
+        pv_factor=1.0,
+        measured_rte=0.80,
+        load_profile_w={
+            "nacht": 400.0,
+            "ochtend": 450.0,
+            "middag": 450.0,
+            "avondpiek": 800.0,
+            "late_avond": 450.0,
+        },
+    )
+    plan_flat = build_plan(
+        price_slots=slots,
+        day_reference_slots=slots,
+        pv_forecast={},
+        current_soc_pct=12.0,
+        calibration=cal_flat,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(),
+    )
+    plan_prof = build_plan(
+        price_slots=slots,
+        day_reference_slots=slots,
+        pv_forecast={},
+        current_soc_pct=12.0,
+        calibration=cal_prof,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(),
+    )
+    chg_flat = sum(s.charge_grid_kwh for s in plan_flat.slots)
+    chg_prof = sum(s.charge_grid_kwh for s in plan_prof.slots)
+    assert chg_prof > chg_flat + 1.0
+    # Verify per-slot base_load_w matches block hours (02:00=400, 14:00=450, 19:00=800)
+    assert plan_prof.slots[8].base_load_w == 400.0
+    assert plan_prof.slots[56].base_load_w == 450.0
+    assert plan_prof.slots[76].base_load_w == 800.0
+
+    # Summer airco scenario: middag = 1300 W eats into 1400 W PV -> only 100 W PV surplus left
+    # so planner grid-charges during cheap midday dip (spot=0.00) for evening peak (spot=0.35)!
+    t_sum = datetime(2027, 7, 15, 12, 0, tzinfo=tz).astimezone(timezone.utc)
+    sum_spots = [0.00] * 20 + [0.35] * 16  # 12:00-17:00 cheap, 17:00-21:00 peak
+    sum_slots = _make_slots(sum_spots, start=t_sum)
+    sum_pv = {
+        sum_slots[i].start_utc: PvForecastSlot(start_utc=sum_slots[i].start_utc, raw_w=1400.0 if i < 20 else 0.0)
+        for i in range(36)
+    }
+    cal_no_airco = CalibrationSnapshot(
+        base_load_w=350.0,
+        pv_factor=1.0,
+        measured_rte=0.80,
+        load_profile_w={"nacht": 350.0, "ochtend": 400.0, "middag": 400.0, "avondpiek": 700.0, "late_avond": 400.0},
+    )
+    cal_airco = CalibrationSnapshot(
+        base_load_w=350.0,
+        pv_factor=1.0,
+        measured_rte=0.80,
+        load_profile_w={"nacht": 350.0, "ochtend": 400.0, "middag": 1300.0, "avondpiek": 700.0, "late_avond": 400.0},
+    )
+    plan_no_airco = build_plan(
+        price_slots=sum_slots, pv_forecast=sum_pv, current_soc_pct=12.0,
+        calibration=cal_no_airco, battery_cfg=batt, planner_cfg=PlannerConfig(),
+    )
+    plan_airco = build_plan(
+        price_slots=sum_slots, pv_forecast=sum_pv, current_soc_pct=12.0,
+        calibration=cal_airco, battery_cfg=batt, planner_cfg=PlannerConfig(),
+    )
+    # Without airco: 1000 W PV surplus easily fills battery for free (0 kWh grid charge!)
+    assert sum(s.charge_grid_kwh for s in plan_no_airco.slots[:20]) == pytest.approx(0.0, abs=1e-6)
+    # With 1300 W airco: only 100 W PV surplus left -> MUST grid-charge in cheap midday dip!
+    assert sum(s.charge_grid_kwh for s in plan_airco.slots[:20]) > 2.0
+    assert plan_airco.slots[0].base_load_w == 1300.0

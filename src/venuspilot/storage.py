@@ -281,14 +281,39 @@ class Storage:
             return default
         return str(row["value_text"])
 
+    def save_load_profile(self, profile: dict[str, float], *, now_utc: datetime | None = None) -> None:
+        self.set_state("load_profile_w", value_text=json.dumps(profile), now_utc=now_utc)
+
+    def load_load_profile(self, cfg: CalibrationConfig) -> dict[str, float]:
+        """Load persisted 5-block load profile JSON, filling any missing blocks from config defaults."""
+        profile = cfg.default_load_profile()
+        raw = self.get_state_text("load_profile_w")
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    for blk in cfg.load_profile_blocks:
+                        if blk.name in parsed and parsed[blk.name] is not None:
+                            profile[blk.name] = float(parsed[blk.name])
+            except (json.JSONDecodeError, TypeError, ValueError):
+                logger.warning("Corrupt load_profile_w JSON in calibration_state; using defaults")
+        return profile
+
     def load_calibration(self, cfg: CalibrationConfig) -> CalibrationSnapshot:
+        profile = self.load_load_profile(cfg)
+        night_name = cfg.night_block.name
+        base_load_w = self.get_state_num("base_load_w", profile[night_name])
+        if self.get_state_row("load_profile_w") is None and self.get_state_row("base_load_w") is not None:
+            # Backwards compatibility if only legacy `base_load_w` was seeded
+            profile[night_name] = base_load_w
         anchor_soc_row = self.get_state_row("rte_anchor_soc")
         anchor_chg_row = self.get_state_row("rte_anchor_chg_kwh")
         anchor_dis_row = self.get_state_row("rte_anchor_dis_kwh")
         return CalibrationSnapshot(
-            base_load_w=self.get_state_num("base_load_w", cfg.base_load_default_w),
+            base_load_w=base_load_w,
             pv_factor=self.get_state_num("pv_factor", cfg.pv_factor_default),
             measured_rte=self.get_state_num("measured_rte", cfg.rte_default),
+            load_profile_w=profile,
             last_full_balance_at=_parse_iso(self.get_state_text("last_full_balance_at")),
             rte_anchor_ts=_parse_iso(self.get_state_text("rte_anchor_ts")),
             rte_anchor_soc=float(anchor_soc_row["value_num"])

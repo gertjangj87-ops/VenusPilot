@@ -68,11 +68,42 @@ planner:
   allow_grid_export_arbitrage: false
 
 calibration:
-  base_load_default_w: 400.0
-  base_load_min_w: 200.0
-  base_load_max_w: 700.0
-  base_load_window_days: 7
-  base_load_min_samples: 48     # Min. 12 uur aan geldige kwartieren
+  # 5 configureerbare dagdelen (lokale tijd Europe/Amsterdam, exact [0, 24) zonder gaten/overlap).
+  # Kalibreert dagelijks om 03:15 via de mediaan (P50) van de 7 daggemiddelden per dagdeel.
+  load_profile_window_days: 7
+  load_profile_min_day_coverage: 0.60   # min. 60% geldige kwartieren binnen een blok-dag
+  load_profile_min_days: 3              # min. 3 geldige dagen in 7d voordat fallback vervalt
+  load_profile_blocks:
+    - name: nacht
+      start_hour: 0
+      end_hour: 7
+      default_w: 400
+      min_w: 200
+      max_w: 700
+    - name: ochtend
+      start_hour: 7
+      end_hour: 12
+      default_w: 450
+      min_w: 200
+      max_w: 1200
+    - name: middag
+      start_hour: 12
+      end_hour: 17
+      default_w: 450
+      min_w: 200
+      max_w: 1500
+    - name: avondpiek
+      start_hour: 17
+      end_hour: 21
+      default_w: 600
+      min_w: 200
+      max_w: 1500
+    - name: late_avond
+      start_hour: 21
+      end_hour: 24
+      default_w: 450
+      min_w: 200
+      max_w: 1200
 
   pv_factor_default: 0.85
   pv_factor_alpha: 0.10

@@ -17,7 +17,7 @@ import numpy as np
 from scipy.optimize import linprog
 from scipy.sparse import lil_matrix
 
-from venuspilot.config import BatteryConfig, PlannerConfig, TariffConfig
+from venuspilot.config import BatteryConfig, CalibrationConfig, PlannerConfig, TariffConfig
 from venuspilot.models import (
     BatteryMode,
     CalibrationSnapshot,
@@ -293,6 +293,7 @@ def build_plan(
     calibration: CalibrationSnapshot,
     battery_cfg: BatteryConfig,
     planner_cfg: PlannerConfig,
+    calibration_cfg: CalibrationConfig | None = None,
     tariff_cfg: TariffConfig | None = None,
     day_reference_slots: list[PriceSlot] | None = None,
     prev_mode: BatteryMode | None = None,
@@ -330,19 +331,28 @@ def build_plan(
     buy_prices = [s.buy_eur_kwh for s in slots]
     sell_prices = [s.sell_eur_kwh for s in slots]
 
-    base_load_w = calibration.base_load_w
-    base_load_kwh = (base_load_w / 1000.0) * _QUARTER_HOURS
+    tz = ZoneInfo(tz_name)
+    cal_cfg = calibration_cfg or CalibrationConfig()
+    use_profile = bool(calibration.load_profile_w)
+    slot_load_w_list: list[float] = []
     pv_pred_w_list: list[float] = []
     net_loads_kwh: list[float] = []
     pv_surpluses_kwh: list[float] = []
 
     for s in slots:
+        if use_profile:
+            blk = cal_cfg.block_for_hour(s.start_utc.astimezone(tz).hour)
+            slot_load_w = float(calibration.load_profile_w.get(blk.name, blk.default_w))
+        else:
+            slot_load_w = float(calibration.base_load_w)
+        slot_load_kwh = (slot_load_w / 1000.0) * _QUARTER_HOURS
         raw_pv = pv_forecast[s.start_utc].raw_w if s.start_utc in pv_forecast else 0.0
         pv_w = max(0.0, raw_pv * calibration.pv_factor)
         pv_kwh = (pv_w / 1000.0) * _QUARTER_HOURS
+        slot_load_w_list.append(slot_load_w)
         pv_pred_w_list.append(pv_w)
-        net_loads_kwh.append(max(0.0, base_load_kwh - pv_kwh))
-        pv_surpluses_kwh.append(max(0.0, pv_kwh - base_load_kwh))
+        net_loads_kwh.append(max(0.0, slot_load_kwh - pv_kwh))
+        pv_surpluses_kwh.append(max(0.0, pv_kwh - slot_load_kwh))
 
     e_max = battery_cfg.usable_capacity_kwh
     e_init = battery_cfg.soc_to_usable_kwh(current_soc_pct)
@@ -706,7 +716,7 @@ def build_plan(
                 price_buy_eur=slot.buy_eur_kwh,
                 price_sell_eur=slot.sell_eur_kwh,
                 pv_pred_w=pv_pred_w_list[t],
-                base_load_w=base_load_w,
+                base_load_w=slot_load_w_list[t],
                 charge_grid_kwh=float(c_grid[t]),
                 charge_pv_kwh=float(c_pv[t]),
                 discharge_kwh=float(d[t]),

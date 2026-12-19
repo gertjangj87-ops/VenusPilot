@@ -10,8 +10,8 @@ Headless tactisch & strategisch aansturingssysteem voor de **Marstek Venus E 3.0
    - Haalt echte **15-minuten EPEX-prijzen** (96/dag via EnergyZero Public v1) en **Open-Meteo 15m GTI** op.
    - Berekent elk kwartier (`:00/:15/:30/:45 + 3s`) en bij EV-events het 36-uurs plan via SciPy HiGHS LP direct in AC-ontlaadbare kWh (`0..4,70 kWh` over `12%..100%` SoC) met 2027 Zonneplan-tarieven (`1.21 * epex + 0.1265` inkoop, `epex + 0.0200` teruglevering) en `€ 0,06/kWh` afschrijving per ontladen kWh.
    - Schakelt de Marstek via **Modbus TCP (:502)** tussen `ONTLADEN`, `NEUTRAAL`, `EV-PAUZE` en `LADEN` (incl. `42011 TARGET_SOC` crash-vangnet, read-back verificatie, BMS 0%-glitchfilter en 7–14d 100%-celbalancering).
-   - Kalibreert dagelijks/wekelijks `base_load_w`, `pv_factor` en SoC-gecompenseerde `measured_rte` in SQLite (WAL, 3 tabellen).
-   - Pusht 7 waardes naar jouw **Homey Advanced Virtual Device** via Homey Local API Key en biedt `/schedule` als Homey Dashboard iframe.
+   - Kalibreert dagelijks/wekelijks een **5-dagdelen verbruiksprofiel (`load_profile_w`: mediaan van 7 daggemiddelden voor `nacht`, `ochtend`, `middag`, `avondpiek`, `late_avond`)**, fysieke `pv_factor` en SoC-gecompenseerde `measured_rte` in SQLite (WAL, 3 tabellen).
+   - Pusht 7 waardes (met `Base load` = `nacht`) naar jouw **Homey Advanced Virtual Device** via Homey Local API Key en biedt `/schedule` als Homey Dashboard iframe.
 
 ## Documentatie
 

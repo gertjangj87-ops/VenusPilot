@@ -116,7 +116,50 @@ class PlannerConfig(BaseModel):
     allow_grid_export_arbitrage: bool = False
 
 
+class LoadProfileBlockConfig(BaseModel):
+    """Single local-time load profile block covering `[start_hour, end_hour)` without crossing midnight."""
+
+    name: str = Field(..., min_length=1)
+    start_hour: int = Field(..., ge=0, le=23)
+    end_hour: int = Field(..., ge=1, le=24)
+    default_w: float = Field(..., gt=0.0)
+    min_w: float = Field(..., gt=0.0)
+    max_w: float = Field(..., gt=0.0)
+
+    @model_validator(mode="after")
+    def _validate_block(self) -> LoadProfileBlockConfig:
+        if self.start_hour >= self.end_hour:
+            raise ValueError(
+                f"Block {self.name!r}: start_hour ({self.start_hour}) must be strictly less than "
+                f"end_hour ({self.end_hour}); blocks cannot cross midnight"
+            )
+        if self.min_w > self.max_w:
+            raise ValueError(f"Block {self.name!r}: min_w ({self.min_w}) cannot exceed max_w ({self.max_w})")
+        if not (self.min_w <= self.default_w <= self.max_w):
+            raise ValueError(
+                f"Block {self.name!r}: default_w ({self.default_w}) must lie within [{self.min_w}, {self.max_w}]"
+            )
+        return self
+
+
+def default_load_profile_blocks() -> list[LoadProfileBlockConfig]:
+    """Default 5 configurable daily load-profile blocks (Europe/Amsterdam local time)."""
+    return [
+        LoadProfileBlockConfig(name="nacht", start_hour=0, end_hour=7, default_w=400.0, min_w=200.0, max_w=700.0),
+        LoadProfileBlockConfig(name="ochtend", start_hour=7, end_hour=12, default_w=450.0, min_w=200.0, max_w=1200.0),
+        LoadProfileBlockConfig(name="middag", start_hour=12, end_hour=17, default_w=450.0, min_w=200.0, max_w=1500.0),
+        LoadProfileBlockConfig(name="avondpiek", start_hour=17, end_hour=21, default_w=600.0, min_w=200.0, max_w=1500.0),
+        LoadProfileBlockConfig(name="late_avond", start_hour=21, end_hour=24, default_w=450.0, min_w=200.0, max_w=1200.0),
+    ]
+
+
 class CalibrationConfig(BaseModel):
+    load_profile_window_days: int = Field(default=7, ge=1)
+    load_profile_min_day_coverage: float = Field(default=0.60, gt=0.0, le=1.0)
+    load_profile_min_days: int = Field(default=3, ge=1)
+    load_profile_blocks: list[LoadProfileBlockConfig] = Field(default_factory=default_load_profile_blocks)
+
+    # Legacy alias fields kept for backwards compatibility (mirror `nacht` block when untouched)
     base_load_default_w: float = Field(default=400.0, gt=0.0)
     base_load_min_w: float = Field(default=200.0, gt=0.0)
     base_load_max_w: float = Field(default=700.0, gt=0.0)
@@ -136,6 +179,55 @@ class CalibrationConfig(BaseModel):
     rte_max: float = Field(default=0.86, gt=0.0, le=1.0)
     rte_min_charged_kwh: float = Field(default=15.0, gt=0.0)
     rte_min_days: int = Field(default=7, ge=1)
+
+    @model_validator(mode="after")
+    def _validate_load_profile_blocks(self) -> CalibrationConfig:
+        if not self.load_profile_blocks:
+            raise ValueError("load_profile_blocks must contain at least one block covering [0, 24)")
+        names = [b.name for b in self.load_profile_blocks]
+        if len(set(names)) != len(names):
+            raise ValueError("load_profile_blocks must have unique names")
+
+        ordered = sorted(self.load_profile_blocks, key=lambda b: b.start_hour)
+        if ordered[0].start_hour != 0:
+            raise ValueError(
+                f"load_profile_blocks must start at hour 0 (got {ordered[0].start_hour})"
+            )
+        cursor = 0
+        for blk in ordered:
+            if blk.start_hour < cursor:
+                raise ValueError(
+                    f"load_profile_blocks overlap at hour {blk.start_hour} (block {blk.name!r})"
+                )
+            if blk.start_hour > cursor:
+                raise ValueError(
+                    f"load_profile_blocks gap between hour {cursor} and {blk.start_hour}"
+                )
+            cursor = blk.end_hour
+        if cursor != 24:
+            raise ValueError(f"load_profile_blocks must end at hour 24 (got {cursor})")
+
+        self.load_profile_blocks = ordered
+        return self
+
+    @property
+    def night_block(self) -> LoadProfileBlockConfig:
+        """Return the `nacht` block (or whichever block starts at hour 0)."""
+        for blk in self.load_profile_blocks:
+            if blk.name == "nacht":
+                return blk
+        return self.load_profile_blocks[0]
+
+    def block_for_hour(self, local_hour: int) -> LoadProfileBlockConfig:
+        """Return the configured block covering `local_hour` in `[0, 23]`."""
+        hr = int(local_hour) % 24
+        for blk in self.load_profile_blocks:
+            if blk.start_hour <= hr < blk.end_hour:
+                return blk
+        return self.load_profile_blocks[-1]
+
+    def default_load_profile(self) -> dict[str, float]:
+        return {blk.name: float(blk.default_w) for blk in self.load_profile_blocks}
 
 
 class ModbusConfig(BaseModel):

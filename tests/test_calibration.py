@@ -6,13 +6,16 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from pydantic import ValidationError
+
 from venuspilot.calibration import (
     build_daily_summary,
     calibrate_base_load_w,
+    calibrate_load_profile_w,
     calibrate_measured_rte,
     calibrate_pv_factor_for_day,
 )
-from venuspilot.config import BatteryConfig, CalibrationConfig
+from venuspilot.config import BatteryConfig, CalibrationConfig, LoadProfileBlockConfig
 from venuspilot.storage import Storage
 
 
@@ -51,46 +54,184 @@ def test_sqlite_has_exactly_three_tables_and_preserves_live_15m_rows(tmp_path) -
         storage.close()
 
 
-def test_base_load_p25_corrects_for_battery_and_excludes_ev() -> None:
+def test_load_profile_config_validation_rejects_gaps_overlaps_and_midnight_crossing() -> None:
+    """5-block load profile validation: must be contiguous [0, 24) with no gap, overlap, or midnight crossing."""
+    # Default 5 blocks are valid
+    cfg = CalibrationConfig()
+    assert [b.name for b in cfg.load_profile_blocks] == [
+        "nacht",
+        "ochtend",
+        "middag",
+        "avondpiek",
+        "late_avond",
+    ]
+
+    # Midnight crossing (start_hour >= end_hour) fails
+    with pytest.raises(ValidationError):
+        LoadProfileBlockConfig(name="bad", start_hour=21, end_hour=2, default_w=400, min_w=200, max_w=700)
+
+    # Gap between 7 and 8 fails
+    with pytest.raises(ValidationError):
+        CalibrationConfig(
+            load_profile_blocks=[
+                LoadProfileBlockConfig(name="a", start_hour=0, end_hour=7, default_w=400, min_w=200, max_w=700),
+                LoadProfileBlockConfig(name="b", start_hour=8, end_hour=24, default_w=450, min_w=200, max_w=1200),
+            ]
+        )
+
+    # Overlap between 7 and 8 fails
+    with pytest.raises(ValidationError):
+        CalibrationConfig(
+            load_profile_blocks=[
+                LoadProfileBlockConfig(name="a", start_hour=0, end_hour=8, default_w=400, min_w=200, max_w=700),
+                LoadProfileBlockConfig(name="b", start_hour=7, end_hour=24, default_w=450, min_w=200, max_w=1200),
+            ]
+        )
+
+    # Incomplete coverage (ends at 23 instead of 24) fails
+    with pytest.raises(ValidationError):
+        CalibrationConfig(
+            load_profile_blocks=[
+                LoadProfileBlockConfig(name="a", start_hour=0, end_hour=23, default_w=400, min_w=200, max_w=700),
+            ]
+        )
+
+
+def test_load_profile_median_of_daily_means_preserves_cooking_and_filters_outliers() -> None:
+    """P50 of 7 daily block means preserves 1h cooking (1200 W) while filtering sauna & dining-out days."""
+    from zoneinfo import ZoneInfo
+
     storage = Storage(":memory:")
-    cfg = CalibrationConfig()  # default=400, clamp [200, 700], min_samples=48
-    now = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
+    cfg = CalibrationConfig()
+    tz = ZoneInfo("Europe/Amsterdam")
+    # Run calibration at 2027-01-15 03:15 CET -> completed 7 days = Jan 8..14
+    now_utc = datetime(2027, 1, 15, 3, 15, tzinfo=tz).astimezone(timezone.utc)
 
-    # Item 14: 20 quarters (< 48 minimum) keeps default 400 W!
-    for i in range(20):
-        t = now - timedelta(hours=20) + timedelta(minutes=15 * i)
-        storage.upsert_telemetry_15m(
-            t,
-            grid_avg_w=50.0,
-            batt_ac_avg_w=-400.0,  # discharging 400 W -> house = 50 - (-400) = 450 W
-            pv_forecast_raw_w=0.0,
-            ev_charging=False,
-        )
-    assert calibrate_base_load_w(storage, cfg, now_utc=now) == 400.0
+    for day_offset in range(7):
+        day = datetime(2027, 1, 8 + day_offset, 0, 0, tzinfo=tz)
+        for q in range(96):
+            slot_local = day + timedelta(minutes=15 * q)
+            slot_utc = slot_local.astimezone(timezone.utc)
+            hr = slot_local.hour
+            # Default quiet house load by block
+            if 0 <= hr < 7:
+                p_house = 360.0
+            elif 17 <= hr < 21:
+                if day_offset == 0:
+                    p_house = 2500.0  # Extreme sauna evening -> filtered out by P50 across 7 days
+                elif day_offset == 1:
+                    p_house = 380.0   # Dining-out evening -> filtered out by P50 across 7 days
+                else:
+                    # 5 normal days: 1 cooking hour (18:00-19:00) at 1200 W + 3 quiet hours at 400 W
+                    # Arithmetic daily mean = (4*1200 + 12*400) / 16 = 600 W (quarter-median would be 400 W!)
+                    p_house = 1200.0 if hr == 18 else 400.0
+            elif 12 <= hr < 17:
+                p_house = 1200.0      # Airco 1200 W (> 800 W max_discharge_w must NOT be clipped!)
+            else:
+                p_house = 450.0
 
-    # Add 30 more valid quarters (total 50 >= 48) + 10 EV quarters at 7400 W (excluded)
-    for i in range(20, 50):
-        t = now - timedelta(hours=20) + timedelta(minutes=15 * i)
+            # Battery discharging 300 W -> grid = p_house - 300 (batt_ac = -300)
+            storage.upsert_telemetry_15m(
+                slot_utc,
+                grid_avg_w=p_house - 300.0,
+                batt_ac_avg_w=-300.0,
+                pv_actual_w=0.0,
+                pv_forecast_raw_w=0.0,
+                ev_charging=False,
+            )
+
+    # Also add EV sessions on day 3 late_avond (must be ignored)
+    ev_day = datetime(2027, 1, 10, 21, 0, tzinfo=tz)
+    for q in range(12):
         storage.upsert_telemetry_15m(
-            t,
-            grid_avg_w=50.0,
-            batt_ac_avg_w=-400.0,
-            pv_forecast_raw_w=0.0,
-            ev_charging=False,
-        )
-    for i in range(10):
-        t = now - timedelta(hours=4) + timedelta(minutes=15 * i)
-        storage.upsert_telemetry_15m(
-            t,
+            (ev_day + timedelta(minutes=15 * q)).astimezone(timezone.utc),
             grid_avg_w=7400.0,
             batt_ac_avg_w=0.0,
-            pv_forecast_raw_w=0.0,
+            pv_actual_w=0.0,
             ev_charging=True,
         )
 
-    base = calibrate_base_load_w(storage, cfg, now_utc=now)
-    assert base == pytest.approx(450.0, abs=1.0)
+    profile = calibrate_load_profile_w(storage, cfg, tz_name="Europe/Amsterdam", now_utc=now_utc)
+    assert profile["nacht"] == pytest.approx(360.0, abs=0.5)
+    assert profile["avondpiek"] == pytest.approx(600.0, abs=0.5)  # Preserves cooking hour; ignores sauna & dining-out!
+    assert profile["middag"] == pytest.approx(1200.0, abs=0.5)    # Not capped at 800 W!
+    assert profile["ochtend"] == pytest.approx(450.0, abs=0.5)
+    assert profile["late_avond"] == pytest.approx(450.0, abs=0.5)
+
+    # Legacy `base_load_w` in CalibrationSnapshot mirrors `nacht` (no breaking change on Homey AVD)
+    snap = storage.load_calibration(cfg)
+    assert snap.base_load_w == pytest.approx(360.0, abs=0.5)
+    assert snap.load_profile_w == profile
     storage.close()
+
+
+def test_load_profile_fallback_to_nacht_when_daytime_pv_missing_and_default_on_cold_start() -> None:
+    """Missing daytime pv_actual_w (< 60% coverage) falls back to calibrated `nacht`; cold start uses defaults."""
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo("Europe/Amsterdam")
+    cfg = CalibrationConfig()
+    now_utc = datetime(2027, 6, 15, 3, 15, tzinfo=tz).astimezone(timezone.utc)
+
+    # 1. Cold start (empty DB, < 3 days everywhere) -> uses block defaults
+    st_cold = Storage(":memory:")
+    prof_cold = calibrate_load_profile_w(st_cold, cfg, tz_name="Europe/Amsterdam", now_utc=now_utc)
+    assert prof_cold == {"nacht": 400.0, "ochtend": 450.0, "middag": 450.0, "avondpiek": 600.0, "late_avond": 450.0}
+    st_cold.close()
+
+    # 2. 5 days where nacht (dark, pv_raw=0) is valid at 350 W, but daytime pv_actual_w is missing (pv_raw=600 W)
+    st = Storage(":memory:")
+    for day_offset in range(5):
+        day = datetime(2027, 6, 10 + day_offset, 0, 0, tzinfo=tz)
+        for q in range(96):
+            slot_local = day + timedelta(minutes=15 * q)
+            slot_utc = slot_local.astimezone(timezone.utc)
+            hr = slot_local.hour
+            is_daytime = 7 <= hr < 21
+            st.upsert_telemetry_15m(
+                slot_utc,
+                grid_avg_w=350.0 if not is_daytime else 200.0,
+                batt_ac_avg_w=0.0,
+                pv_actual_w=None,
+                pv_forecast_raw_w=600.0 if is_daytime else 0.0,
+                ev_charging=False,
+            )
+
+    prof = calibrate_load_profile_w(st, cfg, tz_name="Europe/Amsterdam", now_utc=now_utc)
+    assert prof["nacht"] == pytest.approx(350.0, abs=0.5)
+    # Daytime blocks (< 60% valid coverage) MUST fall back to calibrated `nacht` (350 W), NOT defaults!
+    assert prof["ochtend"] == pytest.approx(350.0, abs=0.5)
+    assert prof["middag"] == pytest.approx(350.0, abs=0.5)
+    assert prof["avondpiek"] == pytest.approx(350.0, abs=0.5)
+    assert prof["late_avond"] == pytest.approx(350.0, abs=0.5)
+    st.close()
+
+
+def test_load_profile_dst_spring_and_autumn_transitions() -> None:
+    """DST 23h (spring, 2027-03-28) and 25h (autumn, 2027-10-31) days calibrate cleanly without crash."""
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo("Europe/Amsterdam")
+    cfg = CalibrationConfig()
+
+    for run_day_local, start_day_local in [
+        (datetime(2027, 3, 31, 3, 15, tzinfo=tz), datetime(2027, 3, 24, 0, 0, tzinfo=tz)),  # includes 2027-03-28 (23h)
+        (datetime(2027, 11, 3, 3, 15, tzinfo=tz), datetime(2027, 10, 27, 0, 0, tzinfo=tz)),  # includes 2027-10-31 (25h)
+    ]:
+        st = Storage(":memory:")
+        cur_utc = start_day_local.astimezone(timezone.utc)
+        end_utc = run_day_local.replace(hour=0, minute=0).astimezone(timezone.utc)
+        while cur_utc < end_utc:
+            hr = cur_utc.astimezone(tz).hour
+            w = 340.0 if hr < 7 else (620.0 if 17 <= hr < 21 else 460.0)
+            st.upsert_telemetry_15m(cur_utc, grid_avg_w=w, batt_ac_avg_w=0.0, pv_actual_w=0.0, ev_charging=False)
+            cur_utc += timedelta(minutes=15)
+
+        prof = calibrate_load_profile_w(st, cfg, tz_name="Europe/Amsterdam", now_utc=run_day_local.astimezone(timezone.utc))
+        assert prof["nacht"] == pytest.approx(340.0, abs=0.5)
+        assert prof["avondpiek"] == pytest.approx(620.0, abs=0.5)
+        assert prof["middag"] == pytest.approx(460.0, abs=0.5)
+        st.close()
 
 
 def test_pv_factor_requires_80pct_daylight_coverage() -> None:
@@ -268,20 +409,25 @@ def test_measured_rte_resets_anchor_on_rollback_or_implausible_rte() -> None:
 
 def test_base_load_filters_outage_null_batt_low_power_and_cold_start_ev_spikes() -> None:
     """Audit 6.1 & 6.3: Excludes p_house < 50W, ignores NULL batt_ac once Modbus exists, caps cold-start EV > 2500W."""
-    storage = Storage(":memory:")
-    cfg = CalibrationConfig(base_load_min_samples=48)
-    now = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
+    from zoneinfo import ZoneInfo
 
-    # Part A: Cold start (NO Modbus rows yet) -> Insights rows allowed, <50W and >2500W EV spikes filtered!
+    tz = ZoneInfo("Europe/Amsterdam")
+    storage = Storage(":memory:")
+    cfg = CalibrationConfig()
+    now = datetime(2027, 1, 15, 3, 15, tzinfo=tz).astimezone(timezone.utc)
+
+    # Part A: Cold start (NO Modbus rows yet) across 4 completed days -> Insights allowed, <50W and >2500W EV filtered!
     rows_cold = []
-    for i in range(60):
-        t = now - timedelta(hours=30) + timedelta(minutes=15 * i)
-        if i < 50:
-            rows_cold.append((t, 380.0))
-        elif i < 55:
-            rows_cold.append((t, 20.0))     # < 50 W -> ignored
-        else:
-            rows_cold.append((t, 7400.0))   # > 2500 W unlabeled EV -> ignored
+    for d in range(4):
+        day = datetime(2027, 1, 11 + d, 0, 0, tzinfo=tz)
+        for q in range(28):  # nacht 00:00..07:00
+            t = (day + timedelta(minutes=15 * q)).astimezone(timezone.utc)
+            if q < 22:
+                rows_cold.append((t, 380.0))
+            elif q < 25:
+                rows_cold.append((t, 20.0))     # < 50 W -> ignored
+            else:
+                rows_cold.append((t, 7400.0))   # > 2500 W unlabeled EV -> ignored
     storage.backfill_insights_grid(rows_cold)
     assert calibrate_base_load_w(storage, cfg, now_utc=now) == pytest.approx(380.0, abs=1.0)
 
@@ -292,13 +438,19 @@ def test_base_load_filters_outage_null_batt_low_power_and_cold_start_ev_spikes()
     gap_row = storage.get_telemetry_range(t_gap, t_gap + timedelta(minutes=15))[0]
     assert gap_row["grid_avg_w"] == 415.0
 
-    # Part B: Once Modbus telemetry exists, NULL batt_ac_avg_w rows (e.g. 6h AstraMeter outage at 60W) are ignored!
+    # Part B: Once Modbus telemetry exists, NULL batt_ac_avg_w rows (outage backfill at 60W) are ignored!
     storage2 = Storage(":memory:")
-    for i in range(50):
-        t = now - timedelta(hours=40) + timedelta(minutes=15 * i)
-        storage2.upsert_telemetry_15m(t, grid_avg_w=450.0, batt_ac_avg_w=0.0, pv_forecast_raw_w=0.0)
-    # 30 backfilled outage rows with grid=60 W and batt_ac_avg_w=NULL -> MUST NOT drag P25 down from 450 W!
-    outage_rows = [(now - timedelta(hours=10) + timedelta(minutes=15 * i), 60.0) for i in range(30)]
+    for d in range(4):
+        day = datetime(2027, 1, 11 + d, 0, 0, tzinfo=tz)
+        for q in range(28):
+            t = (day + timedelta(minutes=15 * q)).astimezone(timezone.utc)
+            storage2.upsert_telemetry_15m(t, grid_avg_w=450.0, batt_ac_avg_w=0.0, pv_forecast_raw_w=0.0)
+    # 3 backfilled outage days with grid=60 W and batt_ac_avg_w=NULL -> MUST NOT drag nacht down from 450 W!
+    outage_rows = [
+        ((datetime(2027, 1, 8 + d, 0, 0, tzinfo=tz) + timedelta(minutes=15 * q)).astimezone(timezone.utc), 60.0)
+        for d in range(3)
+        for q in range(28)
+    ]
     storage2.backfill_insights_grid(outage_rows)
     assert calibrate_base_load_w(storage2, cfg, now_utc=now) == pytest.approx(450.0, abs=1.0)
     storage.close()

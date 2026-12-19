@@ -32,7 +32,7 @@ if str(_REPO_SRC) not in sys.path:
     sys.path.insert(0, str(_REPO_SRC))
 
 from venuspilot.calibration import (
-    calibrate_base_load_w,
+    calibrate_load_profile_w,
     calibrate_measured_rte,
     calibrate_pv_factor_for_day,
 )
@@ -79,6 +79,9 @@ class ScenarioSpec:
     # Optional initial state overrides (e.g. to stress-test day-14 hard balance)
     initial_days_since_balance: float = 4.0
     init_soc_pct: float = 40.0
+    # Optional heatwave midday airco load (+W during 12:00-17:00 on [start_day, end_day] inclusive, 0-indexed)
+    airco_heatwave_days: tuple[int, int] | None = None
+    airco_power_w: float = 900.0
 
 
 @dataclass
@@ -203,6 +206,13 @@ def generate_world(spec: ScenarioSpec, days: int = 30) -> SyntheticWorld:
                 load += 1300.0
             if dish_q <= q < dish_q + 4:
                 load += 1100.0
+            # Optional heatwave midday airco (12:00-17:00)
+            if (
+                spec.airco_heatwave_days is not None
+                and spec.airco_heatwave_days[0] <= day_idx <= spec.airco_heatwave_days[1]
+                and 12.0 <= hour < 17.0
+            ):
+                load += spec.airco_power_w
             load = max(140.0, load + rng.gauss(0.0, 55.0))
             house_load_w.append(round(load, 1))
 
@@ -330,9 +340,11 @@ class ScenarioResult:
     missed_high_price_pv_mask_kwh: float
     micro_price_switches: int
     final_base_load_w: float
+    final_load_profile_w: dict[str, float]
     final_pv_factor: float
     final_measured_rte: float
     rte_updates: int
+    airco_adapt_day: int | None = None
     # Sanity checks
     anomalies: list[str] = field(default_factory=list)
     sample_day_trace: list[dict[str, Any]] = field(default_factory=list)
@@ -395,6 +407,7 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
     missed_high_price_pv_mask_kwh = 0.0
     micro_price_switches = 0
     rte_updates = 0
+    airco_adapt_day: int | None = None
     prev_tomorrow_avail: bool | None = None
     prev_planned_mode_before_jump: BatteryMode | None = None
     prev_buy_price: float | None = None
@@ -439,10 +452,19 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
         if ev_on:
             ev_dis_dumb += d_dumb
 
-        # --- Daily 03:15 calibration (over yesterday!) ---
+        # --- Daily 03:15 calibration (over last 7 completed days & yesterday PV!) ---
         if ts_local.hour == 3 and ts_local.minute == 15 and day_idx >= 1:
             yesterday_str = (ts_local.date() - timedelta(days=1)).strftime("%Y-%m-%d")
-            calibrate_base_load_w(storage, cal_cfg, now_utc=ts_utc)
+            prof_now = calibrate_load_profile_w(
+                storage, cal_cfg, tz_name="Europe/Amsterdam", now_utc=ts_utc
+            )
+            if (
+                spec.airco_heatwave_days is not None
+                and airco_adapt_day is None
+                and day_idx > spec.airco_heatwave_days[0]
+                and prof_now.get("middag", 0.0) >= 1000.0
+            ):
+                airco_adapt_day = day_idx - spec.airco_heatwave_days[0]
             calibrate_pv_factor_for_day(
                 storage, cal_cfg, yesterday_str, tz_name="Europe/Amsterdam", now_utc=ts_utc
             )
@@ -467,6 +489,7 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
             calibration=cal,
             battery_cfg=batt_cfg,
             planner_cfg=planner_cfg,
+            calibration_cfg=cal_cfg,
             tariff_cfg=tariff_cfg,
             day_reference_slots=day_ref_slots,
             prev_mode=prev_mode,
@@ -677,9 +700,11 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
         missed_high_price_pv_mask_kwh=round(missed_high_price_pv_mask_kwh, 2),
         micro_price_switches=micro_price_switches,
         final_base_load_w=final_cal.base_load_w,
+        final_load_profile_w=dict(final_cal.load_profile_w),
         final_pv_factor=final_cal.pv_factor,
         final_measured_rte=final_cal.measured_rte,
         rte_updates=rte_updates,
+        airco_adapt_day=airco_adapt_day,
         anomalies=anomalies,
         sample_day_trace=sample_day_trace,
         daily_savings_series=daily_savings_series,
@@ -827,6 +852,32 @@ def default_scenarios() -> list[ScenarioSpec]:
             initial_days_since_balance=14.0,
             init_soc_pct=12.0,
         ),
+        ScenarioSpec(
+            key="zomer_airco",
+            title="7. Zomer hittegolf + airco — Middag-airco (+900 W, dagen 21–30)",
+            description=(
+                "Identiek aan Zomer, maar met een 10-daagse hittegolf (dagen 21–30) waarin een airco "
+                "tussen 12:00 en 17:00 `+900 W` verbruikt. Test dat het 5-dagdelenprofiel `middag` na ~3–4 dagen "
+                "automatisch opschuift zonder de nacht- of PV-factor te vervuilen."
+            ),
+            start_date_local=(2027, 7, 1),
+            seed=202,
+            spot_base=0.09,
+            spot_amp_morning=0.04,
+            spot_amp_evening=0.14,
+            spot_midday_dip=0.085,
+            spot_daily_vol=0.025,
+            spot_noise=0.007,
+            negative_day_prob=0.45,
+            negative_depth=0.12,
+            pv_peak_kw=3.7,
+            sunrise_h=5.5,
+            sunset_h=21.75,
+            cloud_mean=0.78,
+            true_base_load_w=340.0,
+            airco_heatwave_days=(20, 29),
+            airco_power_w=900.0,
+        ),
     ]
 
 
@@ -915,8 +966,28 @@ def render_markdown_report(results: list[ScenarioResult]) -> str:
     lines.append("")
     lines.append(
         "*(Werkelijke simulatie-waarheid voor kalibratie-check: `true_pv_factor = 0.900` vs start `0.850`, "
-        "`true_rte = 81.0%` vs start `80.0%`, `true_base_load_w = 340–430 W` afhankelijk van scenario.)*"
+        "`true_rte = 81.0%` vs start `80.0%`, `nacht` basislast `340–430 W` afhankelijk van scenario.)*"
     )
+    lines.append("")
+    lines.append("### Geconvergeerd 5-Dagdelen Verbruiksprofiel (`load_profile_w`, mediaan van 7 daggemiddelden)")
+    lines.append("")
+    lines.append("| Scenario | `nacht` (00–07) | `ochtend` (07–12) | `middag` (12–17) | `avondpiek` (17–21) | `late_avond` (21–24) |")
+    lines.append("| :--- | ---: | ---: | ---: | ---: | ---: |")
+    for r in results:
+        lp = r.final_load_profile_w
+        lines.append(
+            f"| **{r.spec.key}** | {lp.get('nacht', 0):.0f} W | {lp.get('ochtend', 0):.0f} W | "
+            f"{lp.get('middag', 0):.0f} W | {lp.get('avondpiek', 0):.0f} W | {lp.get('late_avond', 0):.0f} W |"
+        )
+    airco_res = next((r for r in results if r.spec.key == "zomer_airco"), None)
+    if airco_res is not None and airco_res.airco_adapt_day is not None:
+        lines.append("")
+        lines.append(
+            f"*(Hittegolf-check `zomer_airco`: `middag` klom na **{airco_res.airco_adapt_day} dagen** hittegolf "
+            f"boven `1.000 W` en eindigde op `{airco_res.final_load_profile_w.get('middag', 0):.0f} W`, terwijl "
+            f"`nacht` schoon op `{airco_res.final_load_profile_w.get('nacht', 0):.0f} W` en `pv_factor` op "
+            f"`{airco_res.final_pv_factor:.3f}` bleven.)*"
+        )
     lines.append("")
 
     lines.append("## 3. Scenario-analyse & Voorbeelddag per scenario")
@@ -1029,10 +1100,11 @@ def render_markdown_report(results: list[ScenarioResult]) -> str:
     lines.append("### Aandachtspunten voor de 48-uurs Shadow Mode")
     lines.append("")
     lines.append(
-        f"1. **Conservatieve P25 in de zomer (`{zomer.vp_advantage_over_dumb_net_eur:+.2f} €` t.o.v. domme zelfconsumptie):**\n"
-        f"   - De PV-maskering op dure zomeravonden is opgelost (`{zomer.missed_high_price_pv_mask_kwh:.1f} kWh` restant in juli, "
-        f"`{lente.missed_high_price_pv_mask_kwh:.1f} kWh` in april); het kleine resterende verschil in de zomer komt door "
-        f"iets minder ontladen op goedkopere nachturen door de bewust conservatieve P25 `base_load_w`."
+        f"1. **Zomer & hittegolf (`zomer` `{zomer.vp_advantage_over_dumb_net_eur:+.2f} €`):**\n"
+        f"   - Dankzij het 5-dagdelenprofiel ziet de planner overdag en in de avondpiek het realistische verbruik "
+        f"(`avondpiek` ~`{winter.final_load_profile_w.get('avondpiek', 0):.0f} W` in winter, `middag` "
+        f"~`{zomer.final_load_profile_w.get('middag', 0):.0f} W` normaal vs airco-hittegolf), zonder `pv_factor` "
+        "te vervuilen."
     )
     lines.append(
         f"2. **Fysieke hardware-verificatie:** Controleer tijdens Shadow Mode live met `probe-modbus --test-neutral --test-charge-order` "

@@ -178,9 +178,10 @@ async def _cmd_plan_once(*, config_path: str | None, soc_pct: float, ev: bool) -
     )
     pv = await fetch_pv_forecast(settings.location, settings.pv_planes)
     cal = CalibrationSnapshot(
-        base_load_w=settings.calibration.base_load_default_w,
+        base_load_w=settings.calibration.night_block.default_w,
         pv_factor=settings.calibration.pv_factor_default,
         measured_rte=settings.calibration.rte_default,
+        load_profile_w=settings.calibration.default_load_profile(),
     )
     plan = build_plan(
         price_slots=prices,
@@ -189,6 +190,8 @@ async def _cmd_plan_once(*, config_path: str | None, soc_pct: float, ev: bool) -
         calibration=cal,
         battery_cfg=settings.battery,
         planner_cfg=settings.planner,
+        calibration_cfg=settings.calibration,
+        tariff_cfg=settings.tariff,
         ev_charging=ev,
         tomorrow_available=tomorrow_ok,
         tz_name=settings.location.timezone,

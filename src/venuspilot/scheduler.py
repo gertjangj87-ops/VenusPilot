@@ -23,7 +23,7 @@ import httpx
 
 from venuspilot.calibration import (
     build_daily_summary,
-    calibrate_base_load_w,
+    calibrate_load_profile_w,
     calibrate_measured_rte,
     calibrate_pv_factor_for_day,
     compute_savings_eur,
@@ -856,6 +856,7 @@ class VenusPilotEngine:
             calibration=cal,
             battery_cfg=self.settings.battery,
             planner_cfg=self.settings.planner,
+            calibration_cfg=self.settings.calibration,
             tariff_cfg=self.settings.tariff,
             day_reference_slots=self._price_slots,
             prev_mode=self.active_mode,
@@ -993,7 +994,12 @@ class VenusPilotEngine:
         balanced_today = self._balanced_today
 
         def _do_db_work():
-            calibrate_base_load_w(self.storage, self.settings.calibration, now_utc=now_utc)
+            calibrate_load_profile_w(
+                self.storage,
+                self.settings.calibration,
+                tz_name=self.settings.location.timezone,
+                now_utc=now_utc,
+            )
             _, pv_pred, pv_actual, pv_error = calibrate_pv_factor_for_day(
                 self.storage,
                 self.settings.calibration,
@@ -1089,6 +1095,7 @@ class VenusPilotEngine:
             "p1": self.latest_p1,
             "calibration": {
                 "base_load_w": cal.base_load_w,
+                "load_profile_w": cal.load_profile_w,
                 "pv_factor": cal.pv_factor,
                 "measured_rte": cal.measured_rte,
                 "measured_rte_pct": round(cal.measured_rte * 100.0, 1),
