@@ -184,8 +184,15 @@ class BridgeState:
     crc_errors: int = 0
     reconnects: int = 0
     last_error: str | None = None
+    _was_stale: bool = False
 
     def update(self, reading: P1Reading) -> None:
+        if self._was_stale:
+            logger.info(
+                "P1 data fresh again (power=%.1f W after stale period)",
+                reading.power_w,
+            )
+            self._was_stale = False
         self.latest = reading
         self.telegrams_received += 1
         self.last_error = None
@@ -208,6 +215,13 @@ class BridgeState:
 
         age_s = max(0.0, (ts_now - self.latest.updated_at).total_seconds())
         stale = age_s > self.stale_after_s
+        if stale and not self._was_stale:
+            self._was_stale = True
+            logger.warning(
+                "P1 data became STALE (age=%.1fs > %.1fs threshold); returning HTTP 503",
+                age_s,
+                self.stale_after_s,
+            )
         return {
             "power_w": self.latest.power_w,
             "import_w": self.latest.import_w,

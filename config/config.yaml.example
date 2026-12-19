@@ -49,6 +49,8 @@ tariff:
 planner:
   horizon_quarters: 144         # Max 36 uur (144 kwartieren)
   mode_threshold_kwh: 0.025     # Min. 25 Wh in 15 min (~100 W gem.) voor LADEN/ONTLADEN
+  # Extra veiligheidsmarge (€/kWh) ALLEEN op netladen (c_grid) in de LP; niet op PV-opslag
+  min_arbitrage_margin_eur: 0.02
   tie_breaker_eur_per_kwh: 0.001
   # Debounce bij EV stoppen (`charging: false`): 30-60s voorkomt klapperen;
   # bij `charging: true` schakelt EV-PAUZE altijd direct (<1s).

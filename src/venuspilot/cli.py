@@ -173,6 +173,7 @@ async def _cmd_plan_once(*, config_path: str | None, soc_pct: float, ev: bool) -
         planner_cfg=settings.planner,
         ev_charging=ev,
         tomorrow_available=tomorrow_ok,
+        tz_name=settings.location.timezone,
         now_utc=now_utc,
     )
     print(

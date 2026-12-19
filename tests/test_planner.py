@@ -173,3 +173,207 @@ def test_planner_hard_balance_sets_target_soc_100() -> None:
     assert plan.balancing_active is True
     assert plan.slots[0].mode == BatteryMode.LADEN
     assert plan.slots[0].target_soc_pct == 100.0
+
+
+def test_min_arbitrage_margin_blocks_marginal_grid_charge_but_allows_pv_storage() -> None:
+    """`min_arbitrage_margin_eur` (0.02) applies ONLY to grid charging (`c_grid`), NOT PV storage."""
+    batt = BatteryConfig()
+    cal = CalibrationSnapshot(base_load_w=400.0, pv_factor=1.0, measured_rte=0.80)
+    t0 = datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
+
+    # Craft exact marginal prices:
+    #   cheap buy = 0.240, peak buy = 0.370, RTE = 0.80, deg = 0.06
+    #   Without 0.02 margin: 0.240 / 0.80 + 0.06 = 0.360 < 0.370 (marginal profit +0.01 -> charges)
+    #   With 0.02 margin:   (0.240 + 0.02) / 0.80 + 0.06 = 0.385 > 0.370 (blocked!)
+    #   PV storage with sell = 0.240 (NO margin): 0.240 / 0.80 + 0.06 = 0.360 < 0.370 (allowed!)
+    slots = [
+        PriceSlot(
+            start_utc=t0 + timedelta(minutes=15 * i),
+            end_utc=t0 + timedelta(minutes=15 * (i + 1)),
+            spot_eur_kwh=0.09 if i < 8 else 0.20,
+            buy_eur_kwh=0.240 if i < 8 else 0.370,
+            sell_eur_kwh=0.240 if i < 8 else 0.220,
+        )
+        for i in range(16)
+    ]
+
+    # 1. Grid-only (no PV) WITH default margin=0.02 -> marginal grid charging is BLOCKED
+    plan_grid_blocked = build_plan(
+        price_slots=slots,
+        pv_forecast={},
+        current_soc_pct=12.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(min_arbitrage_margin_eur=0.02),
+    )
+    assert all(s.mode != BatteryMode.LADEN for s in plan_grid_blocked.slots)
+    assert sum(s.charge_grid_kwh for s in plan_grid_blocked.slots) == pytest.approx(0.0, abs=1e-6)
+
+    # Sanity check: same grid-only scenario with margin=0.00 WOULD grid-charge
+    plan_grid_zero_margin = build_plan(
+        price_slots=slots,
+        pv_forecast={},
+        current_soc_pct=12.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(min_arbitrage_margin_eur=0.0),
+    )
+    assert any(s.mode == BatteryMode.LADEN for s in plan_grid_zero_margin.slots[:8])
+
+    # 2. Same spread & margin=0.02, WITH PV surplus in cheap slots -> PV storage IS allowed!
+    pv = {
+        t0 + timedelta(minutes=15 * i): PvForecastSlot(
+            start_utc=t0 + timedelta(minutes=15 * i), raw_w=1200.0
+        )
+        for i in range(8)
+    }
+    plan_pv = build_plan(
+        price_slots=slots,
+        pv_forecast=pv,
+        current_soc_pct=12.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(min_arbitrage_margin_eur=0.02),
+    )
+    assert sum(s.charge_pv_kwh for s in plan_pv.slots[:8]) > 0.5
+    assert sum(s.charge_grid_kwh for s in plan_pv.slots[:8]) == pytest.approx(0.0, abs=1e-6)
+    assert any(s.mode == BatteryMode.ONTLADEN for s in plan_pv.slots[8:])
+
+
+def test_hard_balance_pauses_in_neutraal_during_peak_and_resumes_laden() -> None:
+    batt = BatteryConfig()
+    cal = CalibrationSnapshot(base_load_w=400.0, pv_factor=0.85, measured_rte=0.80)
+    t0 = datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
+
+    # Case 1: Starts IN a peak (slots 0..7 expensive), followed by cheap slots (8..39)
+    slots_peak_now = _make_slots([0.35] * 8 + [0.08] * 32, start=t0)
+    plan1 = build_plan(
+        price_slots=slots_peak_now,
+        pv_forecast={},
+        current_soc_pct=60.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(),
+        balancing_hard=True,
+    )
+    assert plan1.balancing_active is True
+    # Must pause in NEUTRAAL during peak (preserving 60% SoC, no discharging!)
+    assert all(s.mode == BatteryMode.NEUTRAAL for s in plan1.slots[:8])
+    assert plan1.slots[7].expected_soc_pct == pytest.approx(60.0, abs=0.2)
+    assert "gepauzeerd" in plan1.slots[0].reason.lower()
+    # Must resume LADEN right after peak and finish to 100%
+    assert plan1.slots[8].mode == BatteryMode.LADEN
+    assert plan1.slots[8].target_soc_pct == 100.0
+    assert max(s.expected_soc_pct for s in plan1.slots[8:]) >= 99.5
+
+    # Case 2: Cheap -> Peak -> Cheap (charges, holds progress during peak, resumes to 100%)
+    slots_mid_peak = _make_slots([0.08] * 6 + [0.35] * 8 + [0.08] * 26, start=t0)
+    plan2 = build_plan(
+        price_slots=slots_mid_peak,
+        pv_forecast={},
+        current_soc_pct=50.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(),
+        balancing_hard=True,
+    )
+    assert all(s.mode == BatteryMode.LADEN for s in plan2.slots[:6])
+    soc_before_peak = plan2.slots[5].expected_soc_pct
+    assert soc_before_peak > 65.0
+    assert all(s.mode == BatteryMode.NEUTRAAL for s in plan2.slots[6:14])
+    assert plan2.slots[13].expected_soc_pct == pytest.approx(soc_before_peak, abs=0.2)
+    assert plan2.slots[14].mode == BatteryMode.LADEN
+    assert max(s.expected_soc_pct for s in plan2.slots[14:]) >= 99.5
+
+
+def test_negative_epex_without_sell_clamp_incentivizes_pv_absorption() -> None:
+    """Negative EPEX keeps sell_eur_kwh < 0 (no max(0, ...)) so battery avoids export penalty."""
+    tariff = TariffConfig()
+    batt = BatteryConfig()
+    cal = CalibrationSnapshot(base_load_w=400.0, pv_factor=1.0, measured_rte=0.80)
+    t0 = datetime(2026, 12, 19, 11, 0, tzinfo=timezone.utc)
+
+    # Spot = -0.10 -> sell = -0.08 (< 0!), buy = +0.0055.
+    # Later evening spot = 0.00 -> buy = +0.1265 (net discharge value = 0.1265 - 0.06 = 0.0665).
+    slots = _make_slots([-0.10] * 8 + [0.00] * 16, start=t0)
+    assert slots[0].sell_eur_kwh == pytest.approx(-0.08, abs=1e-9)
+    assert slots[0].buy_eur_kwh == pytest.approx(tariff.buy_price(-0.10), abs=1e-9)
+
+    pv = {
+        t0 + timedelta(minutes=15 * i): PvForecastSlot(
+            start_utc=t0 + timedelta(minutes=15 * i), raw_w=1200.0
+        )
+        for i in range(8)
+    }
+    plan = build_plan(
+        price_slots=slots,
+        pv_forecast=pv,
+        current_soc_pct=12.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(),
+    )
+    # Absorbs PV surplus to avoid paying -€0.08/kWh export fee, and discharges later
+    assert sum(s.charge_pv_kwh for s in plan.slots[:8]) > 1.0
+    assert any(s.mode == BatteryMode.ONTLADEN for s in plan.slots[8:])
+
+
+def test_summer_1800_pv_masking_unmasks_to_ontladen() -> None:
+    """Summer 18:00: PV=600W > base_load=340W, SoC=98%, buy=0.394 vs cheaper night discharge -> ONTLADEN."""
+    batt = BatteryConfig()
+    cal = CalibrationSnapshot(base_load_w=340.0, pv_factor=1.0, measured_rte=0.80)
+    t0 = datetime(2027, 7, 12, 16, 0, tzinfo=timezone.utc)  # 18:00 CEST
+
+    # 18:00-19:45: high evening peak (buy=0.394, sell=0.241) with 600 W late summer sun
+    # 20:00-01:45: lower night prices (buy=0.30 -> 0.25) with 0 W PV where LP schedules ONTLADEN
+    slots = [
+        PriceSlot(
+            start_utc=t0 + timedelta(minutes=15 * i),
+            end_utc=t0 + timedelta(minutes=15 * (i + 1)),
+            spot_eur_kwh=0.221 if i < 8 else (0.145 if i < 16 else 0.105),
+            buy_eur_kwh=0.394 if i < 8 else (0.302 if i < 16 else 0.254),
+            sell_eur_kwh=0.241 if i < 8 else (0.165 if i < 16 else 0.125),
+        )
+        for i in range(32)
+    ]
+    pv = {
+        t0 + timedelta(minutes=15 * i): PvForecastSlot(
+            start_utc=t0 + timedelta(minutes=15 * i), raw_w=600.0 if i < 8 else 0.0
+        )
+        for i in range(32)
+    }
+
+    plan = build_plan(
+        price_slots=slots,
+        pv_forecast=pv,
+        current_soc_pct=98.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(),
+    )
+    # Even though pv_pred (600 W) >= base_load (340 W) gives net_load=0 in LP,
+    # 18:00 buy=0.394 >= min_discharge_price (and SoC=98% >= 95%) -> MUST be ONTLADEN!
+    assert plan.slots[0].mode == BatteryMode.ONTLADEN
+    assert all(s.mode == BatteryMode.ONTLADEN for s in plan.slots[:8])
+
+    # Midday cheaper solar (buy=0.250 vs evening 0.350 -> not cheap enough to grid-charge,
+    # and cheaper than evening discharge at SoC=60% < 95%) must stay NEUTRAAL (protected for evening!)
+    cheap_midday_slots = [
+        PriceSlot(
+            start_utc=t0 + timedelta(minutes=15 * i),
+            end_utc=t0 + timedelta(minutes=15 * (i + 1)),
+            spot_eur_kwh=0.102 if i < 8 else 0.185,
+            buy_eur_kwh=0.250 if i < 8 else 0.350,
+            sell_eur_kwh=0.122 if i < 8 else 0.205,
+        )
+        for i in range(24)
+    ]
+    plan_midday = build_plan(
+        price_slots=cheap_midday_slots,
+        pv_forecast=pv,
+        current_soc_pct=60.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(),
+    )
+    assert plan_midday.slots[0].mode == BatteryMode.NEUTRAAL

@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import math
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import numpy as np
 from scipy.optimize import linprog
@@ -43,10 +44,13 @@ def _solve_lp(
     max_dis_kwh: float,
     rte: float,
     degradation: float,
+    min_arbitrage_margin: float,
     tie_breaker: float,
     terminal_value: float,
     allow_grid_export_arbitrage: bool,
     force_full_at_slot: int | None = None,
+    blocked_grid_charge_slots: set[int] | None = None,
+    blocked_discharge_slots: set[int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Solve the quarter-hourly battery dispatch LP via SciPy HiGHS.
 
@@ -61,25 +65,33 @@ def _solve_lp(
 
     c = np.zeros(num_vars, dtype=float)
     bounds: list[tuple[float, float]] = []
+    blocked_chg = blocked_grid_charge_slots or set()
+    blocked_dis = blocked_discharge_slots or set()
 
     for t in range(n):
         idx = 4 * t
         # Objective coefficients (derived by exact substitution of g_imp and g_exp):
         #   g_imp_t = net_load_t - d_t + c_grid_t
         #   g_exp_t = pv_surplus_t - c_pv_t
-        c[idx + 0] = buy_prices[t] + tie_breaker
+        # Extra arbitrage safety margin applies ONLY to grid charging (`c_grid`), NOT PV storage.
+        c[idx + 0] = buy_prices[t] + min_arbitrage_margin + tie_breaker
         c[idx + 1] = sell_prices[t] + tie_breaker
         c[idx + 2] = degradation - buy_prices[t] + tie_breaker
         c[idx + 3] = 0.0
 
-        d_ub = max_dis_kwh if allow_grid_export_arbitrage else min(max_dis_kwh, net_loads_kwh[t])
+        c_grid_ub = 0.0 if t in blocked_chg else max_chg_kwh
+        d_ub = (
+            0.0
+            if t in blocked_dis
+            else (max_dis_kwh if allow_grid_export_arbitrage else min(max_dis_kwh, net_loads_kwh[t]))
+        )
         pv_ub = min(max_chg_kwh, pv_surpluses_kwh[t])
 
         e_lb = 0.0
         if force_full_at_slot is not None and t == force_full_at_slot:
             e_lb = max(0.0, e_max - 0.01)
 
-        bounds.append((0.0, max_chg_kwh))  # c_grid_t
+        bounds.append((0.0, c_grid_ub))    # c_grid_t
         bounds.append((0.0, pv_ub))        # c_pv_t
         bounds.append((0.0, d_ub))         # d_t
         bounds.append((e_lb, e_max))       # e_{t+1}
@@ -164,6 +176,37 @@ def _pick_soft_balance_slot(
     return max(min_slots - 1, last_cheap_idx)
 
 
+def _identify_peak_slots(
+    slots: list[PriceSlot],
+    *,
+    tz_name: str = "Europe/Amsterdam",
+) -> set[int]:
+    """Identify expensive peak quarters (top quartile of the local day, strictly above mean).
+
+    Flat-price days return an empty set so hard 14-day balancing is never stuck paused.
+    """
+    if len(slots) < 2:
+        return set()
+
+    tz = ZoneInfo(tz_name)
+    day_groups: dict[str, list[int]] = {}
+    for idx, slot in enumerate(slots):
+        day_key = slot.start_utc.astimezone(tz).strftime("%Y-%m-%d")
+        day_groups.setdefault(day_key, []).append(idx)
+
+    all_prices = [s.buy_eur_kwh for s in slots]
+    peaks: set[int] = set()
+    for indices in day_groups.values():
+        ref_prices = [slots[i].buy_eur_kwh for i in indices] if len(indices) >= 8 else all_prices
+        p75 = float(np.percentile(ref_prices, 75))
+        avg = float(np.mean(ref_prices))
+        for i in indices:
+            price = slots[i].buy_eur_kwh
+            if price >= p75 and price > avg + 0.005:
+                peaks.add(i)
+    return peaks
+
+
 def build_plan(
     *,
     price_slots: list[PriceSlot],
@@ -176,6 +219,7 @@ def build_plan(
     balancing_soft: bool = False,
     balancing_hard: bool = False,
     tomorrow_available: bool = True,
+    tz_name: str = "Europe/Amsterdam",
     now_utc: datetime | None = None,
 ) -> PlanResult:
     """Compute the optimal 3-mode strategic schedule over available quarter-hours.
@@ -243,22 +287,33 @@ def build_plan(
         max_dis_kwh=max_dis_kwh,
         rte=rte,
         degradation=deg,
+        min_arbitrage_margin=planner_cfg.min_arbitrage_margin_eur,
         tie_breaker=planner_cfg.tie_breaker_eur_per_kwh,
         terminal_value=terminal_value,
         allow_grid_export_arbitrage=planner_cfg.allow_grid_export_arbitrage,
     )
 
     balancing_active = False
+    peak_slots: set[int] = set()
+    hard_balance_end_idx: int = -1
+
     if balancing_hard:
-        # Hard balance (>=14d): force charging from now until 100% SoC
+        # Hard balance (>=14d): charge to 100%, but pause in NEUTRAAL during price peaks
+        # (no grid-charging and no discharging on peaks so progress toward 100% is kept).
         balancing_active = True
+        peak_slots = _identify_peak_slots(slots, tz_name=tz_name)
+        non_peak_indices = [i for i in range(n) if i not in peak_slots]
         min_slots = (
             math.ceil(max(0.0, e_max - e_init) / (max_chg_kwh * rte))
             if max_chg_kwh * rte > 0
             else 0
         )
-        target_idx = min(n - 1, max(0, min_slots - 1))
-        if min_slots <= n:
+        if min_slots == 0:
+            hard_balance_end_idx = 0
+        elif len(non_peak_indices) >= min_slots:
+            hard_balance_end_idx = non_peak_indices[min_slots - 1]
+            # Block discharging up through balance completion & block grid-charging on peaks
+            blocked_dis = set(range(hard_balance_end_idx + 1)) | peak_slots
             try:
                 c_grid, c_pv, d, e_next = _solve_lp(
                     buy_prices=buy_prices,
@@ -271,13 +326,40 @@ def build_plan(
                     max_dis_kwh=max_dis_kwh,
                     rte=rte,
                     degradation=deg,
+                    min_arbitrage_margin=planner_cfg.min_arbitrage_margin_eur,
                     tie_breaker=planner_cfg.tie_breaker_eur_per_kwh,
                     terminal_value=terminal_value,
                     allow_grid_export_arbitrage=planner_cfg.allow_grid_export_arbitrage,
-                    force_full_at_slot=target_idx,
+                    force_full_at_slot=hard_balance_end_idx,
+                    blocked_grid_charge_slots=peak_slots,
+                    blocked_discharge_slots=blocked_dis,
                 )
             except RuntimeError as exc:
-                logger.warning("Hard-balance constrained LP failed (%s); forcing LADEN directly", exc)
+                logger.warning("Hard-balance constrained LP failed (%s); applying direct peak-aware balance", exc)
+        else:
+            # Horizon shorter than needed to finish 100%: charge on all non-peak slots, hold on peaks
+            hard_balance_end_idx = n - 1
+            try:
+                c_grid, c_pv, d, e_next = _solve_lp(
+                    buy_prices=buy_prices,
+                    sell_prices=sell_prices,
+                    net_loads_kwh=net_loads_kwh,
+                    pv_surpluses_kwh=pv_surpluses_kwh,
+                    e_init=e_init,
+                    e_max=e_max,
+                    max_chg_kwh=max_chg_kwh,
+                    max_dis_kwh=max_dis_kwh,
+                    rte=rte,
+                    degradation=deg,
+                    min_arbitrage_margin=0.0,
+                    tie_breaker=planner_cfg.tie_breaker_eur_per_kwh,
+                    terminal_value=max(buy_prices) / max(rte, 0.5) + 1.0,
+                    allow_grid_export_arbitrage=planner_cfg.allow_grid_export_arbitrage,
+                    blocked_grid_charge_slots=peak_slots,
+                    blocked_discharge_slots=set(range(n)),
+                )
+            except RuntimeError as exc:
+                logger.warning("Short-horizon hard-balance LP failed (%s); keeping base plan", exc)
     elif balancing_soft:
         # Soft balance (7..13d): only constrain if base plan does not already reach 99.5% SoC
         max_planned_soc = max(battery_cfg.usable_kwh_to_soc(float(e)) for e in e_next)
@@ -298,6 +380,7 @@ def build_plan(
                         max_dis_kwh=max_dis_kwh,
                         rte=rte,
                         degradation=deg,
+                        min_arbitrage_margin=planner_cfg.min_arbitrage_margin_eur,
                         tie_breaker=planner_cfg.tie_breaker_eur_per_kwh,
                         terminal_value=terminal_value,
                         allow_grid_export_arbitrage=planner_cfg.allow_grid_export_arbitrage,
@@ -322,8 +405,15 @@ def build_plan(
         dis = float(d[t])
 
         if balancing_hard and t == 0:
-            mode = BatteryMode.LADEN
-            chg_w = battery_cfg.round_power_w(battery_cfg.max_charge_w, battery_cfg.max_charge_w)
+            if t in peak_slots:
+                mode = BatteryMode.NEUTRAAL
+                chg_w = 0
+            else:
+                mode = BatteryMode.LADEN
+                chg_w = battery_cfg.round_power_w(battery_cfg.max_charge_w, battery_cfg.max_charge_w)
+        elif balancing_hard and t <= hard_balance_end_idx and t in peak_slots:
+            mode = BatteryMode.NEUTRAAL
+            chg_w = 0
         elif cg >= thresh:
             mode = BatteryMode.LADEN
             needed_w = (cg + cpv) / _QUARTER_HOURS * 1000.0
@@ -343,7 +433,44 @@ def build_plan(
         raw_modes.append(mode)
         raw_charge_w.append(chg_w)
 
-    # Second pass: compute end-of-contiguous-LADEN-block target_soc_pct (for Modbus 42011)
+    # Second pass: unmask PV-masked NEUTRAAL quarters (`net_load == 0` because `pv_pred >= base_load_w`).
+    # In ONTLADEN (self-consumption + AstraMeter), excess PV is STILL absorbed for free, while real
+    # evening/appliance spikes above flat P25 base_load get covered instead of drawing expensive grid power.
+    pv_unmasked_slots: set[int] = set()
+    for t in range(n):
+        if raw_modes[t] != BatteryMode.NEUTRAAL:
+            continue
+        if net_loads_kwh[t] > 1e-9:
+            continue
+        if balancing_hard and t <= hard_balance_end_idx and t in peak_slots:
+            continue
+        if ev_charging and t == 0:
+            continue
+
+        soc_start_t = current_soc_pct if t == 0 else expected_socs[t - 1]
+        if soc_start_t <= battery_cfg.min_soc_pct + 0.5:
+            continue
+
+        # Lowest buy price of any planned ONTLADEN slot before next LADEN or empty battery
+        future_dis_prices: list[float] = []
+        for k in range(t + 1, n):
+            if raw_modes[k] == BatteryMode.LADEN:
+                break
+            if raw_modes[k] == BatteryMode.ONTLADEN:
+                future_dis_prices.append(buy_prices[k])
+            if expected_socs[k] <= battery_cfg.min_soc_pct + 0.5:
+                break
+
+        min_discharge_price = min(future_dis_prices) if future_dis_prices else (terminal_value + deg)
+        high_soc_profitable = (
+            soc_start_t >= 95.0
+            and buy_prices[t] > (sell_prices[t] / rte + deg)
+        )
+        if buy_prices[t] >= min_discharge_price or high_soc_profitable:
+            raw_modes[t] = BatteryMode.ONTLADEN
+            pv_unmasked_slots.add(t)
+
+    # Third pass: compute end-of-contiguous-LADEN-block target_soc_pct (for Modbus 42011)
     # and generate clear Dutch reason strings for the /schedule widget.
     planned_slots: list[PlannedSlot] = []
     for t in range(n):
@@ -367,7 +494,7 @@ def build_plan(
             reason = "EV laadt — ontladen gepauzeerd"
         elif mode == BatteryMode.LADEN:
             if balancing_hard:
-                reason = f"100%-balancering verplicht (€ {slot.buy_eur_kwh:.2f}/kWh)"
+                reason = f"100%-balancering actief (€ {slot.buy_eur_kwh:.2f}/kWh)"
             elif balancing_active and target_soc >= 99.5:
                 reason = f"Goedkoop netladen + 100%-balans (€ {slot.buy_eur_kwh:.2f}/kWh)"
             elif slot.spot_eur_kwh < 0.0:
@@ -375,9 +502,14 @@ def build_plan(
             else:
                 reason = f"Goedkoop netladen (€ {slot.buy_eur_kwh:.2f}) voor piek (€ {peak_buy:.2f})"
         elif mode == BatteryMode.ONTLADEN:
-            reason = f"Zelfconsumptie — duur kwartier (€ {slot.buy_eur_kwh:.2f}/kWh)"
+            if t in pv_unmasked_slots:
+                reason = f"Zelfconsumptie — piekvraag dekken bij zon (€ {slot.buy_eur_kwh:.2f}/kWh)"
+            else:
+                reason = f"Zelfconsumptie — duur kwartier (€ {slot.buy_eur_kwh:.2f}/kWh)"
         else:
-            if float(c_pv[t]) >= thresh:
+            if balancing_hard and t <= hard_balance_end_idx and t in peak_slots:
+                reason = f"100%-balancering gepauzeerd — prijspiek (€ {slot.buy_eur_kwh:.2f}/kWh)"
+            elif float(c_pv[t]) >= thresh:
                 reason = "Hold — PV-overschot gratis opvangen"
             elif current_soc_pct <= battery_cfg.min_soc_pct + 0.5 and t == 0:
                 reason = "Hold — minimum SoC bereikt"

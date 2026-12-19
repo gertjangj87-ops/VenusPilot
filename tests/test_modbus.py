@@ -99,7 +99,7 @@ class _FakeModbusClient:
 
 
 @pytest.mark.asyncio
-async def test_shadow_mode_never_writes_modbus_registers() -> None:
+async def test_shadow_mode_never_writes_modbus_registers(caplog) -> None:
     fake = _FakeModbusClient()
     driver = MarstekModbusDriver(
         ModbusConfig(dry_run=True, readback_delay_s=0.0),
@@ -110,12 +110,21 @@ async def test_shadow_mode_never_writes_modbus_registers() -> None:
     assert tel.soc_filtered_pct == 50.0
     assert tel.total_charge_kwh == 123.45
 
-    ok, did_write = await driver.apply_mode(
-        ModeCommand(mode=BatteryMode.LADEN, charge_power_w=800, target_soc_pct=85)
-    )
-    assert ok is True
-    assert did_write is False
+    with caplog.at_level("INFO", logger="venuspilot.modbus"):
+        ok, did_write = await driver.apply_mode(
+            ModeCommand(mode=BatteryMode.LADEN, charge_power_w=800, target_soc_pct=85, reason="Goedkoop netladen")
+        )
+        # Same mode/power/target with different reason MUST NOT re-log (write-on-change!)
+        ok2, did_write2 = await driver.apply_mode(
+            ModeCommand(mode=BatteryMode.LADEN, charge_power_w=800, target_soc_pct=85, reason="Andere reden")
+        )
+    assert ok is True and ok2 is True
+    assert did_write is False and did_write2 is False
     assert fake.writes == []
+    shadow_logs = [r.message for r in caplog.records if "[SHADOW MODE]" in r.message]
+    assert len(shadow_logs) == 1
+    assert "42011=85" in shadow_logs[0]
+    assert "Goedkoop netladen" in shadow_logs[0]
 
 
 @pytest.mark.asyncio

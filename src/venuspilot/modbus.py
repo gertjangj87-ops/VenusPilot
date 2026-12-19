@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -228,6 +228,7 @@ class ModeCommand:
     mode: BatteryMode
     charge_power_w: int = 0
     target_soc_pct: int = 100
+    reason: str = field(default="", compare=False)
 
 
 class MarstekModbusDriver:
@@ -534,11 +535,13 @@ class MarstekModbusDriver:
 
         if self.cfg.dry_run:
             reg_str = ", ".join(f"{addr}={val}" for addr, val in writes)
+            reason_suffix = f" | reason='{cmd.reason}'" if cmd.reason else ""
             logger.info(
-                "[SHADOW MODE] Would switch to %s (charge_w=%d, target_soc=%d%%): %s",
+                "[SHADOW MODE] Mode change -> %s (charge_w=%d, target_soc=%d%%)%s | writes: %s",
                 cmd.mode.value,
                 cmd.charge_power_w,
                 cmd.target_soc_pct,
+                reason_suffix,
                 reg_str,
             )
             self._last_applied = cmd

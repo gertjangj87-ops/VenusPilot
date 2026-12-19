@@ -152,3 +152,44 @@ async def test_homey_local_api_pushes_7_avd_fields_and_dedupes_alerts() -> None:
         # Recovery bypasses cooldown
         assert await client.send_alert("modbus_outage", "Back up", bypass_cooldown=True, now_utc=t0 + timedelta(minutes=6)) is True
         assert alert_route.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_horizon_jump_logs_before_and_after_snapshot(caplog, monkeypatch) -> None:
+    settings = Settings()
+    settings.modbus.dry_run = True
+    engine = _seed_engine(settings)
+
+    async def _noop_refresh(*, force: bool = False) -> None:
+        return None
+
+    monkeypatch.setattr(engine, "_refresh_external_forecasts", _noop_refresh)
+    try:
+        # 1. Initial plan before 13:05 CET (tomorrow_available=False, shorter horizon)
+        engine._tomorrow_available = False
+        await engine.replan_and_apply()
+
+        # 2. Tomorrow's prices arrive -> horizon jumps and tomorrow_available flips True
+        now_q = engine._price_slots[0].start_utc
+        engine._price_slots = [
+            PriceSlot(
+                start_utc=now_q + timedelta(minutes=15 * i),
+                end_utc=now_q + timedelta(minutes=15 * (i + 1)),
+                spot_eur_kwh=0.10 if i < 40 else 0.35,
+                buy_eur_kwh=settings.tariff.buy_price(0.10 if i < 40 else 0.35),
+                sell_eur_kwh=settings.tariff.sell_price(0.10 if i < 40 else 0.35),
+            )
+            for i in range(112)
+        ]
+        engine._tomorrow_available = True
+
+        with caplog.at_level("INFO", logger="venuspilot.scheduler"):
+            await engine.replan_and_apply()
+
+        jump_logs = [r.message for r in caplog.records if "HORIZON-SPRONG SNAPSHOT" in r.message]
+        assert len(jump_logs) == 1
+        assert "VOOR: horizon=16q" in jump_logs[0]
+        assert "NA:   horizon=112q" in jump_logs[0]
+        assert "v_end=" in jump_logs[0]
+    finally:
+        await engine.stop()

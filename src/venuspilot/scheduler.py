@@ -53,6 +53,25 @@ def floor_quarter(dt: datetime) -> datetime:
     return utc.replace(minute=(utc.minute // 15) * 15, second=0, microsecond=0)
 
 
+def format_plan_snapshot(plan: PlanResult, tz: ZoneInfo, *, max_slots: int = 8) -> str:
+    """Compact human-readable plan snapshot for horizon-jump Shadow Mode diagnostics."""
+    n_laden = sum(1 for s in plan.slots if s.mode == BatteryMode.LADEN)
+    n_ontladen = sum(1 for s in plan.slots if s.mode == BatteryMode.ONTLADEN)
+    n_neutraal = sum(1 for s in plan.slots if s.mode == BatteryMode.NEUTRAAL)
+    n_ev = sum(1 for s in plan.slots if s.mode == BatteryMode.EV_PAUZE)
+    head_lines = [
+        f"    {s.start_utc.astimezone(tz).strftime('%H:%M')} "
+        f"{s.mode.value:<8} (€{s.price_buy_eur:.3f}) — {s.reason}"
+        for s in plan.slots[:max_slots]
+    ]
+    header = (
+        f"horizon={plan.horizon_quarters}q, tomorrow={plan.tomorrow_available}, "
+        f"v_end=€{plan.terminal_value_eur_kwh:.3f}/kWh, "
+        f"counts(LADEN={n_laden}, ONTLADEN={n_ontladen}, NEUTRAAL={n_neutraal}, EV={n_ev})"
+    )
+    return header + ("\n" + "\n".join(head_lines) if head_lines else "")
+
+
 @dataclass
 class QuarterAccumulator:
     """Accumulates 30s samples within the current 15-minute slot."""
@@ -283,7 +302,7 @@ class VenusPilotEngine:
             self.ev_charging = False
             self.ev_power_w = 0.0
             self.storage.set_state("ev_charging", value_num=0.0)
-            logger.info("EV release debounce elapsed (%ds) -> replanning", delay_s)
+            logger.info("EV-PAUZE released after %ds debounce -> replanning", delay_s)
             await self.replan_and_apply()
             await self.push_homey_state()
         except asyncio.CancelledError:
@@ -444,12 +463,13 @@ class VenusPilotEngine:
         local_now = now_utc.astimezone(self.tz)
 
         # Refresh EPEX if forced, empty, >60m old, or after 13:05 CET when tomorrow is still missing
+        after_epex_pub = local_now.hour > 13 or (local_now.hour == 13 and local_now.minute >= 5)
         need_epex = (
             force
             or not self._price_slots
             or self._prices_fetched_at is None
             or (now_utc - self._prices_fetched_at) >= timedelta(minutes=60)
-            or (not self._tomorrow_available and local_now.hour >= 13 and local_now.minute >= 5)
+            or (not self._tomorrow_available and after_epex_pub)
         )
         if need_epex:
             try:
@@ -511,6 +531,7 @@ class VenusPilotEngine:
                 cal.last_full_balance_at, now_utc=now_utc
             )
 
+            prev_plan = self.latest_plan
             plan = build_plan(
                 price_slots=active_prices,
                 pv_forecast=self._pv_forecast,
@@ -522,8 +543,22 @@ class VenusPilotEngine:
                 balancing_soft=soft_bal,
                 balancing_hard=hard_bal,
                 tomorrow_available=self._tomorrow_available,
+                tz_name=self.settings.location.timezone,
                 now_utc=now_utc,
             )
+            if (
+                prev_plan is not None
+                and not prev_plan.tomorrow_available
+                and plan.tomorrow_available
+            ):
+                logger.info(
+                    "=== HORIZON-SPRONG SNAPSHOT (prijzen morgen beschikbaar) ===\n"
+                    "  VOOR: %s\n"
+                    "  NA:   %s",
+                    format_plan_snapshot(prev_plan, self.tz, max_slots=8),
+                    format_plan_snapshot(plan, self.tz, max_slots=8),
+                )
+
             self.latest_plan = plan
             self.storage.save_last_plan(plan.to_dict(), now_utc=now_utc)
 
@@ -565,6 +600,7 @@ class VenusPilotEngine:
                 mode=self.override.mode,
                 charge_power_w=self.override.charge_power_w,
                 target_soc_pct=self.override.target_soc_pct,
+                reason="Handmatige override",
             )
         elif self.latest_plan and self.latest_plan.current_slot:
             slot = self.latest_plan.current_slot
@@ -572,6 +608,7 @@ class VenusPilotEngine:
                 mode=slot.mode,
                 charge_power_w=slot.target_charge_w,
                 target_soc_pct=int(round(slot.target_soc_pct)),
+                reason=slot.reason,
             )
         else:
             return False

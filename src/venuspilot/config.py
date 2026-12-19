@@ -106,6 +106,7 @@ class TariffConfig(BaseModel):
 class PlannerConfig(BaseModel):
     horizon_quarters: int = Field(default=144, ge=4, le=192)
     mode_threshold_kwh: float = Field(default=0.025, ge=0.0)
+    min_arbitrage_margin_eur: float = Field(default=0.02, ge=0.0)
     tie_breaker_eur_per_kwh: float = Field(default=0.001, ge=0.0)
     ev_release_debounce_s: int = Field(default=45, ge=0, le=300)
     allow_grid_export_arbitrage: bool = False
