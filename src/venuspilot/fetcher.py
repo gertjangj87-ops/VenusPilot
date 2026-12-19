@@ -230,6 +230,16 @@ async def fetch_epex_prices(
             await http.aclose()
 
 
+def _align_open_meteo_quarter_start(ts_utc: datetime) -> datetime:
+    """Align Open-Meteo `minutely_15` GTI timestamp to EPEX quarter-start convention.
+
+    Open-Meteo `global_tilted_irradiance` represents the average over the PRECEDING
+    15 minutes (e.g. `12:00Z` covers `11:45Z-12:00Z`), whereas EPEX slots are keyed
+    by interval START (`11:45Z` covers `11:45Z-12:00Z`).
+    """
+    return ts_utc - timedelta(minutes=15)
+
+
 async def fetch_pv_forecast(
     location: LocationConfig,
     pv_planes: list[PvPlaneConfig],
@@ -239,8 +249,8 @@ async def fetch_pv_forecast(
 ) -> dict[datetime, PvForecastSlot]:
     """Fetch 15-minute raw PV power forecast from Open-Meteo `global_tilted_irradiance`.
 
-    Sums raw power `(GTI / 1000) * kWp * 1000 = GTI * kWp` across all configured roof planes.
-    Returns a dict keyed by UTC quarter-start datetime.
+    Sums raw power `(GTI / 1000) * kWp * 1000 = GTI * kWp` across all configured roof planes
+    and aligns timestamps by `-15 min` to match EPEX quarter-start keys.
     """
     active_planes = [p for p in pv_planes if p.kwp > 0.0]
     if not active_planes:
@@ -267,7 +277,7 @@ async def fetch_pv_forecast(
             times = data.get("time", [])
             gti_vals = data.get("global_tilted_irradiance", [])
             for raw_t, raw_gti in zip(times, gti_vals):
-                dt = _parse_iso_utc(raw_t)
+                dt = _align_open_meteo_quarter_start(_parse_iso_utc(raw_t))
                 gti = max(0.0, float(raw_gti)) if raw_gti is not None else 0.0
                 # GTI is W/m^2, STC is 1000 W/m^2 -> raw_w = (gti / 1000) * (kwp * 1000)
                 totals[dt] += gti * plane.kwp
@@ -385,6 +395,45 @@ async def fetch_homey_live_pv_w(
         return None
     except Exception as exc:
         logger.warning("Failed to poll live PV power from Homey: %s", exc)
+        return None
+    finally:
+        if owns_client:
+            await http.aclose()
+
+
+async def fetch_homey_ev_charging_state(
+    homey_cfg: HomeyConfig,
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> bool | None:
+    """Optional EV charger polling fallback via Homey Local API.
+
+    Returns `True` if charger is actively charging, `False` if stopped, or `None`
+    if unconfigured or unreachable.
+    """
+    device_id = homey_cfg.ev_device_id
+    cap_id = homey_cfg.ev_power_capability
+    if not homey_cfg.api_key or not device_id or not cap_id:
+        return None
+
+    url = f"{homey_cfg.base_url.rstrip('/')}/api/manager/devices/device/{device_id}"
+    headers = {"Authorization": f"Bearer {homey_cfg.api_key}"}
+
+    owns_client = client is None
+    http = client or httpx.AsyncClient(timeout=10.0)
+    try:
+        resp = await http.get(url, headers=headers)
+        resp.raise_for_status()
+        device = resp.json()
+        cap_obj = (device.get("capabilitiesObj") or {}).get(cap_id)
+        if not isinstance(cap_obj, dict) or cap_obj.get("value") is None:
+            return None
+        val = cap_obj["value"]
+        if isinstance(val, bool):
+            return val
+        return float(val) >= homey_cfg.ev_active_threshold_w
+    except Exception as exc:
+        logger.warning("Failed to poll EV charger fallback from Homey: %s", exc)
         return None
     finally:
         if owns_client:

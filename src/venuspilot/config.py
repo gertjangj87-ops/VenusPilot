@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field, model_validator
@@ -109,6 +109,7 @@ class PlannerConfig(BaseModel):
     min_arbitrage_margin_eur: float = Field(default=0.02, ge=0.0)
     tie_breaker_eur_per_kwh: float = Field(default=0.001, ge=0.0)
     ev_release_debounce_s: int = Field(default=45, ge=0, le=300)
+    ev_max_pause_hours: float = Field(default=12.0, gt=0.0, le=48.0)
     allow_grid_export_arbitrage: bool = False
 
 
@@ -117,12 +118,14 @@ class CalibrationConfig(BaseModel):
     base_load_min_w: float = Field(default=200.0, gt=0.0)
     base_load_max_w: float = Field(default=700.0, gt=0.0)
     base_load_window_days: int = Field(default=7, ge=1)
+    base_load_min_samples: int = Field(default=48, ge=1)
 
     pv_factor_default: float = Field(default=0.85, gt=0.0)
     pv_factor_alpha: float = Field(default=0.10, gt=0.0, le=1.0)
     pv_factor_min: float = Field(default=0.50, gt=0.0)
     pv_factor_max: float = Field(default=1.30, gt=0.0)
     pv_factor_min_pred_kwh: float = Field(default=1.0, ge=0.0)
+    pv_factor_min_coverage: float = Field(default=0.80, gt=0.0, le=1.0)
 
     rte_default: float = Field(default=0.80, gt=0.0, le=1.0)
     rte_alpha: float = Field(default=0.05, gt=0.0, le=1.0)
@@ -159,6 +162,7 @@ class P1BridgeConfig(BaseModel):
     listen_host: str = "0.0.0.0"
     listen_port: int = Field(default=8081, ge=1, le=65535)
     stale_after_s: float = Field(default=15.0, gt=1.0)
+    stale_http_mode: Literal["503", "zero"] = "503"
     venuspilot_p1_url: str = "http://p1-bridge:8081/api/p1"
     p1_stale_alert_after_s: float = Field(default=60.0, gt=5.0)
 
@@ -189,6 +193,12 @@ class HomeyConfig(BaseModel):
     push_interval_s: int = Field(default=60, ge=15)
     alert_webhook_event: str = "venuspilot_alert"
     alert_cooldown_s: int = Field(default=1800, ge=60)
+    homey_power_invert_sign: bool = False
+    # Optionele EV-laadpaal polling-fallback (als een EV-stop webhook wordt gemist)
+    ev_device_id: str = ""
+    ev_power_capability: str = "measure_power"
+    ev_active_threshold_w: float = Field(default=500.0, ge=0.0)
+    ev_poll_interval_s: int = Field(default=600, ge=60)
     avd_capabilities: HomeyAvdCapabilitiesConfig = Field(default_factory=HomeyAvdCapabilitiesConfig)
     insights: HomeyInsightsConfig = Field(default_factory=HomeyInsightsConfig)
 
@@ -254,6 +264,11 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         settings.p1_bridge.listen_host = v
     if v := os.getenv("P1_LISTEN_PORT"):
         settings.p1_bridge.listen_port = int(v)
+    if v := os.getenv("P1_STALE_HTTP_MODE"):
+        mode_val = v.strip().lower()
+        if mode_val not in {"503", "zero"}:
+            raise ValueError(f"Invalid P1_STALE_HTTP_MODE={v!r}; expected '503' or 'zero'")
+        settings.p1_bridge.stale_http_mode = mode_val  # type: ignore[assignment]
     if v := os.getenv("HOMEY_BASE_URL"):
         settings.homey.base_url = v.rstrip("/")
     if v := os.getenv("HOMEY_API_KEY"):

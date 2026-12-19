@@ -55,6 +55,8 @@ planner:
   # Debounce bij EV stoppen (`charging: false`): 30-60s voorkomt klapperen;
   # bij `charging: true` schakelt EV-PAUZE altijd direct (<1s).
   ev_release_debounce_s: 45
+  # Harde veiligheidstimeout voor EV-PAUZE (overleeft container-herstarts via SQLite)
+  ev_max_pause_hours: 12.0
   allow_grid_export_arbitrage: false
 
 calibration:
@@ -62,12 +64,14 @@ calibration:
   base_load_min_w: 200.0
   base_load_max_w: 700.0
   base_load_window_days: 7
+  base_load_min_samples: 48     # Min. 12 uur aan geldige kwartieren
 
   pv_factor_default: 0.85
   pv_factor_alpha: 0.10
   pv_factor_min: 0.50
   pv_factor_max: 1.30
   pv_factor_min_pred_kwh: 1.0
+  pv_factor_min_coverage: 0.80  # Min. 80% daglichtkwartieren met pv_actual_w vereist
 
   rte_default: 0.80
   rte_alpha: 0.05
@@ -108,6 +112,8 @@ p1_bridge:
   listen_host: "0.0.0.0"        # Binnen de container verplicht 0.0.0.0
   listen_port: 8081
   stale_after_s: 15.0
+  # "503" (default) = HTTP 503 bij stale; "zero" = HTTP 200 met power_w: 0.0
+  stale_http_mode: "503"
   venuspilot_p1_url: "http://p1-bridge:8081/api/p1"
   p1_stale_alert_after_s: 60.0
 
@@ -118,6 +124,13 @@ homey:
   push_interval_s: 60
   alert_webhook_event: "venuspilot_alert"
   alert_cooldown_s: 1800
+  # Zet op true om gepushte AVD-vermogen om te keren (+ ontladen / - laden voor Homey Energy)
+  homey_power_invert_sign: false
+  # Optionele EV-polling fallback (pollt elke 10 min zolang EV-PAUZE actief is)
+  ev_device_id: ""
+  ev_power_capability: "measure_power"
+  ev_active_threshold_w: 500.0
+  ev_poll_interval_s: 600
   # Capability-ID's op jouw Homey Advanced Virtual Device (Device Capabilities app)
   avd_capabilities:
     soc: "measure_battery"

@@ -329,7 +329,12 @@ def create_p1_bridge_app(
     async def get_p1(allow_stale: bool = Query(default=False)) -> JSONResponse:
         snap = state.snapshot()
         if snap["stale"] and not allow_stale:
-            # Fail-safe: return 503 when stale so AstraMeter does not regulate on frozen data
+            if config.stale_http_mode == "zero":
+                return JSONResponse(
+                    status_code=200,
+                    content={**snap, "power_w": 0.0, "import_w": 0.0, "export_w": 0.0, "stale": True},
+                )
+            # Default fail-safe: return 503 when stale so AstraMeter stops using frozen data
             return JSONResponse(status_code=503, content=snap)
         return JSONResponse(status_code=200, content=snap)
 
@@ -369,6 +374,7 @@ def run() -> None:
         host=settings.p1_bridge.listen_host,
         port=settings.p1_bridge.listen_port,
         log_level=settings.log_level.lower(),
+        access_log=False,
     )
 
 

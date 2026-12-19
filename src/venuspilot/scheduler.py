@@ -29,12 +29,13 @@ from venuspilot.calibration import (
 from venuspilot.config import Settings
 from venuspilot.fetcher import (
     fetch_epex_prices,
+    fetch_homey_ev_charging_state,
     fetch_homey_insights_7d,
     fetch_homey_live_pv_w,
     fetch_pv_forecast,
 )
 from venuspilot.homey import HomeyClient
-from venuspilot.modbus import MarstekModbusDriver, ModeCommand
+from venuspilot.modbus import FORCE_MODE_STOP, MarstekModbusDriver, ModeCommand
 from venuspilot.models import (
     BatteryMode,
     ModbusTelemetry,
@@ -43,7 +44,7 @@ from venuspilot.models import (
     PvForecastSlot,
 )
 from venuspilot.planner import build_plan
-from venuspilot.storage import Storage
+from venuspilot.storage import Storage, _parse_iso
 
 logger = logging.getLogger("venuspilot.scheduler")
 
@@ -72,14 +73,58 @@ def format_plan_snapshot(plan: PlanResult, tz: ZoneInfo, *, max_slots: int = 8) 
     return header + ("\n" + "\n".join(head_lines) if head_lines else "")
 
 
+def extract_net_meter_kwh(p1_data: dict[str, Any] | None) -> float | None:
+    """Compute cumulative net meter energy `(1.8.1 + 1.8.2 - 2.8.1 - 2.8.2)` in kWh."""
+    if not isinstance(p1_data, dict):
+        return None
+    keys = ("import_t1_kwh", "import_t2_kwh", "export_t1_kwh", "export_t2_kwh")
+    vals: list[float] = []
+    for k in keys:
+        v = p1_data.get(k)
+        if v is None:
+            return None
+        f = float(v)
+        if f < 0.0:
+            return None
+        vals.append(f)
+    return (vals[0] + vals[1]) - (vals[2] + vals[3])
+
+
+def compute_grid_avg_w_from_counters(
+    start_net_kwh: float | None,
+    end_net_kwh: float | None,
+    fallback_samples: list[float],
+    *,
+    elapsed_s: float = 900.0,
+) -> float | None:
+    """Compute exact quarter-hour average grid power (W) from DSMR kWh counter delta.
+
+    Uses `delta_kwh * 4000` when counters cover a full quarter (`elapsed_s >= 720`)
+    and `|delta_kwh| <= 10.0`; otherwise falls back cleanly to 30s sample average.
+    """
+    if start_net_kwh is not None and end_net_kwh is not None and elapsed_s >= 720.0:
+        delta_kwh = end_net_kwh - start_net_kwh
+        if abs(delta_kwh) <= 10.0:
+            return round(delta_kwh * 4000.0, 1)
+        logger.warning(
+            "Implausible DSMR counter delta (%.3f kWh); falling back to 30s sample average",
+            delta_kwh,
+        )
+    return round(sum(fallback_samples) / len(fallback_samples), 1) if fallback_samples else None
+
+
 @dataclass
 class QuarterAccumulator:
-    """Accumulates 30s samples within the current 15-minute slot."""
+    """Accumulates 30s samples and DSMR kWh counter boundaries within the current 15m slot."""
 
     slot_start: datetime
     grid_samples: list[float] = field(default_factory=list)
     pv_samples: list[float] = field(default_factory=list)
     batt_ac_samples: list[float] = field(default_factory=list)
+    start_net_meter_kwh: float | None = None
+    start_meter_ts: datetime | None = None
+    end_net_meter_kwh: float | None = None
+    end_meter_ts: datetime | None = None
     soc_start: float | None = None
     soc_end: float | None = None
     chg_kwh_counter: float | None = None
@@ -96,9 +141,18 @@ class QuarterAccumulator:
         chg_kwh: float | None,
         dis_kwh: float | None,
         ev_charging: bool,
+        net_meter_kwh: float | None = None,
+        sample_ts: datetime | None = None,
     ) -> None:
         if grid_w is not None:
             self.grid_samples.append(grid_w)
+        if net_meter_kwh is not None:
+            ts = sample_ts or datetime.now(timezone.utc)
+            if self.start_net_meter_kwh is None:
+                self.start_net_meter_kwh = net_meter_kwh
+                self.start_meter_ts = ts
+            self.end_net_meter_kwh = net_meter_kwh
+            self.end_meter_ts = ts
         if pv_w is not None:
             self.pv_samples.append(pv_w)
         if batt_ac_w is not None:
@@ -118,17 +172,42 @@ class QuarterAccumulator:
     def _avg(vals: list[float]) -> float | None:
         return round(sum(vals) / len(vals), 1) if vals else None
 
-    def flush(self, storage: Storage) -> None:
+    def flush(
+        self,
+        storage: Storage,
+        *,
+        final: bool = False,
+        closing_net_meter_kwh: float | None = None,
+        closing_ts: datetime | None = None,
+    ) -> None:
         if (
             not self.grid_samples
             and not self.pv_samples
             and not self.batt_ac_samples
             and self.soc_end is None
+            and self.start_net_meter_kwh is None
         ):
             return
+        if final:
+            end_kwh = closing_net_meter_kwh if closing_net_meter_kwh is not None else self.end_net_meter_kwh
+            end_ts = closing_ts if closing_ts is not None else self.end_meter_ts
+            elapsed_s = (
+                (end_ts - self.start_meter_ts).total_seconds()
+                if (end_ts is not None and self.start_meter_ts is not None)
+                else 0.0
+            )
+            grid_avg_w = compute_grid_avg_w_from_counters(
+                self.start_net_meter_kwh,
+                end_kwh,
+                self.grid_samples,
+                elapsed_s=elapsed_s,
+            )
+        else:
+            grid_avg_w = self._avg(self.grid_samples)
+
         storage.upsert_telemetry_15m(
             self.slot_start,
-            grid_avg_w=self._avg(self.grid_samples),
+            grid_avg_w=grid_avg_w,
             pv_actual_w=self._avg(self.pv_samples),
             batt_ac_avg_w=self._avg(self.batt_ac_samples),
             soc_start_pct=self.soc_start,
@@ -174,7 +253,19 @@ class VenusPilotEngine:
         self.latest_plan: PlanResult | None = None
         self.active_mode: BatteryMode = BatteryMode.NEUTRAAL
         self.ev_charging: bool = bool(self.storage.get_state_num("ev_charging", 0.0))
+        self.ev_charging_since: datetime | None = _parse_iso(
+            self.storage.get_state_text("ev_charging_since")
+        )
+        if self.ev_charging and self.ev_charging_since is None:
+            now_init = datetime.now(timezone.utc)
+            self.ev_charging_since = now_init
+            self.storage.set_state(
+                "ev_charging_since",
+                value_text=now_init.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                now_utc=now_init,
+            )
         self.ev_power_w: float = 0.0
+        self._last_ev_fallback_poll_at: datetime | None = None
         self.override: ManualOverride | None = None
 
         # External data caches
@@ -260,8 +351,16 @@ class VenusPilotEngine:
                 logger.info("Cancelled pending EV release debounce (charging resumed)")
 
             was_charging = self.ev_charging
+            now_utc = datetime.now(timezone.utc)
             self.ev_charging = True
-            self.storage.set_state("ev_charging", value_num=1.0)
+            self.storage.set_state("ev_charging", value_num=1.0, now_utc=now_utc)
+            if self.ev_charging_since is None:
+                self.ev_charging_since = now_utc
+                self.storage.set_state(
+                    "ev_charging_since",
+                    value_text=now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    now_utc=now_utc,
+                )
             if not was_charging:
                 logger.info("EV charging started (%.0f W) -> immediate replan", self.ev_power_w)
                 await self.replan_and_apply()
@@ -275,8 +374,10 @@ class VenusPilotEngine:
 
         if delay_s <= 0:
             self.ev_charging = False
+            self.ev_charging_since = None
             self.ev_power_w = 0.0
             self.storage.set_state("ev_charging", value_num=0.0)
+            self.storage.set_state("ev_charging_since", value_text=None)
             await self.replan_and_apply()
             await self.push_homey_state()
             return {"ev_charging": False, "debounce_pending": False, "active_mode": self.active_mode.value}
@@ -300,8 +401,10 @@ class VenusPilotEngine:
         try:
             await asyncio.sleep(delay_s)
             self.ev_charging = False
+            self.ev_charging_since = None
             self.ev_power_w = 0.0
             self.storage.set_state("ev_charging", value_num=0.0)
+            self.storage.set_state("ev_charging_since", value_text=None)
             logger.info("EV-PAUZE released after %ds debounce -> replanning", delay_s)
             await self.replan_and_apply()
             await self.push_homey_state()
@@ -309,6 +412,64 @@ class VenusPilotEngine:
             pass
         except Exception as exc:
             logger.exception("Error during debounced EV release: %s", exc)
+
+    async def check_ev_pause_safety(self, *, now_utc: datetime | None = None) -> bool:
+        """Prevent stuck EV-PAUZE via persistent max-duration timeout and optional Homey poll.
+
+        Returns `True` if EV-PAUZE was released or scheduled for release.
+        """
+        if not self.ev_charging:
+            return False
+
+        ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+
+        # 1. Hard max pause timeout (persisted across container restarts via `ev_charging_since`)
+        max_h = self.settings.planner.ev_max_pause_hours
+        if self.ev_charging_since is not None:
+            elapsed_h = (ts_now - self.ev_charging_since).total_seconds() / 3600.0
+            if elapsed_h >= max_h:
+                if self._ev_release_task and not self._ev_release_task.done():
+                    self._ev_release_task.cancel()
+                    self._ev_release_task = None
+                self.ev_charging = False
+                self.ev_charging_since = None
+                self.ev_power_w = 0.0
+                self.storage.set_state("ev_charging", value_num=0.0, now_utc=ts_now)
+                self.storage.set_state("ev_charging_since", value_text=None, now_utc=ts_now)
+                logger.warning(
+                    "EV-PAUZE exceeded max timeout (%.1fh >= %.1fh); releasing and replanning",
+                    elapsed_h,
+                    max_h,
+                )
+                await self.replan_and_apply()
+                await self.push_homey_state()
+                await self.homey.send_alert(
+                    "ev_pause_timeout",
+                    f"VenusPilot: EV-PAUZE automatisch vrijgegeven na {max_h:.0f}u veiligheidstimeout.",
+                    now_utc=ts_now,
+                )
+                return True
+
+        # 2. Optional Homey EV charger polling fallback (every ev_poll_interval_s, default 10 min)
+        if self.settings.homey.ev_device_id:
+            should_poll = (
+                self._last_ev_fallback_poll_at is None
+                or (ts_now - self._last_ev_fallback_poll_at).total_seconds()
+                >= self.settings.homey.ev_poll_interval_s
+            )
+            if should_poll:
+                self._last_ev_fallback_poll_at = ts_now
+                ev_still_active = await fetch_homey_ev_charging_state(
+                    self.settings.homey, client=self._http
+                )
+                if ev_still_active is False:
+                    logger.info(
+                        "Homey EV polling fallback detected charger stopped; releasing EV-PAUZE via debounce"
+                    )
+                    await self.handle_ev_event(charging=False)
+                    return True
+
+        return False
 
     # ------------------------------------------------------------------
     # Manual override
@@ -350,11 +511,45 @@ class VenusPilotEngine:
     async def poll_once(self) -> None:
         now_utc = datetime.now(timezone.utc)
         current_q = floor_quarter(now_utc)
+
+        # 1. Poll P1-bridge first so closing meter reading is available for quarter rollover & BalanceMonitor
+        grid_w: float | None = None
+        net_meter_kwh: float | None = None
+        try:
+            resp = await self._http.get(
+                self.settings.p1_bridge.venuspilot_p1_url,
+                params={"allow_stale": "true"},
+            )
+            if resp.status_code == 200:
+                p1_data = resp.json()
+                self.latest_p1 = p1_data
+                if not p1_data.get("stale", True) and p1_data.get("power_w") is not None:
+                    grid_w = float(p1_data["power_w"])
+                    net_meter_kwh = extract_net_meter_kwh(p1_data)
+                    self._p1_stale_since = None
+                    if self._p1_stale_alerted:
+                        self._p1_stale_alerted = False
+                        await self.homey.send_alert(
+                            "p1_stale",
+                            "VenusPilot: P1-bridge data van Homey Energy Dongle hersteld.",
+                            bypass_cooldown=True,
+                        )
+                else:
+                    await self._track_p1_stale(now_utc)
+        except Exception as exc:
+            logger.debug("P1-bridge poll error: %s", exc)
+            await self._track_p1_stale(now_utc)
+
         if current_q != self._accumulator.slot_start:
-            self._accumulator.flush(self.storage)
+            self._accumulator.flush(
+                self.storage,
+                final=True,
+                closing_net_meter_kwh=net_meter_kwh,
+                closing_ts=now_utc,
+            )
             self._accumulator = QuarterAccumulator(slot_start=current_q)
 
-        # 1. Poll Marstek Modbus TCP
+        # 2. Poll Marstek Modbus TCP
         telemetry: ModbusTelemetry | None = None
         try:
             telemetry = await self.modbus.poll(now_utc=now_utc)
@@ -375,15 +570,27 @@ class VenusPilotEngine:
                 bypass_cooldown=True,
             )
 
-        # Observe 100% balancing completion & fixed-anchor RTE calibration
+        # Observe 100% balancing completion (ONLY in active charging context!) & fixed-anchor RTE
         if telemetry is not None:
             cal = self.storage.load_calibration(self.settings.calibration)
             soft_bal, hard_bal = self.modbus.balance_monitor.status(
                 cal.last_full_balance_at, now_utc=now_utc
             )
+            pv_surplus_w = max(0.0, -(grid_w or 0.0)) + max(0.0, float(telemetry.ac_power_w))
+            is_charging_ctx = self.active_mode == BatteryMode.LADEN or (
+                self.active_mode in {BatteryMode.NEUTRAAL, BatteryMode.ONTLADEN}
+                and pv_surplus_w > 100.0
+            )
+            fw_reset_done = (
+                self.active_mode == BatteryMode.LADEN
+                and telemetry.force_mode_reg == FORCE_MODE_STOP
+                and telemetry.soc_filtered_pct >= 99.0
+            )
             if (soft_bal or hard_bal) and self.modbus.balance_monitor.observe(
                 soc_pct=telemetry.soc_filtered_pct,
                 ac_power_w=telemetry.ac_power_w,
+                is_actively_charging_context=is_charging_ctx,
+                firmware_reset_done=fw_reset_done,
                 now_utc=now_utc,
             ):
                 self.storage.set_state(
@@ -403,36 +610,13 @@ class VenusPilotEngine:
                 now_utc=now_utc,
             )
 
-        # 2. Poll P1-bridge (internal Docker network)
-        grid_w: float | None = None
-        try:
-            resp = await self._http.get(
-                self.settings.p1_bridge.venuspilot_p1_url,
-                params={"allow_stale": "true"},
-            )
-            if resp.status_code == 200:
-                p1_data = resp.json()
-                self.latest_p1 = p1_data
-                if not p1_data.get("stale", True) and p1_data.get("power_w") is not None:
-                    grid_w = float(p1_data["power_w"])
-                    self._p1_stale_since = None
-                    if self._p1_stale_alerted:
-                        self._p1_stale_alerted = False
-                        await self.homey.send_alert(
-                            "p1_stale",
-                            "VenusPilot: P1-bridge data van Homey Energy Dongle hersteld.",
-                            bypass_cooldown=True,
-                        )
-                else:
-                    await self._track_p1_stale(now_utc)
-        except Exception as exc:
-            logger.debug("P1-bridge poll error: %s", exc)
-            await self._track_p1_stale(now_utc)
+        # 3. Check EV-PAUZE timeout / optional Homey polling fallback
+        await self.check_ev_pause_safety(now_utc=now_utc)
 
-        # 3. Optionally poll live PV power from Homey Local API
+        # 4. Optionally poll live PV power from Homey Local API
         pv_live_w = await fetch_homey_live_pv_w(self.settings.homey, client=self._http)
 
-        # 4. Accumulate & checkpoint into telemetry_15m
+        # 5. Accumulate & mid-quarter checkpoint into telemetry_15m
         self._accumulator.add(
             grid_w=grid_w,
             pv_w=pv_live_w,
@@ -441,8 +625,10 @@ class VenusPilotEngine:
             chg_kwh=telemetry.total_charge_kwh if telemetry else None,
             dis_kwh=telemetry.total_discharge_kwh if telemetry else None,
             ev_charging=self.ev_charging,
+            net_meter_kwh=net_meter_kwh,
+            sample_ts=now_utc,
         )
-        self._accumulator.flush(self.storage)
+        self._accumulator.flush(self.storage, final=False)
 
     async def _track_p1_stale(self, now_utc: datetime) -> None:
         if self._p1_stale_since is None:
@@ -518,7 +704,22 @@ class VenusPilotEngine:
             current_q = floor_quarter(now_utc)
             active_prices = [s for s in self._price_slots if s.start_utc >= current_q]
             if not active_prices:
-                logger.warning("No active EPEX price slots available; skipping replan")
+                logger.warning(
+                    "No active EPEX price slots available (cache exhausted); "
+                    "falling back to safe ONTLADEN (self-consumption)"
+                )
+                await self._apply_command(
+                    ModeCommand(
+                        mode=BatteryMode.ONTLADEN,
+                        reason="Fallback — geen actuele EPEX-prijzen beschikbaar",
+                    )
+                )
+                await self.push_homey_state()
+                await self.homey.send_alert(
+                    "epex_cache_empty",
+                    "VenusPilot: EPEX-prijzencache leeg (>36u geen prijzen); veilig teruggeschakeld naar ONTLADEN.",
+                    now_utc=now_utc,
+                )
                 return None
 
             cal = self.storage.load_calibration(self.settings.calibration)
@@ -613,6 +814,11 @@ class VenusPilotEngine:
         else:
             return False
 
+        return await self._apply_command(cmd)
+
+    async def _apply_command(self, cmd: ModeCommand) -> bool:
+        """Apply a concrete ModeCommand to Modbus and update state/telemetry."""
+        now_utc = datetime.now(timezone.utc)
         prev_mode = self.active_mode
         try:
             verified_ok, _ = await self.modbus.apply_mode(cmd)

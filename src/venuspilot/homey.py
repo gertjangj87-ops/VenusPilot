@@ -63,9 +63,10 @@ class HomeyClient:
             return False
 
         caps = self.cfg.avd_capabilities
+        pushed_power = -int(power_w) if self.cfg.homey_power_invert_sign else int(power_w)
         updates: list[tuple[str, Any]] = [
             (caps.soc, round(soc_pct, 1)),
-            (caps.power, int(power_w)),
+            (caps.power, pushed_power),
             (caps.mode, mode_label),
             (caps.base_load, round(base_load_w, 0)),
             (caps.pv_factor, round(pv_factor, 2)),

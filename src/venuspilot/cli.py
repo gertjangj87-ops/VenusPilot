@@ -18,11 +18,13 @@ from venuspilot.modbus import (
     REG_MAX_DISCHARGE_W,
     REG_RS485_CONTROL,
     REG_TARGET_SOC,
+    REG_TOTAL_CHARGE_KWH,
     REG_USER_WORK_MODE,
     RS485_DISABLE,
     RS485_ENABLE,
     WORK_MODE_SELF_CONSUMPTION,
     MarstekModbusDriver,
+    _to_uint32,
 )
 from venuspilot.models import CalibrationSnapshot
 from venuspilot.planner import build_plan
@@ -39,15 +41,29 @@ async def _cmd_probe_modbus(
     try:
         print(f"Verbinden met Marstek Venus E 3.0 op {settings.modbus.host}:{settings.modbus.port} (unit={settings.modbus.unit_id})...")
         tel = await driver.poll()
+        async with driver._lock:
+            await driver._ensure_connected()
+            raw_energy = await driver._read_regs(REG_TOTAL_CHARGE_KWH, 4)
+        raw_chg_u32 = _to_uint32(raw_energy[0], raw_energy[1])
+        raw_dis_u32 = _to_uint32(raw_energy[2], raw_energy[3])
+
         print("\n=== Live Modbus Registers (read-only) ===")
+        print("  Decodeervolgorde       : byteorder=big, wordorder=big (MSW-first, standaard Modbus)")
         print(f"  32100 Batterijspanning : {tel.battery_voltage_v:.2f} V")
         print(f"  32101 Batterijstroom   : {tel.battery_current_a:+.2f} A")
-        print(f"  32102 DC Vermogen      : {tel.battery_power_dc_w:+d} W")
+        print(f"  32102-32103 DC Vermogen: {tel.battery_power_dc_w:+d} W")
         print(f"  32104 SoC              : {tel.soc_raw_pct:.0f} %")
         print(f"  32200 AC Spanning      : {tel.ac_voltage_v:.1f} V")
-        print(f"  32202 AC Vermogen      : {tel.ac_power_w:+d} W  (verwacht: + laden, - ontladen; pas evt. ac_power_invert_sign aan)")
-        print(f"  33000 Totaal geladen   : {tel.total_charge_kwh:.2f} kWh")
-        print(f"  33002 Totaal ontladen  : {tel.total_discharge_kwh:.2f} kWh")
+        print(f"  32202-32203 AC Vermogen: {tel.ac_power_w:+d} W  (verwacht: + laden, - ontladen; pas evt. ac_power_invert_sign aan)")
+        print(
+            f"  33000-33001 Totaal chg : raw_u32={raw_chg_u32} (words=[{raw_energy[0]}, {raw_energy[1]}]) "
+            f"| ×0.01 = {raw_chg_u32 * 0.01:.2f} kWh | ×0.1 = {raw_chg_u32 * 0.1:.1f} kWh"
+        )
+        print(
+            f"  33002-33003 Totaal dis : raw_u32={raw_dis_u32} (words=[{raw_energy[2]}, {raw_energy[3]}]) "
+            f"| ×0.01 = {raw_dis_u32 * 0.01:.2f} kWh | ×0.1 = {raw_dis_u32 * 0.1:.1f} kWh"
+        )
+        print("  (Tip: vergelijk toename van 33000-33003 tijdens kort laden/ontladen met 32102 DC vs 32202 AC)")
         print(f"  35100 Omvormerstatus   : {tel.inverter_state}")
         print(f"  42000 RS485 Control    : {tel.rs485_control_reg} ({tel.rs485_control_reg:#06x})")
         print(f"  42010 Force Mode       : {tel.force_mode_reg}")

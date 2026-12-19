@@ -137,3 +137,16 @@ def test_p1_bridge_http_returns_503_when_stale_and_200_when_fresh() -> None:
     resp_allow = client.get("/api/p1?allow_stale=true")
     assert resp_allow.status_code == 200
     assert resp_allow.json()["stale"] is True
+
+
+def test_p1_bridge_stale_http_mode_zero() -> None:
+    """Item 11: P1_STALE_HTTP_MODE=zero returns HTTP 200 with power_w=0.0 when stale."""
+    cfg = P1BridgeConfig(stale_after_s=15.0, stale_http_mode="zero")
+    app, _state = create_p1_bridge_app(cfg, start_ws_task=False)
+    client = TestClient(app)
+
+    resp = client.get("/api/p1")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["power_w"] == 0.0
+    assert body["stale"] is True

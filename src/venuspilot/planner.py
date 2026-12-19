@@ -49,19 +49,22 @@ def _solve_lp(
     terminal_value: float,
     allow_grid_export_arbitrage: bool,
     force_full_at_slot: int | None = None,
+    soft_full_at_slot: int | None = None,
+    soft_balance_penalty: float = 10.0,
     blocked_grid_charge_slots: set[int] | None = None,
     blocked_discharge_slots: set[int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Solve the quarter-hourly battery dispatch LP via SciPy HiGHS.
 
-    Variables per slot t in 0..N-1 (4*N total):
+    Variables per slot t in 0..N-1 (4*N total, plus optional slack s >= 0 at index 4*N):
       4*t + 0 : c_grid_t  (AC kWh charged from grid)
       4*t + 1 : c_pv_t    (AC kWh charged from own PV surplus)
       4*t + 2 : d_t       (AC kWh discharged to house)
       4*t + 3 : e_{t+1}   (AC-dischargeable kWh in battery at end of slot t)
     """
     n = len(buy_prices)
-    num_vars = 4 * n
+    has_soft_slack = soft_full_at_slot is not None and 0 <= soft_full_at_slot < n
+    num_vars = 4 * n + (1 if has_soft_slack else 0)
 
     c = np.zeros(num_vars, dtype=float)
     bounds: list[tuple[float, float]] = []
@@ -80,9 +83,18 @@ def _solve_lp(
         c[idx + 3] = 0.0
 
         c_grid_ub = 0.0 if t in blocked_chg else max_chg_kwh
+        # Guard against simultaneous charge + discharge becoming profitable at extreme negative buy prices
+        simultaneous_profitable = (
+            rte < 1.0
+            and (
+                (buy_prices[t] + min_arbitrage_margin + tie_breaker) / rte
+                + (degradation - buy_prices[t] + tie_breaker)
+                <= 0.0
+            )
+        )
         d_ub = (
             0.0
-            if t in blocked_dis
+            if (t in blocked_dis or simultaneous_profitable)
             else (max_dis_kwh if allow_grid_export_arbitrage else min(max_dis_kwh, net_loads_kwh[t]))
         )
         pv_ub = min(max_chg_kwh, pv_surpluses_kwh[t])
@@ -98,6 +110,10 @@ def _solve_lp(
 
     # Terminal value on final AC-dischargeable energy e_N
     c[4 * (n - 1) + 3] = -terminal_value
+
+    if has_soft_slack:
+        c[4 * n] = soft_balance_penalty
+        bounds.append((0.0, e_max))
 
     # Equality constraints: energy balance per slot t
     #   e_{t+1} - e_t - rte * c_grid_t - rte * c_pv_t + d_t = 0
@@ -115,14 +131,21 @@ def _solve_lp(
             a_eq[t, 4 * (t - 1) + 3] = -1.0
             b_eq[t] = 0.0
 
-    # Inequality constraints: total charge power per slot
-    #   c_grid_t + c_pv_t <= max_chg_kwh
-    a_ub = lil_matrix((n, num_vars), dtype=float)
-    b_ub = np.full(n, max_chg_kwh, dtype=float)
+    # Inequality constraints:
+    #   Rows 0..n-1: c_grid_t + c_pv_t <= max_chg_kwh
+    #   Row n (if soft balance): -e_{t*+1} - s <= -(e_max - 0.01)  <=>  e_{t*+1} + s >= e_max - 0.01
+    num_ub = n + (1 if has_soft_slack else 0)
+    a_ub = lil_matrix((num_ub, num_vars), dtype=float)
+    b_ub = np.zeros(num_ub, dtype=float)
     for t in range(n):
         idx = 4 * t
         a_ub[t, idx + 0] = 1.0
         a_ub[t, idx + 1] = 1.0
+        b_ub[t] = max_chg_kwh
+    if has_soft_slack and soft_full_at_slot is not None:
+        a_ub[n, 4 * soft_full_at_slot + 3] = -1.0
+        a_ub[n, 4 * n] = -1.0
+        b_ub[n] = -max(0.0, e_max - 0.01)
 
     res = linprog(
         c,
@@ -136,7 +159,7 @@ def _solve_lp(
     if not res.success or res.x is None:
         raise RuntimeError(f"LP solver failed: {res.message}")
 
-    x = res.x
+    x = res.x[: 4 * n]
     c_grid = x[0::4]
     c_pv = x[1::4]
     d = x[2::4]
@@ -152,8 +175,10 @@ def _pick_soft_balance_slot(
     max_chg_kwh: float,
     rte: float,
 ) -> int | None:
-    """Choose the earliest optimal slot index where a soft 100% balance is reachable."""
+    """Choose the optimal target slot index for soft 100% balance (using slack if horizon is short)."""
     n = len(buy_prices)
+    if n == 0:
+        return None
     needed_ac_kwh = max(0.0, e_max - e_init)
     if needed_ac_kwh <= 0.02:
         return 0
@@ -164,7 +189,8 @@ def _pick_soft_balance_slot(
 
     min_slots = math.ceil(needed_ac_kwh / max_gain_per_slot)
     if min_slots > n:
-        return None
+        # Short horizon: aim as close to 100% as possible at end-of-horizon via slack `s >= 0`
+        return n - 1
 
     # Prefer balancing right after the cheapest slots (solar surplus treated as cheap)
     effective_costs = [
@@ -368,6 +394,9 @@ def build_plan(
                 buy_prices, pv_surpluses_kwh, e_init, e_max, max_chg_kwh, rte
             )
             if bal_slot is not None:
+                needed_ac = max(0.0, e_max - e_init)
+                short_horizon = (max_chg_kwh * rte > 0) and (math.ceil(needed_ac / (max_chg_kwh * rte)) > n)
+                soft_blocked_chg = _identify_peak_slots(slots, tz_name=tz_name) if short_horizon else None
                 try:
                     c_grid, c_pv, d, e_next = _solve_lp(
                         buy_prices=buy_prices,
@@ -384,7 +413,9 @@ def build_plan(
                         tie_breaker=planner_cfg.tie_breaker_eur_per_kwh,
                         terminal_value=terminal_value,
                         allow_grid_export_arbitrage=planner_cfg.allow_grid_export_arbitrage,
-                        force_full_at_slot=bal_slot,
+                        soft_full_at_slot=bal_slot,
+                        soft_balance_penalty=10.0,
+                        blocked_grid_charge_slots=soft_blocked_chg,
                     )
                     balancing_active = True
                 except RuntimeError as exc:
@@ -411,6 +442,16 @@ def build_plan(
             else:
                 mode = BatteryMode.LADEN
                 chg_w = battery_cfg.round_power_w(battery_cfg.max_charge_w, battery_cfg.max_charge_w)
+        elif (
+            balancing_soft
+            and t == 0
+            and current_soc_pct >= 99.0
+            and pv_surpluses_kwh[0] * 4000.0 <= 100.0
+            and 0 not in _identify_peak_slots(slots, tz_name=tz_name)
+        ):
+            # Hold LADEN at >=99% SoC so BalanceMonitor can finish its 10-min CV taper
+            mode = BatteryMode.LADEN
+            chg_w = battery_cfg.round_power_w(battery_cfg.max_charge_w, battery_cfg.max_charge_w)
         elif balancing_hard and t <= hard_balance_end_idx and t in peak_slots:
             mode = BatteryMode.NEUTRAAL
             chg_w = 0
@@ -433,14 +474,14 @@ def build_plan(
         raw_modes.append(mode)
         raw_charge_w.append(chg_w)
 
-    # Second pass: unmask PV-masked NEUTRAAL quarters (`net_load == 0` because `pv_pred >= base_load_w`).
+    # Second pass: unmask PV-masked NEUTRAAL quarters (`net_load < mode_threshold_kwh` and `pv_pred > 0`).
     # In ONTLADEN (self-consumption + AstraMeter), excess PV is STILL absorbed for free, while real
     # evening/appliance spikes above flat P25 base_load get covered instead of drawing expensive grid power.
     pv_unmasked_slots: set[int] = set()
     for t in range(n):
         if raw_modes[t] != BatteryMode.NEUTRAAL:
             continue
-        if net_loads_kwh[t] > 1e-9:
+        if not (net_loads_kwh[t] < thresh and pv_pred_w_list[t] > 0.0):
             continue
         if balancing_hard and t <= hard_balance_end_idx and t in peak_slots:
             continue

@@ -118,6 +118,7 @@ class SocGlitchFilter:
         if is_zero_glitch or is_large_jump:
             if self._suspect_value is not None and abs(raw_soc - self._suspect_value) <= 2.0:
                 self._suspect_count += 1
+                self._suspect_value = raw_soc
             else:
                 self._suspect_value = raw_soc
                 self._suspect_count = 1
@@ -181,9 +182,20 @@ class BalanceMonitor:
         *,
         soc_pct: float,
         ac_power_w: int,
+        is_actively_charging_context: bool = True,
+        firmware_reset_done: bool = False,
         now_utc: datetime | None = None,
     ) -> bool:
-        """Observe live telemetry during balancing. Returns `True` when 100% balance is complete."""
+        """Observe live telemetry during balancing. Returns `True` when 100% balance is complete.
+
+        Only advances/completes timers when the battery is genuinely in a charging context
+        (`LADEN`, `NEUTRAAL` with real PV surplus > 100 W, or firmware auto-reset of `42010 -> 0`
+        during `LADEN` at `SoC >= 99%`). Prevents false completion during a peak pause in `NEUTRAAL`.
+        """
+        if not is_actively_charging_context and not firmware_reset_done:
+            self.reset()
+            return False
+
         ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
 
         if soc_pct >= 98.0:
@@ -199,7 +211,7 @@ class BalanceMonitor:
         else:
             self._high_soc_since = None
 
-        if soc_pct >= 99.0 and abs(ac_power_w) <= self.cfg.balance_taper_w:
+        if soc_pct >= 99.0 and (firmware_reset_done or abs(ac_power_w) <= self.cfg.balance_taper_w):
             if self._taper_since is None:
                 self._taper_since = ts_now
             if (ts_now - self._taper_since) >= timedelta(minutes=self.cfg.balance_taper_minutes):
@@ -253,13 +265,22 @@ class MarstekModbusDriver:
         )
         self.balance_monitor = BalanceMonitor(modbus_cfg)
         self._last_applied: ModeCommand | None = None
+        self._last_verified_registers: dict[int, int] = {}
         self._first_failure_at: datetime | None = None
         self._outage_alerted: bool = False
         self.poll_successes: int = 0
         self.poll_attempts: int = 0
 
+    @property
+    def last_verified_registers(self) -> dict[int, int]:
+        return dict(self._last_verified_registers)
+
+    def invalidate_verified_registers(self) -> None:
+        self._last_verified_registers.clear()
+
     async def close(self) -> None:
         async with self._lock:
+            self._last_verified_registers.clear()
             if self._client is not None and getattr(self._client, "connected", False):
                 self._client.close()
 
@@ -271,6 +292,8 @@ class MarstekModbusDriver:
                 timeout=self.cfg.timeout_s,
             )
         if not getattr(self._client, "connected", False):
+            # Clear cached register state on reconnect so full sequence is re-written cleanly
+            self._last_verified_registers.clear()
             ok = await self._client.connect()
             if not ok:
                 raise ConnectionError(
@@ -381,6 +404,7 @@ class MarstekModbusDriver:
 
         if cmd.mode == BatteryMode.ONTLADEN:
             return [
+                (REG_FORCE_MODE, FORCE_MODE_STOP),
                 (REG_RS485_CONTROL, RS485_DISABLE),
                 (REG_USER_WORK_MODE, WORK_MODE_SELF_CONSUMPTION),
                 (REG_MAX_CHARGE_W, max_chg),
@@ -399,6 +423,7 @@ class MarstekModbusDriver:
                     (REG_RS485_CONTROL, RS485_ENABLE),
                 ]
             return [
+                (REG_FORCE_MODE, FORCE_MODE_STOP),
                 (REG_RS485_CONTROL, RS485_DISABLE),
                 (REG_USER_WORK_MODE, WORK_MODE_SELF_CONSUMPTION),
                 (REG_MAX_CHARGE_W, max_chg),
@@ -460,13 +485,15 @@ class MarstekModbusDriver:
 
         if cmd.mode == BatteryMode.ONTLADEN:
             ok = (
-                rs485_ctrl == RS485_DISABLE
+                force_mode == FORCE_MODE_STOP
+                and rs485_ctrl == RS485_DISABLE
                 and work_mode == WORK_MODE_SELF_CONSUMPTION
                 and max_chg_w == expected_max_chg
                 and max_dis_w == expected_max_dis
             )
             return ok, (
-                f"rs485={rs485_ctrl:#x} work={work_mode} max_chg={max_chg_w} max_dis={max_dis_w}"
+                f"force_mode={force_mode} rs485={rs485_ctrl:#x} work={work_mode} "
+                f"max_chg={max_chg_w} max_dis={max_dis_w}"
             )
 
         if cmd.mode in {BatteryMode.NEUTRAAL, BatteryMode.EV_PAUZE}:
@@ -474,13 +501,15 @@ class MarstekModbusDriver:
                 ok = rs485_ctrl == RS485_ENABLE and force_mode == FORCE_MODE_STOP
                 return ok, f"rs485={rs485_ctrl:#x} force_mode={force_mode}"
             ok = (
-                rs485_ctrl == RS485_DISABLE
+                force_mode == FORCE_MODE_STOP
+                and rs485_ctrl == RS485_DISABLE
                 and work_mode == WORK_MODE_SELF_CONSUMPTION
                 and max_chg_w == expected_max_chg
                 and max_dis_w == 0
             )
             return ok, (
-                f"rs485={rs485_ctrl:#x} work={work_mode} max_chg={max_chg_w} max_dis={max_dis_w}"
+                f"force_mode={force_mode} rs485={rs485_ctrl:#x} work={work_mode} "
+                f"max_chg={max_chg_w} max_dis={max_dis_w}"
             )
 
         if cmd.mode == BatteryMode.LADEN:
@@ -523,18 +552,30 @@ class MarstekModbusDriver:
         *,
         force: bool = False,
     ) -> tuple[bool, bool]:
-        """Apply strategic mode to the Marstek (write-on-change + read-back verification).
+        """Apply strategic mode to the Marstek (per-register write-on-change + read-back).
 
         Returns `(verified_ok, did_write)`.
-        In Shadow Mode (`dry_run=True`), logs exact register sequence and writes NOTHING.
+        In Shadow Mode (`dry_run=True`), logs exact register diff and writes NOTHING.
         """
-        if not force and self._last_applied == cmd:
+        if not force and self._last_applied == cmd and self._last_verified_registers:
             return True, False
 
-        writes = self.build_register_writes(cmd)
+        full_writes = self.build_register_writes(cmd)
 
         if self.cfg.dry_run:
-            reg_str = ", ".join(f"{addr}={val}" for addr, val in writes)
+            pending = (
+                full_writes
+                if (force or not self._last_verified_registers)
+                else [
+                    (addr, val)
+                    for addr, val in full_writes
+                    if self._last_verified_registers.get(addr) != val
+                ]
+            )
+            if not pending:
+                self._last_applied = cmd
+                return True, False
+            reg_str = ", ".join(f"{addr}={val}" for addr, val in pending)
             reason_suffix = f" | reason='{cmd.reason}'" if cmd.reason else ""
             logger.info(
                 "[SHADOW MODE] Mode change -> %s (charge_w=%d, target_soc=%d%%)%s | writes: %s",
@@ -544,15 +585,31 @@ class MarstekModbusDriver:
                 reason_suffix,
                 reg_str,
             )
+            self._last_verified_registers.update(dict(pending))
             self._last_applied = cmd
             return True, False
 
         last_detail = ""
+        did_write_any = False
         for attempt in range(1, self.cfg.readback_retries + 1):
             async with self._lock:
                 await self._ensure_connected()
-                for addr, val in writes:
+                # Re-evaluate pending registers AFTER `_ensure_connected()` (which clears cache on reconnect!)
+                pending = (
+                    full_writes
+                    if (force or attempt > 1 or not self._last_verified_registers)
+                    else [
+                        (addr, val)
+                        for addr, val in full_writes
+                        if self._last_verified_registers.get(addr) != val
+                    ]
+                )
+                if not pending:
+                    self._last_applied = cmd
+                    return True, False
+                for addr, val in pending:
                     await self._write_reg(addr, val)
+                did_write_any = True
 
             if self.cfg.readback_delay_s > 0:
                 await asyncio.sleep(self.cfg.readback_delay_s)
@@ -579,15 +636,27 @@ class MarstekModbusDriver:
             )
             last_detail = detail
             if ok:
+                self._last_verified_registers = {
+                    REG_RS485_CONTROL: rs485_ctrl,
+                    REG_FORCE_MODE: force_block[0],
+                    REG_TARGET_SOC: force_block[1],
+                    REG_FORCE_CHARGE_W: force_chg_w,
+                    REG_USER_WORK_MODE: work_mode,
+                    REG_MAX_CHARGE_W: limit_block[0],
+                    REG_MAX_DISCHARGE_W: limit_block[1],
+                }
                 self._last_applied = cmd
                 logger.info(
-                    "Applied & verified mode %s (attempt %d): %s",
+                    "Applied & verified mode %s (attempt %d, wrote %d reg(s)): %s",
                     cmd.mode.value,
                     attempt,
+                    len(pending),
                     detail,
                 )
-                return True, True
+                return True, did_write_any
 
+            # Clear verified cache on read-back mismatch so retry writes the complete sequence
+            self._last_verified_registers.clear()
             logger.warning(
                 "Modbus read-back mismatch for %s (attempt %d/%d): %s",
                 cmd.mode.value,
@@ -602,7 +671,7 @@ class MarstekModbusDriver:
             self.cfg.readback_retries,
             last_detail,
         )
-        return False, True
+        return False, did_write_any
 
     @property
     def uptime_pct(self) -> float:

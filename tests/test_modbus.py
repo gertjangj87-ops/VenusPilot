@@ -200,30 +200,116 @@ async def test_neutraal_strategies() -> None:
 
 def test_soc_glitch_filter_blocks_bms_zero_drop() -> None:
     flt = SocGlitchFilter(max_jump_pct=15.0, confirm_reads=3)
-    assert flt.filter(62.0) == 62.0
-    # Transient BMS 0% glitches (1st and 2nd read) -> hold 62%
-    assert flt.filter(0.0) == 62.0
-    assert flt.filter(0.0) == 62.0
-    # Recovery -> back to normal
-    assert flt.filter(61.0) == 61.0
-    # Persistent large shift confirmed 3x -> accepted
-    assert flt.filter(30.0) == 61.0
-    assert flt.filter(30.0) == 61.0
-    assert flt.filter(30.0) == 30.0
+    assert flt.filter(80.0) == 80.0
+    # Transient BMS 0% glitch: 80 -> 0 -> 80 ignored cleanly
+    assert flt.filter(0.0) == 80.0
+    assert flt.filter(80.0) == 80.0
+    # Item 7: ±2% tolerance between consecutive suspect polls: 50 -> 70 -> 71 -> 71 accepted on 3rd read
+    flt2 = SocGlitchFilter(max_jump_pct=15.0, confirm_reads=3)
+    assert flt2.filter(50.0) == 50.0
+    assert flt2.filter(70.0) == 50.0
+    assert flt2.filter(71.0) == 50.0
+    assert flt2.filter(71.0) == 71.0
 
 
 def test_balance_monitor_taper_and_timeout() -> None:
-    mon = BalanceMonitor(ModbusConfig(balance_soft_days=7, balance_hard_days=14, balance_taper_w=50, balance_taper_minutes=10, balance_timeout_minutes=120))
+    mon = BalanceMonitor(
+        ModbusConfig(
+            balance_soft_days=7,
+            balance_hard_days=14,
+            balance_taper_w=50,
+            balance_taper_minutes=10,
+            balance_timeout_minutes=120,
+        )
+    )
     t0 = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
 
     assert mon.status(t0 - timedelta(days=3), now_utc=t0) == (False, False)
     assert mon.status(t0 - timedelta(days=8), now_utc=t0) == (True, False)
     assert mon.status(t0 - timedelta(days=15), now_utc=t0) == (True, True)
 
-    # Low taper current at SoC 99% for 10 min completes balance
-    assert mon.observe(soc_pct=99.0, ac_power_w=30, now_utc=t0) is False
-    assert mon.observe(soc_pct=99.0, ac_power_w=20, now_utc=t0 + timedelta(minutes=10)) is True
+    # Item 5: 15 min in NEUTRAAL peak pause (is_actively_charging_context=False) at 99% / 0 W MUST NOT complete!
+    assert mon.observe(soc_pct=99.0, ac_power_w=0, is_actively_charging_context=False, now_utc=t0) is False
+    assert mon.observe(soc_pct=99.0, ac_power_w=0, is_actively_charging_context=False, now_utc=t0 + timedelta(minutes=15)) is False
 
-    # Safety timeout at SoC 98% even if taper never drops below 50 W
-    assert mon.observe(soc_pct=98.0, ac_power_w=120, now_utc=t0) is False
-    assert mon.observe(soc_pct=98.0, ac_power_w=120, now_utc=t0 + timedelta(minutes=120)) is True
+    # 10 min in LADEN (is_actively_charging_context=True) at 99% / 30 W DOES complete!
+    assert mon.observe(soc_pct=99.0, ac_power_w=30, is_actively_charging_context=True, now_utc=t0) is False
+    assert mon.observe(soc_pct=99.0, ac_power_w=30, is_actively_charging_context=True, now_utc=t0 + timedelta(minutes=10)) is True
+
+    # Safety timeout at SoC 98% when actively charging completes at 120 min
+    assert mon.observe(soc_pct=98.0, ac_power_w=120, is_actively_charging_context=True, now_utc=t0) is False
+    assert mon.observe(soc_pct=98.0, ac_power_w=120, is_actively_charging_context=True, now_utc=t0 + timedelta(minutes=120)) is True
+
+    # Firmware auto-reset during LADEN at SoC >= 99% also advances completion
+    assert mon.observe(soc_pct=99.5, ac_power_w=0, is_actively_charging_context=False, firmware_reset_done=True, now_utc=t0) is False
+    assert mon.observe(soc_pct=99.5, ac_power_w=0, is_actively_charging_context=False, firmware_reset_done=True, now_utc=t0 + timedelta(minutes=10)) is True
+
+
+@pytest.mark.asyncio
+async def test_leaving_laden_writes_42010_zero_before_42000_disable() -> None:
+    """Item 8: Leaving LADEN -> ONTLADEN or NEUTRAAL always writes 42010=0 BEFORE 42000=0x55BB."""
+    fake = _FakeModbusClient()
+    driver = MarstekModbusDriver(
+        ModbusConfig(dry_run=False, readback_delay_s=0.0),
+        BatteryConfig(),
+        client=fake,
+    )
+    # Enter LADEN first
+    ok, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.LADEN, charge_power_w=800, target_soc_pct=90))
+    assert ok is True
+
+    # Leave LADEN -> ONTLADEN
+    fake.writes.clear()
+    ok2, did_write = await driver.apply_mode(ModeCommand(mode=BatteryMode.ONTLADEN))
+    assert ok2 is True and did_write is True
+    addrs = [a for a, _ in fake.writes]
+    assert REG_FORCE_MODE in addrs and REG_RS485_CONTROL in addrs
+    assert addrs.index(REG_FORCE_MODE) < addrs.index(REG_RS485_CONTROL)
+    assert dict(fake.writes)[REG_FORCE_MODE] == FORCE_MODE_STOP
+    assert dict(fake.writes)[REG_RS485_CONTROL] == RS485_DISABLE
+
+    # Re-enter LADEN, then leave LADEN -> NEUTRAAL
+    await driver.apply_mode(ModeCommand(mode=BatteryMode.LADEN, charge_power_w=800, target_soc_pct=90))
+    fake.writes.clear()
+    ok3, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.NEUTRAAL))
+    assert ok3 is True
+    addrs_n = [a for a, _ in fake.writes]
+    assert addrs_n.index(REG_FORCE_MODE) < addrs_n.index(REG_RS485_CONTROL)
+    assert dict(fake.writes)[REG_MAX_DISCHARGE_W] == 0
+
+
+@pytest.mark.asyncio
+async def test_per_register_write_on_change_and_reconnect_reset() -> None:
+    """Item 9: ONTLADEN <-> NEUTRAAL writes ONLY 44003; reconnect clears cache and writes full sequence."""
+    fake = _FakeModbusClient()
+    driver = MarstekModbusDriver(
+        ModbusConfig(dry_run=False, readback_delay_s=0.0),
+        BatteryConfig(),
+        client=fake,
+    )
+    # Cold start: writes full ONTLADEN sequence
+    ok, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.ONTLADEN))
+    assert ok is True
+    assert len(fake.writes) == 5
+
+    # Switch ONTLADEN -> NEUTRAAL: MUST write ONLY 44003=0
+    fake.writes.clear()
+    ok2, did_write2 = await driver.apply_mode(ModeCommand(mode=BatteryMode.NEUTRAAL))
+    assert ok2 is True and did_write2 is True
+    assert fake.writes == [(REG_MAX_DISCHARGE_W, 0)]
+
+    # Switch NEUTRAAL -> ONTLADEN: MUST write ONLY 44003=800
+    fake.writes.clear()
+    ok3, did_write3 = await driver.apply_mode(ModeCommand(mode=BatteryMode.ONTLADEN))
+    assert ok3 is True and did_write3 is True
+    assert fake.writes == [(REG_MAX_DISCHARGE_W, 800)]
+
+    # Simulate Modbus disconnect/reconnect -> cache cleared -> full sequence written again!
+    fake.connected = False
+    fake.writes.clear()
+    ok4, did_write4 = await driver.apply_mode(ModeCommand(mode=BatteryMode.NEUTRAAL))
+    assert ok4 is True and did_write4 is True
+    assert len(fake.writes) == 5
+    assert fake.writes[0] == (REG_FORCE_MODE, FORCE_MODE_STOP)
+    assert fake.writes[1] == (REG_RS485_CONTROL, RS485_DISABLE)
+    assert fake.writes[-1] == (REG_MAX_DISCHARGE_W, 0)

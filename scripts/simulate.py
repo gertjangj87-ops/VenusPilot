@@ -535,10 +535,15 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
         ):
             missed_high_price_pv_mask_kwh += (min(g_vp, batt_cfg.max_discharge_w) / 1000.0) * QUARTER_H
 
-        # Observe 100% balancing completion & fixed-anchor RTE calibration
+        # Observe 100% balancing completion (ONLY in active charging context!) & fixed-anchor RTE
+        is_charging_ctx = cur.mode == BatteryMode.LADEN or (
+            cur.mode in {BatteryMode.NEUTRAAL, BatteryMode.ONTLADEN}
+            and (pv_w - total_load_w) > 100.0
+        )
         if (soft_bal or hard_bal) and balance_mon.observe(
             soc_pct=plant_vp.soc_pct,
             ac_power_w=int(round(batt_ac_w)),
+            is_actively_charging_context=is_charging_ctx,
             now_utc=ts_utc,
         ):
             storage.set_state(

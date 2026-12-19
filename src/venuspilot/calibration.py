@@ -63,15 +63,16 @@ def calibrate_base_load_w(
     cfg: CalibrationConfig,
     *,
     now_utc: datetime | None = None,
-    min_samples: int = 16,
+    min_samples: int | None = None,
 ) -> float:
     """Estimate `base_load_w` as P25 of battery-corrected household consumption over 7 days.
 
     House demand reconstruction:
         P_house = P_grid + P_pv_actual - P_batt_ac
     (since P_batt_ac < 0 when discharging, subtracting it adds battery output back).
-    Defaults to 400 W, clamped to [200, 700] W.
+    Defaults to 400 W, clamped to [200, 700] W; requires at least `base_load_min_samples` (48).
     """
+    required_samples = min_samples if min_samples is not None else cfg.base_load_min_samples
     ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     start_utc = ts_now - timedelta(days=cfg.base_load_window_days)
     rows = storage.get_telemetry_range(start_utc, ts_now)
@@ -100,12 +101,12 @@ def calibrate_base_load_w(
             samples.append(p_house)
 
     current = storage.get_state_num("base_load_w", cfg.base_load_default_w)
-    if len(samples) < min_samples:
+    if len(samples) < required_samples:
         logger.info(
             "Keeping base_load_w=%.1f W (only %d/%d valid samples)",
             current,
             len(samples),
-            min_samples,
+            required_samples,
         )
         return current
 
@@ -144,12 +145,19 @@ def calibrate_pv_factor_for_day(
     actual_kwh = 0.0
     paired_raw_kwh = 0.0
     paired_actual_kwh = 0.0
+    daylight_slots = 0
+    covered_daylight_slots = 0
 
     for row in rows:
         raw_w = row.get("pv_forecast_raw_w")
         act_w = row.get("pv_actual_w")
         if raw_w is not None:
-            raw_kwh += max(0.0, float(raw_w)) * 0.25 / 1000.0
+            raw_f = max(0.0, float(raw_w))
+            raw_kwh += raw_f * 0.25 / 1000.0
+            if raw_f > 20.0:
+                daylight_slots += 1
+                if act_w is not None:
+                    covered_daylight_slots += 1
         if act_w is not None:
             actual_kwh += max(0.0, float(act_w)) * 0.25 / 1000.0
         if raw_w is not None and act_w is not None:
@@ -159,6 +167,18 @@ def calibrate_pv_factor_for_day(
     pv_pred_kwh = round(raw_kwh * old_factor, 3)
     pv_actual_kwh = round(actual_kwh, 3)
     pv_error_kwh = round(pv_actual_kwh - pv_pred_kwh, 3)
+
+    coverage = (covered_daylight_slots / daylight_slots) if daylight_slots > 0 else 0.0
+    if daylight_slots == 0 or coverage < cfg.pv_factor_min_coverage:
+        logger.warning(
+            "Skipping pv_factor update for %s (daylight pv_actual coverage %.0f%% < %.0f%%; %d/%d slots)",
+            day_str,
+            coverage * 100.0,
+            cfg.pv_factor_min_coverage * 100.0,
+            covered_daylight_slots,
+            daylight_slots,
+        )
+        return old_factor, pv_pred_kwh, pv_actual_kwh, pv_error_kwh
 
     if paired_raw_kwh < cfg.pv_factor_min_pred_kwh or paired_actual_kwh <= 0.0:
         logger.info(
@@ -235,9 +255,11 @@ def calibrate_measured_rte(
 
     delta_chg = current_chg_kwh - snap.rte_anchor_chg_kwh
     delta_dis = current_dis_kwh - snap.rte_anchor_dis_kwh
-    if delta_chg < -0.1 or delta_dis < -0.1:
+    # Strictly negative delta indicates a firmware/counter reset -> re-anchor without updating RTE.
+    # (Do NOT reset when delta_chg == 0.0.)
+    if delta_chg < 0.0 or delta_dis < 0.0:
         logger.warning(
-            "Marstek energy counters rolled back (dChg=%.2f, dDis=%.2f); resetting RTE anchor",
+            "Marstek energy counters rolled back (dChg=%.2f, dDis=%.2f); resetting RTE anchor without updating measured_rte",
             delta_chg,
             delta_dis,
         )
@@ -250,6 +272,18 @@ def calibrate_measured_rte(
 
     delta_soc_kwh = batt_cfg.delta_soc_to_usable_kwh(current_soc_pct - snap.rte_anchor_soc)
     raw_rte = (delta_dis + delta_soc_kwh) / delta_chg
+    if raw_rte < 0.50 or raw_rte > 1.00:
+        logger.warning(
+            "Implausible window RTE=%.3f outside [0.50, 1.00] (dChg=%.2f, dDis=%.2f, dSoC_kwh=%.3f); "
+            "resetting RTE anchor without updating measured_rte",
+            raw_rte,
+            delta_chg,
+            delta_dis,
+            delta_soc_kwh,
+        )
+        _set_anchor()
+        return old_rte, False
+
     clamped_window = _clamp(raw_rte, cal_cfg.rte_min, cal_cfg.rte_max)
     new_rte = _clamp(
         cal_cfg.rte_alpha * clamped_window + (1.0 - cal_cfg.rte_alpha) * old_rte,

@@ -13,6 +13,11 @@ Headless tactisch & strategisch aansturingssysteem voor de **Marstek Venus E 3.0
    - Kalibreert dagelijks/wekelijks `base_load_w`, `pv_factor` en SoC-gecompenseerde `measured_rte` in SQLite (WAL, 3 tabellen).
    - Pusht 7 waardes naar jouw **Homey Advanced Virtual Device** via Homey Local API Key en biedt `/schedule` als Homey Dashboard iframe.
 
+## Documentatie
+
+* **[Diepgaande aansturingsdocumentatie](docs/architecture_and_control.md)** — volledige technische uitleg van de 3 lagen, DSMR/CRC16 P1-bridge, 2027 Zonneplan tariefformule, LP-wiskunde, PV-unmasking, Marstek Modbus TCP registermap + schrijfvolgordes, watchdogs, celbalancering, zelfkalibratie en faalmodus-matrix.
+* **[30-daags simulatieverslag](docs/simulation_report.md)** — gesloten-lus resultaten over 5 scenario's (Winter, Zomer, Lente+EV, Vlak, Extreem; 14.400 kwartieren), reproduceerbaar met `python scripts/simulate.py`.
+
 ## Snelstart (Proxmox / Docker)
 
 ### 1. Configuratie aanmaken

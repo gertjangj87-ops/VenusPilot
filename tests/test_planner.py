@@ -377,3 +377,103 @@ def test_summer_1800_pv_masking_unmasks_to_ontladen() -> None:
         planner_cfg=PlannerConfig(),
     )
     assert plan_midday.slots[0].mode == BatteryMode.NEUTRAAL
+
+
+def test_soft_balance_short_horizon_never_infeasible() -> None:
+    """Item 1: Soft-balance uses slack `s >= 0` so a short 4h horizon from 12% SoC never fails."""
+    batt = BatteryConfig()
+    cal = CalibrationSnapshot(base_load_w=400.0, pv_factor=0.85, measured_rte=0.80)
+    # 4 hours = 16 quarters (max gain = 16 * 0.16 = 2.56 kWh < 4.70 kWh needed for 100%)
+    slots = _make_slots([0.15] * 16)
+    plan = build_plan(
+        price_slots=slots,
+        pv_forecast={},
+        current_soc_pct=12.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(),
+        balancing_soft=True,
+    )
+    assert plan.balancing_active is True
+    assert len(plan.slots) == 16
+    assert any(s.mode == BatteryMode.LADEN for s in plan.slots)
+    assert plan.slots[-1].expected_soc_pct > 50.0
+
+    # At SoC=99.5% during soft balance (off-peak, no PV surplus), hold LADEN to finish 10m taper
+    plan_taper = build_plan(
+        price_slots=slots,
+        pv_forecast={},
+        current_soc_pct=99.5,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(),
+        balancing_soft=True,
+    )
+    assert plan_taper.slots[0].mode == BatteryMode.LADEN
+    assert plan_taper.slots[0].target_soc_pct == 100.0
+
+
+def test_extreme_negative_buy_price_forbids_simultaneous_discharge() -> None:
+    """Item 2: At p_buy = -0.45 EUR/kWh (below -0.349 threshold), d_t == 0 and SoC stays pure."""
+    batt = BatteryConfig()
+    cal = CalibrationSnapshot(base_load_w=600.0, pv_factor=1.0, measured_rte=0.80)
+    t0 = datetime(2027, 5, 1, 11, 0, tzinfo=timezone.utc)
+    # First 8 slots at extreme negative buy = -0.45 EUR/kWh, followed by peak 0.35
+    slots = [
+        PriceSlot(
+            start_utc=t0 + timedelta(minutes=15 * i),
+            end_utc=t0 + timedelta(minutes=15 * (i + 1)),
+            spot_eur_kwh=-0.476 if i < 8 else 0.185,
+            buy_eur_kwh=-0.45 if i < 8 else 0.35,
+            sell_eur_kwh=-0.456 if i < 8 else 0.205,
+        )
+        for i in range(16)
+    ]
+    plan = build_plan(
+        price_slots=slots,
+        pv_forecast={},
+        current_soc_pct=50.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(),
+    )
+    # Simultaneous discharge MUST be zero on all extreme-negative slots!
+    assert all(s.discharge_kwh == pytest.approx(0.0, abs=1e-9) for s in plan.slots[:8])
+    assert plan.slots[0].mode == BatteryMode.LADEN
+    assert plan.slots[0].expected_soc_pct > 50.0
+    assert 50.0 < plan.slots[0].target_soc_pct <= 100.0
+
+
+def test_pv_unmasking_when_net_load_below_threshold_and_pv_positive() -> None:
+    """Item 3: base_load=400W, pv_pred=350W (net=50W < 100W threshold), SoC=80%, buy=0.39 -> ONTLADEN."""
+    batt = BatteryConfig()
+    cal = CalibrationSnapshot(base_load_w=400.0, pv_factor=1.0, measured_rte=0.80)
+    t0 = datetime(2027, 7, 12, 16, 0, tzinfo=timezone.utc)
+
+    slots = [
+        PriceSlot(
+            start_utc=t0 + timedelta(minutes=15 * i),
+            end_utc=t0 + timedelta(minutes=15 * (i + 1)),
+            spot_eur_kwh=0.218 if i < 8 else 0.120,
+            buy_eur_kwh=0.390 if i < 8 else 0.272,
+            sell_eur_kwh=0.238 if i < 8 else 0.140,
+        )
+        for i in range(24)
+    ]
+    pv = {
+        t0 + timedelta(minutes=15 * i): PvForecastSlot(
+            start_utc=t0 + timedelta(minutes=15 * i), raw_w=350.0 if i < 8 else 0.0
+        )
+        for i in range(24)
+    }
+
+    plan = build_plan(
+        price_slots=slots,
+        pv_forecast=pv,
+        current_soc_pct=80.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(),
+    )
+    assert plan.slots[0].mode == BatteryMode.ONTLADEN
+    assert all(s.mode == BatteryMode.ONTLADEN for s in plan.slots[:8])

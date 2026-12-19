@@ -108,9 +108,10 @@ async def test_fetch_epex_falls_back_to_legacy_hourly_expansion() -> None:
 
 @pytest.mark.asyncio
 async def test_fetch_pv_forecast_open_meteo_gti() -> None:
+    """Item 13: Open-Meteo `12:00Z` (preceding 15m average) aligns to EPEX slot `11:45Z`."""
     payload = {
         "minutely_15": {
-            "time": ["2026-12-19T11:00", "2026-12-19T11:15"],
+            "time": ["2026-12-19T11:45", "2026-12-19T12:00"],
             "global_tilted_irradiance": [250.0, 500.0],
         }
     }
@@ -121,10 +122,13 @@ async def test_fetch_pv_forecast_open_meteo_gti() -> None:
             [PvPlaneConfig(name="zuid", kwp=4.0, tilt=35.0, azimuth=0.0)],
         )
 
-    t0 = datetime(2026, 12, 19, 11, 0, tzinfo=timezone.utc)
-    t1 = datetime(2026, 12, 19, 11, 15, tzinfo=timezone.utc)
-    assert forecast[t0].raw_w == 1000.0
-    assert forecast[t1].raw_w == 2000.0
+    # 11:45Z Open-Meteo -> 11:30Z EPEX slot; 12:00Z Open-Meteo -> 11:45Z EPEX slot!
+    t_1130 = datetime(2026, 12, 19, 11, 30, tzinfo=timezone.utc)
+    t_1145 = datetime(2026, 12, 19, 11, 45, tzinfo=timezone.utc)
+    t_1200 = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
+    assert forecast[t_1130].raw_w == 1000.0
+    assert forecast[t_1145].raw_w == 2000.0
+    assert t_1200 not in forecast
 
 
 def test_expand_hourly_homey_insights_to_quarters() -> None:
