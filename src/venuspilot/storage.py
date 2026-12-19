@@ -1,0 +1,359 @@
+"""Module 3a: SQLite WAL-mode persistence with exactly 3 tables."""
+
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from venuspilot.config import CalibrationConfig
+from venuspilot.models import CalibrationSnapshot, DailySummary
+
+logger = logging.getLogger("venuspilot.storage")
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS telemetry_15m (
+    slot_start        TEXT PRIMARY KEY,
+    grid_avg_w        REAL,
+    pv_actual_w       REAL,
+    pv_forecast_raw_w REAL,
+    batt_ac_avg_w     REAL,
+    soc_start_pct     REAL,
+    soc_end_pct       REAL,
+    chg_kwh_counter   REAL,
+    dis_kwh_counter   REAL,
+    ev_charging       INTEGER NOT NULL DEFAULT 0,
+    price_buy_eur     REAL,
+    price_sell_eur    REAL,
+    planned_mode      TEXT,
+    actual_mode       TEXT,
+    reason            TEXT
+);
+
+CREATE TABLE IF NOT EXISTS calibration_state (
+    key        TEXT PRIMARY KEY,
+    value_num  REAL,
+    value_text TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS daily_summary (
+    day               TEXT PRIMARY KEY,
+    base_load_w       REAL,
+    pv_factor         REAL,
+    measured_rte      REAL,
+    charged_kwh       REAL,
+    discharged_kwh    REAL,
+    savings_eur       REAL,
+    pv_pred_kwh       REAL,
+    pv_actual_kwh     REAL,
+    pv_error_kwh      REAL,
+    mode_switches     INTEGER,
+    modbus_uptime_pct REAL,
+    balanced_full     INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+
+def _iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso(val: str | None) -> datetime | None:
+    if not val:
+        return None
+    text = val[:-1] + "+00:00" if val.endswith("Z") else val
+    dt = datetime.fromisoformat(text)
+    return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+class Storage:
+    """Thin, thread-safe WAL-mode SQLite wrapper for VenusPilot's 3 tables."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        if str(db_path) != ":memory:":
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._init_db()
+
+    def _init_db(self) -> None:
+        with self._conn:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.execute("PRAGMA busy_timeout=5000;")
+            self._conn.executescript(SCHEMA_SQL)
+
+    def close(self) -> None:
+        self._conn.close()
+
+    # ------------------------------------------------------------------
+    # Table 1: telemetry_15m
+    # ------------------------------------------------------------------
+    def upsert_telemetry_15m(
+        self,
+        slot_start: datetime,
+        *,
+        grid_avg_w: float | None = None,
+        pv_actual_w: float | None = None,
+        pv_forecast_raw_w: float | None = None,
+        batt_ac_avg_w: float | None = None,
+        soc_start_pct: float | None = None,
+        soc_end_pct: float | None = None,
+        chg_kwh_counter: float | None = None,
+        dis_kwh_counter: float | None = None,
+        ev_charging: bool | None = None,
+        price_buy_eur: float | None = None,
+        price_sell_eur: float | None = None,
+        planned_mode: str | None = None,
+        actual_mode: str | None = None,
+        reason: str | None = None,
+    ) -> None:
+        """Insert or merge a 15-minute live telemetry row (preserving non-null existing values when omitted)."""
+        key = _iso(slot_start)
+        ev_int = None if ev_charging is None else (1 if ev_charging else 0)
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO telemetry_15m (
+                    slot_start, grid_avg_w, pv_actual_w, pv_forecast_raw_w,
+                    batt_ac_avg_w, soc_start_pct, soc_end_pct,
+                    chg_kwh_counter, dis_kwh_counter, ev_charging,
+                    price_buy_eur, price_sell_eur, planned_mode, actual_mode, reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), ?, ?, ?, ?, ?)
+                ON CONFLICT(slot_start) DO UPDATE SET
+                    grid_avg_w        = COALESCE(excluded.grid_avg_w, telemetry_15m.grid_avg_w),
+                    pv_actual_w       = COALESCE(excluded.pv_actual_w, telemetry_15m.pv_actual_w),
+                    pv_forecast_raw_w = COALESCE(excluded.pv_forecast_raw_w, telemetry_15m.pv_forecast_raw_w),
+                    batt_ac_avg_w     = COALESCE(excluded.batt_ac_avg_w, telemetry_15m.batt_ac_avg_w),
+                    soc_start_pct     = COALESCE(telemetry_15m.soc_start_pct, excluded.soc_start_pct),
+                    soc_end_pct       = COALESCE(excluded.soc_end_pct, telemetry_15m.soc_end_pct),
+                    chg_kwh_counter   = COALESCE(excluded.chg_kwh_counter, telemetry_15m.chg_kwh_counter),
+                    dis_kwh_counter   = COALESCE(excluded.dis_kwh_counter, telemetry_15m.dis_kwh_counter),
+                    ev_charging       = CASE WHEN ? IS NULL THEN telemetry_15m.ev_charging ELSE MAX(telemetry_15m.ev_charging, ?) END,
+                    price_buy_eur     = COALESCE(excluded.price_buy_eur, telemetry_15m.price_buy_eur),
+                    price_sell_eur    = COALESCE(excluded.price_sell_eur, telemetry_15m.price_sell_eur),
+                    planned_mode      = COALESCE(excluded.planned_mode, telemetry_15m.planned_mode),
+                    actual_mode       = COALESCE(excluded.actual_mode, telemetry_15m.actual_mode),
+                    reason            = COALESCE(excluded.reason, telemetry_15m.reason)
+                """,
+                (
+                    key,
+                    grid_avg_w,
+                    pv_actual_w,
+                    pv_forecast_raw_w,
+                    batt_ac_avg_w,
+                    soc_start_pct,
+                    soc_end_pct,
+                    chg_kwh_counter,
+                    dis_kwh_counter,
+                    ev_int,
+                    price_buy_eur,
+                    price_sell_eur,
+                    planned_mode,
+                    actual_mode,
+                    reason,
+                    ev_int,
+                    ev_int or 0,
+                ),
+            )
+
+    def backfill_insights_grid(self, rows: list[tuple[datetime, float]]) -> int:
+        """Insert hourly/historical Homey grid power using INSERT OR IGNORE.
+
+        Guarantees that VenusPilot's own 15-minute live rows are NEVER overwritten.
+        """
+        if not rows:
+            return 0
+        with self._conn:
+            cur = self._conn.executemany(
+                "INSERT OR IGNORE INTO telemetry_15m (slot_start, grid_avg_w) VALUES (?, ?)",
+                [(_iso(ts), val) for ts, val in rows],
+            )
+            return cur.rowcount
+
+    def backfill_insights_pv(self, rows: list[tuple[datetime, float]]) -> int:
+        """Backfill Homey PV power without ever overwriting existing live 15m data.
+
+        1. `INSERT OR IGNORE` creates missing historical rows.
+        2. Targeted `UPDATE ... WHERE pv_actual_w IS NULL` fills PV only on rows
+           that did not yet have live-polled PV data.
+        """
+        if not rows:
+            return 0
+        params = [(_iso(ts), val) for ts, val in rows]
+        with self._conn:
+            cur1 = self._conn.executemany(
+                "INSERT OR IGNORE INTO telemetry_15m (slot_start, pv_actual_w) VALUES (?, ?)",
+                params,
+            )
+            cur2 = self._conn.executemany(
+                "UPDATE telemetry_15m SET pv_actual_w = ? WHERE slot_start = ? AND pv_actual_w IS NULL",
+                [(val, key) for key, val in params],
+            )
+            return max(cur1.rowcount, 0) + max(cur2.rowcount, 0)
+
+    def get_telemetry_range(self, start_utc: datetime, end_utc: datetime) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM telemetry_15m
+            WHERE slot_start >= ? AND slot_start < ?
+            ORDER BY slot_start ASC
+            """,
+            (_iso(start_utc), _iso(end_utc)),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def prune_old_telemetry(self, retention_days: int, *, now_utc: datetime | None = None) -> int:
+        cutoff = (now_utc or datetime.now(timezone.utc)) - timedelta(days=retention_days)
+        with self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM telemetry_15m WHERE slot_start < ?",
+                (_iso(cutoff),),
+            )
+            return cur.rowcount
+
+    # ------------------------------------------------------------------
+    # Table 2: calibration_state
+    # ------------------------------------------------------------------
+    def set_state(
+        self,
+        key: str,
+        *,
+        value_num: float | None = None,
+        value_text: str | None = None,
+        now_utc: datetime | None = None,
+    ) -> None:
+        ts = _iso(now_utc or datetime.now(timezone.utc))
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO calibration_state (key, value_num, value_text, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_num  = excluded.value_num,
+                    value_text = excluded.value_text,
+                    updated_at = excluded.updated_at
+                """,
+                (key, value_num, value_text, ts),
+            )
+
+    def get_state_row(self, key: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT key, value_num, value_text, updated_at FROM calibration_state WHERE key = ?",
+            (key,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def get_state_num(self, key: str, default: float) -> float:
+        row = self.get_state_row(key)
+        if row is None or row["value_num"] is None:
+            return default
+        return float(row["value_num"])
+
+    def get_state_text(self, key: str, default: str | None = None) -> str | None:
+        row = self.get_state_row(key)
+        if row is None or row["value_text"] is None:
+            return default
+        return str(row["value_text"])
+
+    def load_calibration(self, cfg: CalibrationConfig) -> CalibrationSnapshot:
+        anchor_soc_row = self.get_state_row("rte_anchor_soc")
+        anchor_chg_row = self.get_state_row("rte_anchor_chg_kwh")
+        anchor_dis_row = self.get_state_row("rte_anchor_dis_kwh")
+        return CalibrationSnapshot(
+            base_load_w=self.get_state_num("base_load_w", cfg.base_load_default_w),
+            pv_factor=self.get_state_num("pv_factor", cfg.pv_factor_default),
+            measured_rte=self.get_state_num("measured_rte", cfg.rte_default),
+            last_full_balance_at=_parse_iso(self.get_state_text("last_full_balance_at")),
+            rte_anchor_ts=_parse_iso(self.get_state_text("rte_anchor_ts")),
+            rte_anchor_soc=float(anchor_soc_row["value_num"])
+            if anchor_soc_row and anchor_soc_row["value_num"] is not None
+            else None,
+            rte_anchor_chg_kwh=float(anchor_chg_row["value_num"])
+            if anchor_chg_row and anchor_chg_row["value_num"] is not None
+            else None,
+            rte_anchor_dis_kwh=float(anchor_dis_row["value_num"])
+            if anchor_dis_row and anchor_dis_row["value_num"] is not None
+            else None,
+        )
+
+    def save_last_plan(self, plan_dict: dict[str, Any], *, now_utc: datetime | None = None) -> None:
+        self.set_state("last_plan_json", value_text=json.dumps(plan_dict), now_utc=now_utc)
+
+    def load_last_plan(self) -> dict[str, Any] | None:
+        raw = self.get_state_text("last_plan_json")
+        if not raw:
+            return None
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+
+    # ------------------------------------------------------------------
+    # Table 3: daily_summary
+    # ------------------------------------------------------------------
+    def upsert_daily_summary(self, summary: DailySummary) -> None:
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO daily_summary (
+                    day, base_load_w, pv_factor, measured_rte,
+                    charged_kwh, discharged_kwh, savings_eur,
+                    pv_pred_kwh, pv_actual_kwh, pv_error_kwh,
+                    mode_switches, modbus_uptime_pct, balanced_full
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(day) DO UPDATE SET
+                    base_load_w       = excluded.base_load_w,
+                    pv_factor         = excluded.pv_factor,
+                    measured_rte      = excluded.measured_rte,
+                    charged_kwh       = excluded.charged_kwh,
+                    discharged_kwh    = excluded.discharged_kwh,
+                    savings_eur       = excluded.savings_eur,
+                    pv_pred_kwh       = excluded.pv_pred_kwh,
+                    pv_actual_kwh     = excluded.pv_actual_kwh,
+                    pv_error_kwh      = excluded.pv_error_kwh,
+                    mode_switches     = excluded.mode_switches,
+                    modbus_uptime_pct = excluded.modbus_uptime_pct,
+                    balanced_full     = excluded.balanced_full
+                """,
+                (
+                    summary.day,
+                    summary.base_load_w,
+                    summary.pv_factor,
+                    summary.measured_rte,
+                    summary.charged_kwh,
+                    summary.discharged_kwh,
+                    summary.savings_eur,
+                    summary.pv_pred_kwh,
+                    summary.pv_actual_kwh,
+                    summary.pv_error_kwh,
+                    summary.mode_switches,
+                    summary.modbus_uptime_pct,
+                    1 if summary.balanced_full else 0,
+                ),
+            )
+
+    def get_daily_summary(self, day: str) -> DailySummary | None:
+        row = self._conn.execute("SELECT * FROM daily_summary WHERE day = ?", (day,)).fetchone()
+        if row is None:
+            return None
+        return DailySummary(
+            day=row["day"],
+            base_load_w=float(row["base_load_w"]),
+            pv_factor=float(row["pv_factor"]),
+            measured_rte=float(row["measured_rte"]),
+            charged_kwh=float(row["charged_kwh"]),
+            discharged_kwh=float(row["discharged_kwh"]),
+            savings_eur=float(row["savings_eur"]),
+            pv_pred_kwh=float(row["pv_pred_kwh"] or 0.0),
+            pv_actual_kwh=float(row["pv_actual_kwh"] or 0.0),
+            pv_error_kwh=float(row["pv_error_kwh"] or 0.0),
+            mode_switches=int(row["mode_switches"] or 0),
+            modbus_uptime_pct=float(row["modbus_uptime_pct"] or 0.0),
+            balanced_full=bool(row["balanced_full"]),
+        )

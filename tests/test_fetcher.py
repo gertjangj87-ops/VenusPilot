@@ -1,0 +1,139 @@
+"""Tests for EPEX 15-min fetcher, 2027 Zonneplan tariff formula, Open-Meteo & Homey Insights."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+import httpx
+import pytest
+import respx
+
+from venuspilot.config import LocationConfig, PvPlaneConfig, TariffConfig
+from venuspilot.fetcher import (
+    ENERGYZERO_LEGACY_URL,
+    ENERGYZERO_PUBLIC_URL,
+    OPEN_METEO_URL,
+    _expand_insights_to_quarters,
+    fetch_epex_prices,
+    fetch_pv_forecast,
+    parse_energyzero_public_response,
+)
+
+
+def test_zonneplan_2027_tariff_exact_formula() -> None:
+    tariff = TariffConfig()
+    # Buy = 1.21 * epex_bare + 0.1265 (0.0200 + 0.1065 already incl. VAT)
+    assert tariff.buy_price(0.10) == pytest.approx(0.2475, abs=1e-9)
+    assert tariff.buy_price(0.00) == pytest.approx(0.1265, abs=1e-9)
+    # Sell = epex_bare + 0.0200 (no VAT, no EB, NO max(0, ...) clamp!)
+    assert tariff.sell_price(0.10) == pytest.approx(0.1200, abs=1e-9)
+    assert tariff.sell_price(-0.15) == pytest.approx(-0.1300, abs=1e-9)
+    assert tariff.buy_price(-0.15) == pytest.approx(1.21 * (-0.15) + 0.1265, abs=1e-9)
+
+
+def _build_quarter_payload(start_utc: datetime, num_quarters: int) -> dict:
+    entries = []
+    for i in range(num_quarters):
+        s = start_utc + timedelta(minutes=15 * i)
+        e = s + timedelta(minutes=15)
+        entries.append(
+            {
+                "start": s.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "end": e.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "price": {"value": f"{0.10 + (i % 12) * 0.01:.5f}"},
+            }
+        )
+    return {
+        "interval": "RESPONSE_INTERVAL_QUARTER",
+        "base": entries,
+    }
+
+
+def test_parse_energyzero_public_96_quarters_per_day() -> None:
+    start = datetime(2026, 12, 18, 23, 0, tzinfo=timezone.utc)  # 2026-12-19 00:00 CET
+    payload = _build_quarter_payload(start, 96)
+    slots = parse_energyzero_public_response(payload, TariffConfig())
+    assert len(slots) == 96
+    assert (slots[1].start_utc - slots[0].start_utc) == timedelta(minutes=15)
+    assert slots[0].buy_eur_kwh == pytest.approx(1.21 * 0.10 + 0.1265, abs=1e-9)
+    assert slots[0].sell_eur_kwh == pytest.approx(0.12, abs=1e-9)
+
+
+@pytest.mark.asyncio
+async def test_fetch_epex_before_1305_does_not_fabricate_tomorrow() -> None:
+    # Today = 2026-12-19 CET (starts 2026-12-18T23:00Z). Only today's 96 quarters exist.
+    day_start = datetime(2026, 12, 18, 23, 0, tzinfo=timezone.utc)
+    now_utc = datetime(2026, 12, 19, 10, 5, tzinfo=timezone.utc)  # 11:05 CET -> 52 quarters left today
+
+    with respx.mock:
+        respx.get(ENERGYZERO_PUBLIC_URL).mock(
+            return_value=httpx.Response(200, json=_build_quarter_payload(day_start, 96))
+        )
+        slots, tomorrow_ok = await fetch_epex_prices(
+            TariffConfig(), now_utc=now_utc, tz_name="Europe/Amsterdam"
+        )
+
+    assert tomorrow_ok is False
+    # 11:00 CET .. 23:45 CET inclusive = 13 hours * 4 = 52 quarters
+    assert len(slots) == 52
+    assert slots[0].start_utc == datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
+
+
+@pytest.mark.asyncio
+async def test_fetch_epex_falls_back_to_legacy_hourly_expansion() -> None:
+    day_start = datetime(2026, 12, 18, 23, 0, tzinfo=timezone.utc)
+    now_utc = datetime(2026, 12, 19, 14, 0, tzinfo=timezone.utc)  # 15:00 CET
+    # 48 hourly entries (today + tomorrow)
+    legacy = {
+        "Prices": [
+            {
+                "readingDate": (day_start + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "price": 0.12,
+            }
+            for h in range(48)
+        ]
+    }
+
+    with respx.mock:
+        respx.get(ENERGYZERO_PUBLIC_URL).mock(return_value=httpx.Response(503))
+        respx.get(ENERGYZERO_LEGACY_URL).mock(return_value=httpx.Response(200, json=legacy))
+        slots, tomorrow_ok = await fetch_epex_prices(
+            TariffConfig(), now_utc=now_utc, tz_name="Europe/Amsterdam"
+        )
+
+    assert tomorrow_ok is True
+    # 9 hours left today (36) + 24 hours tomorrow (96) = 132 quarters
+    assert len(slots) == 132
+
+
+@pytest.mark.asyncio
+async def test_fetch_pv_forecast_open_meteo_gti() -> None:
+    payload = {
+        "minutely_15": {
+            "time": ["2026-12-19T11:00", "2026-12-19T11:15"],
+            "global_tilted_irradiance": [250.0, 500.0],
+        }
+    }
+    with respx.mock:
+        respx.get(OPEN_METEO_URL).mock(return_value=httpx.Response(200, json=payload))
+        forecast = await fetch_pv_forecast(
+            LocationConfig(),
+            [PvPlaneConfig(name="zuid", kwp=4.0, tilt=35.0, azimuth=0.0)],
+        )
+
+    t0 = datetime(2026, 12, 19, 11, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 12, 19, 11, 15, tzinfo=timezone.utc)
+    assert forecast[t0].raw_w == 1000.0
+    assert forecast[t1].raw_w == 2000.0
+
+
+def test_expand_hourly_homey_insights_to_quarters() -> None:
+    entries = [
+        {"t": "2026-12-18T10:00:00.000Z", "v": 420.0},
+        {"t": "2026-12-18T11:00:00.000Z", "v": 380.0},
+    ]
+    quarters = _expand_insights_to_quarters(entries)
+    assert len(quarters) == 8
+    assert quarters[0] == (datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc), 420.0)
+    assert quarters[3] == (datetime(2026, 12, 18, 10, 45, tzinfo=timezone.utc), 420.0)
+    assert quarters[4] == (datetime(2026, 12, 18, 11, 0, tzinfo=timezone.utc), 380.0)

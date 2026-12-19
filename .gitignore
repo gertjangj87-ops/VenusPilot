@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+
+# Local config & secrets
+.env
+config/config.yaml
+config/astrameter/config.ini
+
+# Runtime data
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/

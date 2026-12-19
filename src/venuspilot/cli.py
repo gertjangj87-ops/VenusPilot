@@ -1,0 +1,233 @@
+"""CLI diagnostics for VenusPilot (`probe-modbus` & `plan-once`)."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+from venuspilot.config import load_settings
+from venuspilot.fetcher import fetch_epex_prices, fetch_pv_forecast
+from venuspilot.modbus import (
+    FORCE_MODE_CHARGE,
+    FORCE_MODE_STOP,
+    REG_FORCE_CHARGE_W,
+    REG_FORCE_MODE,
+    REG_MAX_DISCHARGE_W,
+    REG_RS485_CONTROL,
+    REG_TARGET_SOC,
+    REG_USER_WORK_MODE,
+    RS485_DISABLE,
+    RS485_ENABLE,
+    WORK_MODE_SELF_CONSUMPTION,
+    MarstekModbusDriver,
+)
+from venuspilot.models import CalibrationSnapshot
+from venuspilot.planner import build_plan
+
+
+async def _cmd_probe_modbus(
+    *,
+    config_path: str | None,
+    test_neutral: bool,
+    test_charge_order: bool,
+) -> int:
+    settings = load_settings(config_path)
+    driver = MarstekModbusDriver(settings.modbus, settings.battery)
+    try:
+        print(f"Verbinden met Marstek Venus E 3.0 op {settings.modbus.host}:{settings.modbus.port} (unit={settings.modbus.unit_id})...")
+        tel = await driver.poll()
+        print("\n=== Live Modbus Registers (read-only) ===")
+        print(f"  32100 Batterijspanning : {tel.battery_voltage_v:.2f} V")
+        print(f"  32101 Batterijstroom   : {tel.battery_current_a:+.2f} A")
+        print(f"  32102 DC Vermogen      : {tel.battery_power_dc_w:+d} W")
+        print(f"  32104 SoC              : {tel.soc_raw_pct:.0f} %")
+        print(f"  32200 AC Spanning      : {tel.ac_voltage_v:.1f} V")
+        print(f"  32202 AC Vermogen      : {tel.ac_power_w:+d} W  (verwacht: + laden, - ontladen; pas evt. ac_power_invert_sign aan)")
+        print(f"  33000 Totaal geladen   : {tel.total_charge_kwh:.2f} kWh")
+        print(f"  33002 Totaal ontladen  : {tel.total_discharge_kwh:.2f} kWh")
+        print(f"  35100 Omvormerstatus   : {tel.inverter_state}")
+        print(f"  42000 RS485 Control    : {tel.rs485_control_reg} ({tel.rs485_control_reg:#06x})")
+        print(f"  42010 Force Mode       : {tel.force_mode_reg}")
+        print(f"  42011 Target SoC       : {tel.target_soc_reg} %")
+        print(f"  42020 Force Charge W   : {tel.force_charge_power_reg} W")
+        print(f"  43000 User Work Mode   : {tel.user_work_mode_reg}")
+        print(f"  44002 Max Charge W     : {tel.max_charge_reg} W")
+        print(f"  44003 Max Discharge W  : {tel.max_discharge_reg} W")
+
+        if test_neutral:
+            orig_rs485 = tel.rs485_control_reg
+            orig_work = tel.user_work_mode_reg
+            orig_max_dis = tel.max_discharge_reg
+            print("\n=== Live test: NEUTRAAL via 44003 = 0 in Zelfconsumptie ===")
+            try:
+                async with driver._lock:
+                    await driver._ensure_connected()
+                    await driver._write_reg(REG_RS485_CONTROL, RS485_DISABLE)
+                    await driver._write_reg(REG_USER_WORK_MODE, WORK_MODE_SELF_CONSUMPTION)
+                    await driver._write_reg(REG_MAX_DISCHARGE_W, 0)
+                await asyncio.sleep(3.0)
+                check = await driver.poll()
+                print(
+                    f"  Na 3s: 43000={check.user_work_mode_reg}, 44003={check.max_discharge_reg} W, AC={check.ac_power_w:+d} W"
+                )
+                await asyncio.sleep(5.0)
+                check2 = await driver.poll()
+                print(f"  Na 8s: AC={check2.ac_power_w:+d} W (verwacht >= -20 W, geen ontladen)")
+                if check2.max_discharge_reg == 0 and check2.ac_power_w >= -20:
+                    print("  RESULTAAT: OK -> gebruik `neutral_strategy: max_discharge_zero`")
+                else:
+                    print("  RESULTAAT: 44003=0 lijkt genegeerd -> overweeg `neutral_strategy: force_standby`")
+            finally:
+                print("  Herstellen oorspronkelijke registers...")
+                async with driver._lock:
+                    await driver._ensure_connected()
+                    await driver._write_reg(REG_MAX_DISCHARGE_W, orig_max_dis)
+                    await driver._write_reg(REG_USER_WORK_MODE, orig_work)
+                    await driver._write_reg(REG_RS485_CONTROL, orig_rs485)
+
+        if test_charge_order:
+            orig_rs485 = tel.rs485_control_reg
+            orig_force = tel.force_mode_reg
+            orig_target = tel.target_soc_reg
+            orig_chg_w = tel.force_charge_power_reg
+            safe_target_soc = min(100, int(tel.soc_raw_pct) + 2)
+            print(
+                f"\n=== Live test: LADEN schrijfvolgorde (100 W, target_soc={safe_target_soc}%, wordt direct hersteld) ==="
+            )
+            try:
+                # Test A: 42020, 42011 -> 42000=0x55AA -> 42010=1 (default: enable_rs485_before_force_mode=true)
+                print("  Test A: 42020 -> 42011 -> 42000=0x55AA -> 42010=1 ...")
+                async with driver._lock:
+                    await driver._ensure_connected()
+                    await driver._write_reg(REG_FORCE_CHARGE_W, 100)
+                    await driver._write_reg(REG_TARGET_SOC, safe_target_soc)
+                    await driver._write_reg(REG_RS485_CONTROL, RS485_ENABLE)
+                    await driver._write_reg(REG_FORCE_MODE, FORCE_MODE_CHARGE)
+                await asyncio.sleep(3.0)
+                chk_a = await driver.poll()
+                print(
+                    f"    Read-back A: 42000={chk_a.rs485_control_reg:#06x}, 42010={chk_a.force_mode_reg}, "
+                    f"42011={chk_a.target_soc_reg}%, 42020={chk_a.force_charge_power_reg}W, AC={chk_a.ac_power_w:+d}W"
+                )
+                if chk_a.rs485_control_reg == RS485_ENABLE and chk_a.force_mode_reg == FORCE_MODE_CHARGE:
+                    print("  RESULTAAT: Test A geslaagd -> gebruik `enable_rs485_before_force_mode: true`")
+                else:
+                    # Reset briefly then test B: 42020, 42011 -> 42010=1 -> 42000=0x55AA
+                    print("  Test B: 42020 -> 42011 -> 42010=1 -> 42000=0x55AA ...")
+                    async with driver._lock:
+                        await driver._ensure_connected()
+                        await driver._write_reg(REG_RS485_CONTROL, RS485_DISABLE)
+                        await driver._write_reg(REG_FORCE_CHARGE_W, 100)
+                        await driver._write_reg(REG_TARGET_SOC, safe_target_soc)
+                        await driver._write_reg(REG_FORCE_MODE, FORCE_MODE_CHARGE)
+                        await driver._write_reg(REG_RS485_CONTROL, RS485_ENABLE)
+                    await asyncio.sleep(3.0)
+                    chk_b = await driver.poll()
+                    print(
+                        f"    Read-back B: 42000={chk_b.rs485_control_reg:#06x}, 42010={chk_b.force_mode_reg}, "
+                        f"42011={chk_b.target_soc_reg}%, 42020={chk_b.force_charge_power_reg}W, AC={chk_b.ac_power_w:+d}W"
+                    )
+                    if chk_b.rs485_control_reg == RS485_ENABLE and chk_b.force_mode_reg == FORCE_MODE_CHARGE:
+                        print("  RESULTAAT: Test B geslaagd -> zet `enable_rs485_before_force_mode: false`")
+                    else:
+                        print("  RESULTAAT: Geen van beide gaf 42010=1 (controleer of SoC al 100% is of firmware-versie)")
+            finally:
+                print("  Herstellen oorspronkelijke registers...")
+                async with driver._lock:
+                    await driver._ensure_connected()
+                    await driver._write_reg(REG_FORCE_MODE, FORCE_MODE_STOP)
+                    await driver._write_reg(REG_TARGET_SOC, orig_target)
+                    await driver._write_reg(REG_FORCE_CHARGE_W, orig_chg_w)
+                    await driver._write_reg(REG_RS485_CONTROL, orig_rs485)
+                    if orig_force != FORCE_MODE_STOP and orig_rs485 == RS485_ENABLE:
+                        await driver._write_reg(REG_FORCE_MODE, orig_force)
+
+        return 0
+    finally:
+        await driver.close()
+
+
+async def _cmd_plan_once(*, config_path: str | None, soc_pct: float, ev: bool) -> int:
+    settings = load_settings(config_path)
+    tz = ZoneInfo(settings.location.timezone)
+    now_utc = datetime.now(timezone.utc)
+
+    prices, tomorrow_ok = await fetch_epex_prices(
+        settings.tariff, now_utc=now_utc, tz_name=settings.location.timezone
+    )
+    pv = await fetch_pv_forecast(settings.location, settings.pv_planes)
+    cal = CalibrationSnapshot(
+        base_load_w=settings.calibration.base_load_default_w,
+        pv_factor=settings.calibration.pv_factor_default,
+        measured_rte=settings.calibration.rte_default,
+    )
+    plan = build_plan(
+        price_slots=prices,
+        pv_forecast=pv,
+        current_soc_pct=soc_pct,
+        calibration=cal,
+        battery_cfg=settings.battery,
+        planner_cfg=settings.planner,
+        ev_charging=ev,
+        tomorrow_available=tomorrow_ok,
+        now_utc=now_utc,
+    )
+    print(
+        f"Plan ({plan.horizon_quarters} kwartieren, morgen={plan.tomorrow_available}, "
+        f"v_end=€{plan.terminal_value_eur_kwh:.3f}/kWh, start SoC={soc_pct:.0f}%):"
+    )
+    print(f"{'Tijd (lokaal)':<17} {'Modus':<10} {'Inkoop':>8} {'Terugl':>8} {'PV(W)':>6} {'SoC%':>6} {'Reden'}")
+    for s in plan.slots[:32]:
+        t_str = s.start_utc.astimezone(tz).strftime("%a %H:%M")
+        print(
+            f"{t_str:<17} {s.mode.value:<10} {s.price_buy_eur:>8.4f} {s.price_sell_eur:>8.4f} "
+            f"{s.pv_pred_w:>6.0f} {s.expected_soc_pct:>6.1f} {s.reason}"
+        )
+    if len(plan.slots) > 32:
+        print(f"... (+{len(plan.slots) - 32} extra kwartieren)")
+    return 0
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="venuspilot-cli", description="VenusPilot diagnostics CLI")
+    parser.add_argument("--config", default=None, help="Pad naar config.yaml")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_probe = sub.add_parser("probe-modbus", help="Lees Marstek Modbus-registers uit en verifieer firmwaregedrag")
+    p_probe.add_argument(
+        "--test-neutral",
+        action="store_true",
+        help="Test tijdelijk 44003=0 in Zelfconsumptie (herstelt automatisch na 8s)",
+    )
+    p_probe.add_argument(
+        "--test-charge-order",
+        action="store_true",
+        help="Test tijdelijk of 42000=0x55AA voor of na 42010=1 geschreven moet worden (100W, herstelt direct)",
+    )
+
+    p_plan = sub.add_parser("plan-once", help="Haal live EPEX 15m + Open-Meteo op en toon LP-schema")
+    p_plan.add_argument("--soc", type=float, default=40.0, help="Huidige SoC (%) voor simulatie")
+    p_plan.add_argument("--ev", action="store_true", help="Simuleer actieve EV-laadsessie")
+
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
+
+    if args.command == "probe-modbus":
+        rc = asyncio.run(
+            _cmd_probe_modbus(
+                config_path=args.config,
+                test_neutral=args.test_neutral,
+                test_charge_order=args.test_charge_order,
+            )
+        )
+        raise SystemExit(rc)
+    if args.command == "plan-once":
+        rc = asyncio.run(_cmd_plan_once(config_path=args.config, soc_pct=args.soc, ev=args.ev))
+        raise SystemExit(rc)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,387 @@
+"""Module 1: External data fetchers (15-min EPEX, Open-Meteo PV, Homey Insights)."""
+
+from __future__ import annotations
+
+import logging
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import httpx
+
+from venuspilot.config import HomeyConfig, LocationConfig, PvPlaneConfig, TariffConfig
+from venuspilot.models import PriceSlot, PvForecastSlot
+
+logger = logging.getLogger("venuspilot.fetcher")
+
+ENERGYZERO_PUBLIC_URL = "https://public.api.energyzero.nl/public/v1/prices"
+ENERGYZERO_LEGACY_URL = "https://api.energyzero.nl/v1/energyprices"
+OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+
+
+def _parse_iso_utc(raw: str) -> datetime:
+    """Parse an ISO-8601 timestamp string into a timezone-aware UTC datetime."""
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    dt = datetime.fromisoformat(text)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _floor_to_quarter(dt: datetime) -> datetime:
+    utc = dt.astimezone(timezone.utc)
+    minute = (utc.minute // 15) * 15
+    return utc.replace(minute=minute, second=0, microsecond=0)
+
+
+def _expand_to_quarters(
+    raw_slots: list[tuple[datetime, datetime, float]],
+    tariff: TariffConfig,
+) -> list[PriceSlot]:
+    """Normalize raw (start_utc, end_utc, spot_eur) entries into 15-min PriceSlots.
+
+    Validates slot duration. If an hourly slot (60 min) is encountered, expands it
+    into 4 identical 15-minute slots and emits a warning.
+    """
+    result: dict[datetime, PriceSlot] = {}
+    expanded_hourly_count = 0
+
+    for start_utc, end_utc, spot in raw_slots:
+        duration_min = int(round((end_utc - start_utc).total_seconds() / 60.0))
+        buy = tariff.buy_price(spot)
+        sell = tariff.sell_price(spot)
+
+        if duration_min == 15:
+            result[start_utc] = PriceSlot(
+                start_utc=start_utc,
+                end_utc=end_utc,
+                spot_eur_kwh=spot,
+                buy_eur_kwh=buy,
+                sell_eur_kwh=sell,
+            )
+        elif duration_min == 60:
+            expanded_hourly_count += 1
+            for q in range(4):
+                q_start = start_utc + timedelta(minutes=15 * q)
+                q_end = q_start + timedelta(minutes=15)
+                result[q_start] = PriceSlot(
+                    start_utc=q_start,
+                    end_utc=q_end,
+                    spot_eur_kwh=spot,
+                    buy_eur_kwh=buy,
+                    sell_eur_kwh=sell,
+                )
+        else:
+            logger.warning(
+                "Skipping unexpected EPEX slot duration (%d min) at %s",
+                duration_min,
+                start_utc.isoformat(),
+            )
+
+    if expanded_hourly_count > 0:
+        logger.warning(
+            "EPEX feed contained %d hourly slots; expanded into %d quarter-hourly slots",
+            expanded_hourly_count,
+            expanded_hourly_count * 4,
+        )
+
+    return [result[k] for k in sorted(result.keys())]
+
+
+def parse_energyzero_public_response(
+    payload: dict[str, Any],
+    tariff: TariffConfig,
+) -> list[PriceSlot]:
+    """Parse EnergyZero public v1 (`INTERVAL_QUARTER`) payload into 15-min PriceSlots."""
+    interval_label = payload.get("interval", "")
+    base_entries = payload.get("base")
+    if not isinstance(base_entries, list) or not base_entries:
+        raise ValueError(f"EnergyZero public payload missing 'base' prices (interval={interval_label})")
+
+    if interval_label and interval_label != "RESPONSE_INTERVAL_QUARTER":
+        logger.warning(
+            "EnergyZero public API returned interval=%s instead of RESPONSE_INTERVAL_QUARTER",
+            interval_label,
+        )
+
+    raw_slots: list[tuple[datetime, datetime, float]] = []
+    for item in base_entries:
+        start_utc = _parse_iso_utc(item["start"])
+        end_utc = _parse_iso_utc(item["end"])
+        spot = float(item["price"]["value"])
+        raw_slots.append((start_utc, end_utc, spot))
+
+    return _expand_to_quarters(raw_slots, tariff)
+
+
+def parse_energyzero_legacy_response(
+    payload: dict[str, Any],
+    tariff: TariffConfig,
+) -> list[PriceSlot]:
+    """Fallback parser for legacy `api.energyzero.nl/v1/energyprices` (hourly)."""
+    entries = payload.get("Prices")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("EnergyZero legacy payload missing 'Prices'")
+
+    raw_slots: list[tuple[datetime, datetime, float]] = []
+    for item in entries:
+        start_utc = _parse_iso_utc(item["readingDate"])
+        end_utc = start_utc + timedelta(hours=1)
+        spot = float(item["price"])
+        raw_slots.append((start_utc, end_utc, spot))
+
+    return _expand_to_quarters(raw_slots, tariff)
+
+
+def validate_daily_quarter_counts(slots: list[PriceSlot], tz_name: str = "Europe/Amsterdam") -> dict[str, int]:
+    """Count quarter-hourly slots per local calendar day and warn if incomplete."""
+    tz = ZoneInfo(tz_name)
+    counts: dict[str, int] = defaultdict(int)
+    for slot in slots:
+        local_day = slot.start_utc.astimezone(tz).strftime("%Y-%m-%d")
+        counts[local_day] += 1
+
+    for day, count in sorted(counts.items()):
+        # Standard day = 96; DST spring = 92; DST autumn = 100
+        if count not in {92, 96, 100}:
+            logger.warning("EPEX slot count for %s is %d (expected 96)", day, count)
+
+    return dict(counts)
+
+
+async def fetch_epex_prices(
+    tariff: TariffConfig,
+    *,
+    now_utc: datetime | None = None,
+    tz_name: str = "Europe/Amsterdam",
+    client: httpx.AsyncClient | None = None,
+) -> tuple[list[PriceSlot], bool]:
+    """Fetch 15-minute Dutch EPEX day-ahead prices from EnergyZero.
+
+    Returns `(slots_from_current_quarter, tomorrow_available)`.
+    Primary source is EnergyZero Public v1 (`INTERVAL_QUARTER`, 96 slots/day).
+    Falls back to legacy hourly endpoint (expanded to 4x15m) if primary fails.
+    """
+    ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    tz = ZoneInfo(tz_name)
+    local_today = ts_now.astimezone(tz).date()
+    local_tomorrow = local_today + timedelta(days=1)
+
+    owns_client = client is None
+    http = client or httpx.AsyncClient(timeout=15.0)
+    try:
+        slots: list[PriceSlot] | None = None
+        try:
+            params = {
+                "energyType": "ENERGY_TYPE_ELECTRICITY",
+                "date": local_today.strftime("%d-%m-%Y"),
+                "interval": "INTERVAL_QUARTER",
+            }
+            resp = await http.get(ENERGYZERO_PUBLIC_URL, params=params)
+            resp.raise_for_status()
+            slots = parse_energyzero_public_response(resp.json(), tariff)
+        except Exception as primary_exc:
+            logger.warning(
+                "EnergyZero public 15m API failed (%s); falling back to legacy hourly endpoint",
+                primary_exc,
+            )
+            from_dt = datetime(local_today.year, local_today.month, local_today.day, tzinfo=tz).astimezone(timezone.utc)
+            till_dt = datetime(
+                local_tomorrow.year, local_tomorrow.month, local_tomorrow.day, 23, 59, 59, tzinfo=tz
+            ).astimezone(timezone.utc)
+            resp = await http.get(
+                ENERGYZERO_LEGACY_URL,
+                params={
+                    "fromDate": from_dt.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                    "tillDate": till_dt.strftime("%Y-%m-%dT%H:%M:%S.999Z"),
+                    "interval": 4,
+                    "usageType": 1,
+                    "inclBtw": "false",
+                },
+            )
+            resp.raise_for_status()
+            slots = parse_energyzero_legacy_response(resp.json(), tariff)
+
+        counts = validate_daily_quarter_counts(slots, tz_name=tz_name)
+        tomorrow_key = local_tomorrow.strftime("%Y-%m-%d")
+        tomorrow_available = counts.get(tomorrow_key, 0) >= 92
+
+        current_quarter = _floor_to_quarter(ts_now)
+        # Keep only slots from current quarter onwards (and cap at tomorrow end)
+        filtered = [s for s in slots if s.start_utc >= current_quarter]
+
+        # If tomorrow is NOT yet fully available, strictly keep only today's remaining slots
+        if not tomorrow_available:
+            today_key = local_today.strftime("%Y-%m-%d")
+            filtered = [
+                s for s in filtered if s.start_utc.astimezone(tz).strftime("%Y-%m-%d") == today_key
+            ]
+
+        return filtered, tomorrow_available
+    finally:
+        if owns_client:
+            await http.aclose()
+
+
+async def fetch_pv_forecast(
+    location: LocationConfig,
+    pv_planes: list[PvPlaneConfig],
+    *,
+    forecast_days: int = 3,
+    client: httpx.AsyncClient | None = None,
+) -> dict[datetime, PvForecastSlot]:
+    """Fetch 15-minute raw PV power forecast from Open-Meteo `global_tilted_irradiance`.
+
+    Sums raw power `(GTI / 1000) * kWp * 1000 = GTI * kWp` across all configured roof planes.
+    Returns a dict keyed by UTC quarter-start datetime.
+    """
+    active_planes = [p for p in pv_planes if p.kwp > 0.0]
+    if not active_planes:
+        return {}
+
+    owns_client = client is None
+    http = client or httpx.AsyncClient(timeout=15.0)
+    totals: dict[datetime, float] = defaultdict(float)
+
+    try:
+        for plane in active_planes:
+            params = {
+                "latitude": location.latitude,
+                "longitude": location.longitude,
+                "minutely_15": "global_tilted_irradiance",
+                "tilt": plane.tilt,
+                "azimuth": plane.azimuth,
+                "timezone": "UTC",
+                "forecast_days": forecast_days,
+            }
+            resp = await http.get(OPEN_METEO_URL, params=params)
+            resp.raise_for_status()
+            data = resp.json().get("minutely_15", {})
+            times = data.get("time", [])
+            gti_vals = data.get("global_tilted_irradiance", [])
+            for raw_t, raw_gti in zip(times, gti_vals):
+                dt = _parse_iso_utc(raw_t)
+                gti = max(0.0, float(raw_gti)) if raw_gti is not None else 0.0
+                # GTI is W/m^2, STC is 1000 W/m^2 -> raw_w = (gti / 1000) * (kwp * 1000)
+                totals[dt] += gti * plane.kwp
+
+        return {
+            ts: PvForecastSlot(start_utc=ts, raw_w=round(val, 1))
+            for ts, val in sorted(totals.items())
+        }
+    finally:
+        if owns_client:
+            await http.aclose()
+
+
+def _expand_insights_to_quarters(entries: list[dict[str, Any]]) -> list[tuple[datetime, float]]:
+    """Convert Homey Insights `{t, v}` points into 15-min `(slot_start_utc, avg_w)` tuples.
+
+    If Homey returns 1-hour resolution (typical for `last7Days`), each hour point is
+    expanded into its 4 constituent 15-minute slots. If sub-15-min points exist,
+    they are averaged per 15-minute bucket.
+    """
+    parsed: list[tuple[datetime, float]] = []
+    for item in entries:
+        t_raw = item.get("t")
+        v_raw = item.get("v")
+        if t_raw is None or v_raw is None:
+            continue
+        try:
+            parsed.append((_parse_iso_utc(str(t_raw)), float(v_raw)))
+        except (TypeError, ValueError):
+            continue
+
+    if not parsed:
+        return []
+
+    parsed.sort(key=lambda pair: pair[0])
+
+    # Detect median step to determine whether entries are hourly
+    step_s: float = 900.0
+    if len(parsed) >= 2:
+        deltas = sorted(
+            (parsed[i + 1][0] - parsed[i][0]).total_seconds()
+            for i in range(len(parsed) - 1)
+            if (parsed[i + 1][0] - parsed[i][0]).total_seconds() > 0
+        )
+        if deltas:
+            step_s = deltas[len(deltas) // 2]
+
+    buckets: dict[datetime, list[float]] = defaultdict(list)
+    if step_s >= 3000.0:
+        # Hourly Insights points -> fan out across 4 quarters of that hour
+        for ts, val in parsed:
+            hour_start = ts.replace(minute=0, second=0, microsecond=0)
+            for q in range(4):
+                buckets[hour_start + timedelta(minutes=15 * q)].append(val)
+    else:
+        for ts, val in parsed:
+            buckets[_floor_to_quarter(ts)].append(val)
+
+    return [
+        (slot_start, round(sum(vals) / len(vals), 1))
+        for slot_start, vals in sorted(buckets.items())
+    ]
+
+
+async def fetch_homey_insights_7d(
+    homey_cfg: HomeyConfig,
+    uri: str,
+    log_id: str,
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> list[tuple[datetime, float]]:
+    """Fetch last 7 days of a Homey Insights log via Homey Local API Key."""
+    if not homey_cfg.api_key or not uri or not log_id:
+        return []
+
+    url = f"{homey_cfg.base_url.rstrip('/')}/api/manager/insights/log/{uri}/{log_id}/entry"
+    headers = {"Authorization": f"Bearer {homey_cfg.api_key}"}
+
+    owns_client = client is None
+    http = client or httpx.AsyncClient(timeout=15.0)
+    try:
+        resp = await http.get(url, headers=headers, params={"resolution": "last7Days"})
+        resp.raise_for_status()
+        body = resp.json()
+        values = body.get("values", []) if isinstance(body, dict) else []
+        return _expand_insights_to_quarters(values)
+    finally:
+        if owns_client:
+            await http.aclose()
+
+
+async def fetch_homey_live_pv_w(
+    homey_cfg: HomeyConfig,
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> float | None:
+    """Optionally poll live PV inverter power (W) from Homey Local API."""
+    device_id = homey_cfg.insights.pv_live_device_id
+    cap_id = homey_cfg.insights.pv_live_capability
+    if not homey_cfg.api_key or not device_id or not cap_id:
+        return None
+
+    url = f"{homey_cfg.base_url.rstrip('/')}/api/manager/devices/device/{device_id}"
+    headers = {"Authorization": f"Bearer {homey_cfg.api_key}"}
+
+    owns_client = client is None
+    http = client or httpx.AsyncClient(timeout=10.0)
+    try:
+        resp = await http.get(url, headers=headers)
+        resp.raise_for_status()
+        device = resp.json()
+        cap_obj = (device.get("capabilitiesObj") or {}).get(cap_id)
+        if isinstance(cap_obj, dict) and cap_obj.get("value") is not None:
+            return max(0.0, float(cap_obj["value"]))
+        return None
+    except Exception as exc:
+        logger.warning("Failed to poll live PV power from Homey: %s", exc)
+        return None
+    finally:
+        if owns_client:
+            await http.aclose()

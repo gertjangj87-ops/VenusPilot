@@ -1,0 +1,146 @@
+# ==============================================================================
+# VenusPilot configuratie (kopieer naar config/config.yaml)
+# Waarden uit `.env` (IP's, API keys, DRY_RUN, DB_PATH) overschrijven de defaults.
+# ==============================================================================
+
+location:
+  latitude: 52.10
+  longitude: 5.10
+  timezone: "Europe/Amsterdam"
+
+# PV-installatie (Open-Meteo global_tilted_irradiance)
+# Let op Open-Meteo conventie voor azimuth:
+#   0   = Zuid
+#  -90  = Oost
+#  +90  = West
+# ±180  = Noord
+# Standaard 1 dakvlak; voeg gerust een 2e item toe voor bijv. een Oost/West-opstelling.
+pv_planes:
+  - name: "hoofddak"
+    kwp: 4.0
+    tilt: 35.0
+    azimuth: 0.0
+
+battery:
+  # Duidelijk onderscheid tussen nominale celcapaciteit (nameplate) en bruikbare
+  # AC-ontlaadbare capaciteit bij 800 W over het bereik min_soc_pct..max_soc_pct.
+  # De planner modelleert accustatus direct in 0..usable_capacity_kwh (geen dubbele DoD).
+  nominal_capacity_kwh: 5.12
+  usable_capacity_kwh: 4.70
+  min_soc_pct: 12.0
+  max_soc_pct: 100.0
+  # Aparte vermogenslimieten voor laden en ontladen (in Watts, stappen van 50 W)
+  max_charge_w: 800
+  max_discharge_w: 800
+  # Batterij-afschrijving per ONTLADEN kWh (€/kWh)
+  degradation_eur_per_kwh: 0.06
+  power_step_w: 50
+
+# Zonneplan 2027 tariefformule (direct 2027, zonder saldering):
+#   Inkoop (all-in) = (1 + vat_rate) * epex_bare + buy_markup_eur_kwh + energy_tax_eur_kwh
+#                   = 1.21 * epex_bare + 0.1265
+#   Teruglevering   = epex_bare + sell_bonus_eur_kwh  (zonder btw, zonder EB, ook negatief!)
+tariff:
+  vat_rate: 0.21
+  buy_markup_eur_kwh: 0.0200    # Inkoopvergoeding (incl. btw)
+  energy_tax_eur_kwh: 0.1065    # Energiebelasting (incl. btw)
+  sell_bonus_eur_kwh: 0.0200    # Terugleververgoeding bovenop kale EPEX
+
+planner:
+  horizon_quarters: 144         # Max 36 uur (144 kwartieren)
+  mode_threshold_kwh: 0.025     # Min. 25 Wh in 15 min (~100 W gem.) voor LADEN/ONTLADEN
+  tie_breaker_eur_per_kwh: 0.001
+  # Debounce bij EV stoppen (`charging: false`): 30-60s voorkomt klapperen;
+  # bij `charging: true` schakelt EV-PAUZE altijd direct (<1s).
+  ev_release_debounce_s: 45
+  allow_grid_export_arbitrage: false
+
+calibration:
+  base_load_default_w: 400.0
+  base_load_min_w: 200.0
+  base_load_max_w: 700.0
+  base_load_window_days: 7
+
+  pv_factor_default: 0.85
+  pv_factor_alpha: 0.10
+  pv_factor_min: 0.50
+  pv_factor_max: 1.30
+  pv_factor_min_pred_kwh: 1.0
+
+  rte_default: 0.80
+  rte_alpha: 0.05
+  rte_min: 0.74
+  rte_max: 0.86
+  rte_min_charged_kwh: 15.0
+  rte_min_days: 7
+
+modbus:
+  host: "192.168.1.50"
+  port: 502
+  unit_id: 1
+  timeout_s: 5.0
+  poll_interval_s: 30
+  dry_run: true                 # Shadow Mode standaard AAN
+  # "max_discharge_zero": Zelfconsumptie (43000=1) met 44003=0 (vangt PV-overschot op!)
+  # "force_standby": Fallback via Force Mode 42010=0 als jouw firmware 44003=0 negeert
+  neutral_strategy: "max_discharge_zero"
+  # Schrijfvolgorde bij LADEN (verifieer met `venuspilot-cli probe-modbus`):
+  # true  -> 42020 (W), 42011 (TARGET_SOC), 42000=0x55AA, 42010=1 (Force Charge laatst)
+  # false -> 42020 (W), 42011 (TARGET_SOC), 42010=1, 42000=0x55AA
+  enable_rs485_before_force_mode: true
+  ac_power_invert_sign: false
+  readback_delay_s: 3.0
+  readback_retries: 3
+  outage_alert_after_s: 180
+  soc_glitch_max_jump_pct: 15.0
+  soc_glitch_confirm_reads: 3
+  # Periodieke 100% LFP-celbalancering
+  balance_soft_days: 7
+  balance_hard_days: 14
+  balance_taper_w: 50
+  balance_taper_minutes: 10
+  balance_timeout_minutes: 120
+
+p1_bridge:
+  dongle_ws_url: "ws://192.168.1.60/ws"
+  listen_host: "0.0.0.0"        # Binnen de container verplicht 0.0.0.0
+  listen_port: 8081
+  stale_after_s: 15.0
+  venuspilot_p1_url: "http://p1-bridge:8081/api/p1"
+  p1_stale_alert_after_s: 60.0
+
+homey:
+  base_url: "http://192.168.1.10"
+  api_key: ""                   # Vul in via HOMEY_API_KEY in .env
+  avd_device_id: ""             # Vul in via HOMEY_AVD_DEVICE_ID in .env
+  push_interval_s: 60
+  alert_webhook_event: "venuspilot_alert"
+  alert_cooldown_s: 1800
+  # Capability-ID's op jouw Homey Advanced Virtual Device (Device Capabilities app)
+  avd_capabilities:
+    soc: "measure_battery"
+    power: "measure_power"
+    mode: "string_mode"
+    base_load: "number_base_load"
+    pv_factor: "number_pv_factor"
+    rte: "number_rte"
+    savings_today: "number_savings_today"
+  # Optioneel: Homey Insights & live PV-omvormer uitlezen via Homey Local API
+  insights:
+    # Voorbeeld URI: "homey:device:<uuid>", ID: "measure_power"
+    grid_power_uri: ""
+    grid_power_id: ""
+    pv_power_uri: ""
+    pv_power_id: ""
+    # Optioneel: live PV-opwek (W) meepollen uit je Homey PV-omvormer device
+    pv_live_device_id: ""
+    pv_live_capability: "measure_power"
+
+api:
+  host: "0.0.0.0"
+  port: 8080
+  webhook_secret: ""
+
+storage:
+  db_path: "/data/venuspilot.db"
+  retention_days: 90

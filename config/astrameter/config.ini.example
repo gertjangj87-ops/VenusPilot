@@ -1,0 +1,19 @@
+# ==============================================================================
+# AstraMeter configuratie (kopieer naar config/astrameter/config.ini)
+# AstraMeter draait op network_mode: host en leest elke seconde het gesaldeerde
+# netto P1-vermogen (1-0:1.7.0 - 1-0:2.7.0) uit de p1-bridge op 127.0.0.1:8081.
+#
+# Tip: controleer de exacte sectie-/sleutelnamen zo nodig even met de officiële
+# AstraMeter Config Generator (https://tomquist.github.io/AstraMeter/) of via
+# de AstraMeter web-UI op http://<proxmox-ip>:52500.
+# ==============================================================================
+
+[GENERAL]
+# Emuleer Marstek CT002 (aanbevolen voor Venus E 3.0) of shellypro3em
+DEVICE_TYPE = ct002
+POLL_INTERVAL = 1
+THROTTLE_INTERVAL = 0
+
+[JSON_HTTP]
+URL = http://127.0.0.1:8081/api/p1
+JSON_PATHS = $.power_w
