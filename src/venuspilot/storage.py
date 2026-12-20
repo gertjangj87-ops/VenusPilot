@@ -884,7 +884,10 @@ class Storage:
         ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         ts_iso = _iso(ts_now)
         dedup_cutoff = _iso(ts_now - timedelta(seconds=max(0.0, float(dedup_window_s))))
-        norm_level = level.upper()
+        raw_level = level.upper()
+        norm_level = {"WARN": "WARNING", "FATAL": "CRITICAL"}.get(raw_level, raw_level)
+        if norm_level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+            norm_level = "INFO"
 
         with self._lock:
             if self._closed:
@@ -940,35 +943,68 @@ class Storage:
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         """Query persisted `event_log` rows sorted newest first (`last_seen_utc DESC`)."""
-        level_ranks = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40, "CRITICAL": 50}
+        level_ranks = {
+            "DEBUG": 10,
+            "INFO": 20,
+            "WARN": 30,
+            "WARNING": 30,
+            "ERROR": 40,
+            "FATAL": 50,
+            "CRITICAL": 50,
+        }
         min_rank = level_ranks.get(min_level.upper(), 30)
-        allowed_levels = [lvl for lvl, rank in level_ranks.items() if rank >= min_rank]
-        placeholders = ",".join("?" for _ in allowed_levels)
-        params: list[Any] = list(allowed_levels)
-
-        where = f"level IN ({placeholders})"
-        if component and component.strip():
-            comp = component.strip().lower()
-            short_comp = comp.removeprefix("venuspilot.")
-            where += " AND (LOWER(component) = ? OR LOWER(component) = ?)"
-            params.extend([comp, short_comp])
-
         capped_limit = max(1, min(int(limit), 500))
-        params.append(capped_limit)
+        comp_clean = component.strip().lower() if component and component.strip() else None
 
         with self._lock:
             if self._closed:
                 return []
-            rows = self._conn.execute(
-                f"""
-                SELECT first_seen_utc, last_seen_utc, count, level, component, event, message, traceback
-                FROM event_log
-                WHERE {where}
-                ORDER BY last_seen_utc DESC, id DESC
-                LIMIT ?
-                """,
-                params,
-            ).fetchall()
+            if comp_clean is not None:
+                short_comp = comp_clean.removeprefix("venuspilot.")
+                rows = self._conn.execute(
+                    """
+                    SELECT first_seen_utc, last_seen_utc, count, level, component, event, message, traceback
+                    FROM event_log
+                    WHERE (
+                        CASE UPPER(level)
+                            WHEN 'DEBUG' THEN 10
+                            WHEN 'INFO' THEN 20
+                            WHEN 'WARN' THEN 30
+                            WHEN 'WARNING' THEN 30
+                            WHEN 'ERROR' THEN 40
+                            WHEN 'FATAL' THEN 50
+                            WHEN 'CRITICAL' THEN 50
+                            ELSE 0
+                        END
+                    ) >= ?
+                      AND (LOWER(component) = ? OR LOWER(component) = ?)
+                    ORDER BY last_seen_utc DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (min_rank, comp_clean, short_comp, capped_limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT first_seen_utc, last_seen_utc, count, level, component, event, message, traceback
+                    FROM event_log
+                    WHERE (
+                        CASE UPPER(level)
+                            WHEN 'DEBUG' THEN 10
+                            WHEN 'INFO' THEN 20
+                            WHEN 'WARN' THEN 30
+                            WHEN 'WARNING' THEN 30
+                            WHEN 'ERROR' THEN 40
+                            WHEN 'FATAL' THEN 50
+                            WHEN 'CRITICAL' THEN 50
+                            ELSE 0
+                        END
+                    ) >= ?
+                    ORDER BY last_seen_utc DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (min_rank, capped_limit),
+                ).fetchall()
 
         return [
             {

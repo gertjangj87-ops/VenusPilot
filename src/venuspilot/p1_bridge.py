@@ -26,6 +26,7 @@ import websockets
 from fastapi import FastAPI, Query
 from fastapi.responses import JSONResponse
 
+from venuspilot import __version__
 from venuspilot.config import P1BridgeConfig, load_settings
 from venuspilot.logging_utils import configure_logging
 from venuspilot.models import P1Reading
@@ -448,9 +449,24 @@ def create_p1_bridge_app(
                 except asyncio.CancelledError:
                     pass
 
-    app = FastAPI(title="VenusPilot P1-Bridge", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(
+        title="VenusPilot P1-Bridge",
+        version=__version__,
+        description=(
+            "Standalone DSMR WebSocket-to-HTTP bridge for AstraMeter and VenusPilot. "
+            "Computes net grid power from total OBIS registers (`1-0:1.7.0 - 1-0:2.7.0`) "
+            "and fails closed with HTTP `503` when telemetry goes stale."
+        ),
+        docs_url="/docs",
+        openapi_url="/openapi.json",
+        lifespan=lifespan,
+    )
 
-    @app.get("/api/p1")
+    @app.get(
+        "/api/p1",
+        summary="Latest net P1 grid power and meter totals",
+        description="Returns the newest CRC16-verified DSMR P1 reading, or HTTP `503` if stale (unless `allow_stale=true`).",
+    )
     async def get_p1(allow_stale: bool = Query(default=False)) -> JSONResponse:
         snap = state.snapshot()
         if snap["stale"] and not allow_stale:
@@ -463,7 +479,11 @@ def create_p1_bridge_app(
             return JSONResponse(status_code=503, content=snap)
         return JSONResponse(status_code=200, content=snap)
 
-    @app.get("/health")
+    @app.get(
+        "/health",
+        summary="P1-Bridge WebSocket reader health check",
+        description="Returns HTTP `200` while the WebSocket consumer task is alive and `503` if it exited.",
+    )
     async def get_health() -> JSONResponse:
         snap = state.snapshot()
         task_alive = not ws_task_holder or not ws_task_holder[0].done()

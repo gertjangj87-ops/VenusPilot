@@ -5,11 +5,15 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import logging
 import sqlite3
+import subprocess
+import sys
 
 from fastapi.testclient import TestClient
+import pytest
 
+from venuspilot import __version__
 from venuspilot.api import create_app
-from venuspilot.config import Settings
+from venuspilot.config import P1BridgeConfig, Settings
 from venuspilot.logging_utils import (
     MAX_TRACEBACK_LINES,
     RING_BUFFER_MAXLEN,
@@ -19,6 +23,8 @@ from venuspilot.logging_utils import (
     detach_ring_buffer_handler,
     sanitize_secrets,
 )
+from venuspilot.p1_bridge import create_p1_bridge_app
+from venuspilot.regret import run_regret_analysis
 from venuspilot.scheduler import VenusPilotEngine
 from venuspilot.storage import Storage
 
@@ -425,3 +431,122 @@ def test_openapi_schema_and_swagger_ui_document_all_routes(tmp_path) -> None:
     finally:
         detach_ring_buffer_handler(engine.log_handler)
         engine.storage.close()
+
+
+def test_secret_masking_handles_json_and_dict_quoted_keys() -> None:
+    """JSON and Python dict payloads with quoted secret keys must still be masked to ***."""
+    raw = (
+        '{"X-API-Key": "json-key-999", "Authorization": "Bearer json-jwt-888", '
+        '"token": "json-tok-777", \'api_key\': \'dict-key-666\', \'WEBHOOK_SECRET\': \'dict-sec-555\'}'
+    )
+    sanitized = sanitize_secrets(raw)
+    for leaked in ("json-key-999", "json-jwt-888", "json-tok-777", "dict-key-666", "dict-sec-555"):
+        assert leaked not in sanitized
+    assert '"X-API-Key": "***"' in sanitized
+    assert '"Authorization": "Bearer ***"' in sanitized
+    assert '"token": "***"' in sanitized
+    assert "'api_key': '***'" in sanitized
+    assert "'WEBHOOK_SECRET': '***'" in sanitized
+
+
+def test_level_aliases_and_static_sql_event_log_filtering(tmp_path) -> None:
+    """WARN/FATAL aliases normalize to WARNING/CRITICAL in both ring buffer and SQLite queries."""
+    storage = Storage(tmp_path / "aliases.db")
+    handler = RingBufferLogHandler(storage=storage)
+    try:
+        warn_rec = logging.LogRecord(
+            name="venuspilot.modbus",
+            level=logging.WARNING,
+            pathname=__file__,
+            lineno=1,
+            msg="Legacy warn alias",
+            args=(),
+            exc_info=None,
+        )
+        warn_rec.levelname = "WARN"
+        fatal_rec = logging.LogRecord(
+            name="venuspilot.scheduler",
+            level=logging.CRITICAL,
+            pathname=__file__,
+            lineno=2,
+            msg="Legacy fatal alias",
+            args=(),
+            exc_info=None,
+        )
+        fatal_rec.levelname = "FATAL"
+
+        handler.emit(warn_rec)
+        handler.emit(fatal_rec)
+
+        mem_items = handler.query(min_level="WARNING", limit=10)
+        assert {item["level"] for item in mem_items} == {"WARNING", "CRITICAL"}
+
+        db_all = storage.get_event_logs(min_level="WARNING", limit=10)
+        assert len(db_all) == 2
+        assert {item["level"] for item in db_all} == {"WARNING", "CRITICAL"}
+
+        db_crit = storage.get_event_logs(min_level="CRITICAL", component="scheduler", limit=10)
+        assert len(db_crit) == 1
+        assert db_crit[0]["level"] == "CRITICAL"
+        assert db_crit[0]["component"] == "scheduler"
+    finally:
+        storage.close()
+
+
+def test_version_consistency_across_api_p1_bridge_and_cli(tmp_path) -> None:
+    """VenusPilot API, P1-Bridge OpenAPI, and CLI --version all report venuspilot.__version__."""
+    settings = Settings()
+    settings.storage.db_path = str(tmp_path / "ver.db")
+    engine = VenusPilotEngine(settings)
+    try:
+        vp_client = TestClient(create_app(engine, manage_lifecycle=False))
+        assert vp_client.get("/openapi.json").json()["info"]["version"] == __version__
+        # Also verify cached /schedule HTML and offloaded /api/status & /api/schedule respond 200
+        assert vp_client.get("/api/status").status_code == 200
+        assert vp_client.get("/api/schedule").status_code == 200
+        assert vp_client.get("/schedule").status_code == 200
+    finally:
+        detach_ring_buffer_handler(engine.log_handler)
+        engine.storage.close()
+
+    p1_app, _ = create_p1_bridge_app(P1BridgeConfig(), start_ws_task=False)
+    p1_client = TestClient(p1_app)
+    p1_schema = p1_client.get("/openapi.json").json()
+    assert p1_schema["info"]["version"] == __version__
+    assert "/api/p1" in p1_schema["paths"]
+    assert "/health" in p1_schema["paths"]
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "venuspilot.cli", "--version"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert __version__ in proc.stdout
+
+
+def test_regret_analysis_rejects_invalid_degradation_override(tmp_path) -> None:
+    """run_regret_analysis rejects negative or non-finite degradation overrides cleanly."""
+    settings = Settings()
+    storage = Storage(tmp_path / "regret_invalid.db")
+    now = datetime(2027, 2, 10, 12, 0, 0, tzinfo=timezone.utc)
+    # Seed 1 complete day (96 quarters) so validation runs after telemetry check
+    day_start = datetime(2027, 2, 9, 0, 0, 0, tzinfo=timezone.utc)
+    for i in range(96):
+        storage.upsert_telemetry_15m(
+            slot_start=day_start + timedelta(minutes=15 * i),
+            price_buy_eur=0.25,
+            price_sell_eur=0.08,
+            grid_avg_w=400.0,
+            pv_actual_w=0.0,
+            pv_forecast_raw_w=0.0,
+            batt_ac_avg_w=0.0,
+            planned_mode="DISCHARGE",
+        )
+    try:
+        with pytest.raises(ValueError, match="finite"):
+            run_regret_analysis(storage, settings, days=2, degradation_override=-0.05, now_utc=now)
+        with pytest.raises(ValueError, match="finite"):
+            run_regret_analysis(storage, settings, days=2, degradation_override=float("nan"), now_utc=now)
+    finally:
+        storage.close()

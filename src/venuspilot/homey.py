@@ -139,7 +139,7 @@ class HomeyClient:
         base = self.cfg.base_url.rstrip("/")
         path = raw_path if raw_path.startswith("/") else f"/{raw_path}"
         if is_legacy_template:
-            url = f"{base}{path.format(event=self.cfg.alert_webhook_event)}"
+            url = f"{base}{path.format(event=quote(self.cfg.alert_webhook_event, safe=''))}"
             params = {"tag": message}
             headers = {"Authorization": f"Bearer {self.cfg.api_key}"}
         else:

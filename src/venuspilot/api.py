@@ -356,6 +356,7 @@ def create_app(
         openapi_tags=_OPENAPI_TAGS,
         lifespan=lifespan,
     )
+    schedule_html = (_STATIC_DIR / "schedule.html").read_text(encoding="utf-8")
 
     @app.exception_handler(RequestValidationError)
     async def _validation_exception_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -413,7 +414,7 @@ def create_app(
         response_model=StatusResponse,
     )
     async def api_status() -> dict[str, Any]:
-        return engine.status_dict()
+        return await asyncio.to_thread(engine.status_dict)
 
     @app.get(
         "/api/schedule",
@@ -426,7 +427,7 @@ def create_app(
         response_model=ScheduleResponse,
     )
     async def api_schedule() -> dict[str, Any]:
-        return engine.schedule_dict()
+        return await asyncio.to_thread(engine.schedule_dict)
 
     @app.get(
         "/api/logs",
@@ -577,7 +578,6 @@ def create_app(
         response_class=HTMLResponse,
     )
     async def schedule_widget() -> HTMLResponse:
-        html_path = _STATIC_DIR / "schedule.html"
-        return HTMLResponse(content=html_path.read_text(encoding="utf-8"))
+        return HTMLResponse(content=schedule_html)
 
     return app

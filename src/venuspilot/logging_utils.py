@@ -13,6 +13,7 @@ Three-layer KISS logging architecture (zero external dependencies):
 from __future__ import annotations
 
 from collections import deque
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import logging
@@ -40,19 +41,24 @@ LEVEL_ORDER: dict[str, int] = {
     "CRITICAL": logging.CRITICAL,
 }
 
-# Patterns that mask common secret headers, tokens, and env-var values.
+_LEVEL_ALIASES: dict[str, str] = {
+    "WARN": "WARNING",
+    "FATAL": "CRITICAL",
+}
+
+# Patterns that mask common secret headers, tokens, JSON/dict keys, and env-var values.
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    # X-API-Key: <val>  or  X-API-Key=<val>
-    (re.compile(r"(?i)(x-api-key\s*[:=]\s*['\"]?)([^\s'\",;}\]&]+)"), r"\1***"),
-    # Authorization: Bearer <val>  or  Bearer <val>
+    # X-API-Key: <val>, X-API-Key=<val>, or JSON/dict {"X-API-Key": "<val>"}
+    (re.compile(r"(?i)(x-api-key['\"]?\s*[:=]\s*['\"]?)([^\s'\",;}\]&]+)"), r"\1***"),
+    # Authorization: Bearer <val>, JSON {"Authorization": "Bearer <val>"}, or Bearer <val>
     (
-        re.compile(r"(?i)((?:authorization\s*[:=]\s*['\"]?)?bearer\s+)([^\s'\",;}\]&]+)"),
+        re.compile(r"(?i)((?:authorization['\"]?\s*[:=]\s*['\"]?)?bearer\s+)([^\s'\",;}\]&]+)"),
         r"\1***",
     ),
-    # token=<val>, WEBHOOK_SECRET=<val>, HOMEY_API_KEY=<val>, api_key=<val>, secret=<val>
+    # token=<val>, WEBHOOK_SECRET=<val>, HOMEY_API_KEY=<val>, api_key=<val>, secret=<val> (incl. JSON/dict keys)
     (
         re.compile(
-            r"(?i)(\b(?:webhook_secret|homey_api_key|api_key|token|secret)\s*[:=]\s*['\"]?)([^\s'\",;}\]&]+)"
+            r"(?i)(\b(?:webhook_secret|homey_api_key|api_key|token|secret)['\"]?\s*[:=]\s*['\"]?)([^\s'\",;}\]&]+)"
         ),
         r"\1***",
     ),
@@ -217,7 +223,8 @@ class RingBufferLogHandler(logging.Handler):
         except Exception:
             raw_message = str(record.msg)
 
-        level_name = record.levelname.upper()
+        raw_level = record.levelname.upper()
+        level_name = _LEVEL_ALIASES.get(raw_level, raw_level)
         if level_name not in LEVEL_ORDER:
             level_name = "INFO"
         component = normalize_component(record.name)
@@ -296,10 +303,9 @@ class RingBufferLogHandler(logging.Handler):
                 )
             except Exception as exc:
                 # Never crash application code due to event-log persistence errors
-                try:
-                    sys.stderr.write(f"VenusPilot event_log persistence error: {exc}\n")
-                except Exception:
-                    pass
+                safe_err = sanitize_secrets(str(exc), extra_secrets=secrets)
+                with suppress(OSError):
+                    sys.stderr.write(f"VenusPilot event_log persistence error: {safe_err}\n")
             finally:
                 self._local.persisting = False
 

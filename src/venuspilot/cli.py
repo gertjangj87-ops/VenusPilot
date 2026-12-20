@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from venuspilot import __version__
 from venuspilot.config import Settings, load_settings
 from venuspilot.fetcher import fetch_epex_prices, fetch_homey_insights_7d, fetch_pv_forecast
 from venuspilot.modbus import (
@@ -409,12 +410,16 @@ def _cmd_regret(*, config_path: str | None, days: int, deg: float | None) -> int
     settings = load_settings(config_path)
     storage = Storage(settings.storage.db_path)
     try:
-        report = run_regret_analysis(
-            storage,
-            settings,
-            days=days,
-            degradation_override=deg,
-        )
+        try:
+            report = run_regret_analysis(
+                storage,
+                settings,
+                days=days,
+                degradation_override=deg,
+            )
+        except ValueError as exc:
+            print(f"Invalid regret option: {exc}")
+            return 2
         print(render_regret_report(report, days=days))
         return 0
     finally:
@@ -423,6 +428,7 @@ def _cmd_regret(*, config_path: str | None, days: int, deg: float | None) -> int
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="venuspilot-cli", description="VenusPilot diagnostics CLI")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--config", default=None, help="Path to config.yaml")
     sub = parser.add_subparsers(dest="command", required=True)
 

@@ -309,11 +309,12 @@ def run_regret_analysis(
     cal = storage.load_calibration(settings.calibration)
     batt = settings.battery
     rte = cal.measured_rte
-    deg = (
-        float(degradation_override)
-        if degradation_override is not None
-        else float(batt.degradation_eur_per_kwh)
-    )
+    if degradation_override is not None:
+        deg = float(degradation_override)
+        if not math.isfinite(deg) or deg < 0.0:
+            raise ValueError("degradation_override must be a finite number >= 0.0")
+    else:
+        deg = float(batt.degradation_eur_per_kwh)
 
     first_soc = next((p.soc_start_pct for p in points if p.soc_start_pct is not None), 50.0)
     start_soc_pct = max(batt.min_soc_pct, min(batt.max_soc_pct, first_soc))
