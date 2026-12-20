@@ -208,16 +208,219 @@ Met de standaardparameters:
 - **Vóór ~13:05 CET (`tomorrow_available = False`):** de prijzen van morgen zijn nog niet bekend. VenusPilot kopieert vandaag nooit als schatting, maar plant over de resterende kwartieren van vandaag. Zowel $`v_{\text{end}}`$ als de piekdetectie blijven daarbij gebaseerd op alle 96 kwartieren van vandaag, zodat de drempels niet gedurende de dag verschuiven.
 - **Vanaf ~13:05 CET (`tomorrow_available = True`):** zodra EnergyZero de 96 kwartierprijzen van morgen publiceert, springt de horizon van ~44 naar ~140 kwartieren. In [scheduler.py](../src/venuspilot/scheduler.py) wordt bij die overgang één compacte `HORIZON-SPRONG SNAPSHOT` gelogd met de stand vlak ervoor (`VOOR`) en direct erna (`NA`), inclusief `v_end`, aantallen blokken en de eerste 8 standen met reden.
 
+### 3.6 Van LP-oplossing naar 4 standen (multi-pass beslislogica)
+
+De continue LP-uitvoer ($`c_{\text{grid}, t}`$, $`c_{\text{pv}, t}`$, $`d_t`$, $`e_{t+1}`$) wordt in vier opeenvolgende stappen omgezet naar concrete standen en Modbus-parameters:
+
+1. **Pass 1 — Basisclassificatie (`mode_threshold_kwh = 0,025 kWh` = `100 W` gem. over 15 min) en balancering:**
+   - **Soft-balance (`balancing_soft`, dag 7–13):** als de horizon te kort is om 100% te halen, worden volledige-dag prijspieken toegevoegd aan `blocked_grid_charge_slots`. Zodra `SoC >= 99%` tijdens `balancing_soft` (zonder PV-overschot `> 100 W` en buiten een piek), houdt Pass 1 `LADEN` over opeenvolgende kwartieren vast totdat `BalanceMonitor` de 10-minuten CV-taper afrondt.
+   - **Hard-balance (`balancing_hard`, dag 14+):** op $`t = 0`$ kiest Pass 1 `NEUTRAAL` wanneer $`t`$ een prijspiek is of `max_charge_w == 0`, en anders `LADEN` op `max_charge_w`. Faalt de ingeperkte hard-balance LP met een solverfout (`hard_balance_lp_failed`), dan forceert Pass 1 tot en met het beoogde eindkwartier (`hard_balance_end_idx`) direct `NEUTRAAL` op pieken (of bij `max_charge_w == 0`) en `LADEN` op overige kwartieren, zodat de accu nooit terugvalt op `ONTLADEN` uit de basis-LP.
+   - **Normale classificatie:**
+     - $`c_{\text{grid}, t} \ge 0{,}025\text{ kWh}`$ → **`LADEN`** (doelvermogen afgerond op stappen van `50 W`, nooit hoger dan `max_charge_w`).
+     - $`d_t \ge 0{,}025\text{ kWh}`$ → **`ONTLADEN`**.
+     - Anders → **`NEUTRAAL`**.
+   - **EV-bescherming (`ev_block_grid_charging`):** bij `ev_charging == True` op $`t = 0`$ wordt elke niet-`LADEN`-stand omgezet naar **`EV-PAUZE`** (*"EV laadt — ontladen gepauzeerd"*). Met de standaard `ev_block_grid_charging: false` mag de accu op goedkope EV-nachten wel meeladen (`LADEN`). Op een 1-fase aansluiting of gedeelde groep zonder dynamische load-balancing zet je `ev_block_grid_charging: true`; dan wordt ook een `LADEN`-slot op $`t = 0`$ geblokkeerd naar **`EV-PAUZE`** (*"EV laadt — laden en ontladen gepauzeerd"*).
+   - **Anti-fragmentatie (`min_charge_block_quarters = 2`):** geïsoleerde 1-kwartier `LADEN`-spikes uit kwartierruis worden onderdrukt naar `NEUTRAAL` (of `EV-PAUZE`) en vastgelegd in `suppressed_laden_slots`, zodat Pass 2 en Pass 2.5 ze niet alsnog omslaan naar `ONTLADEN`. Deze onderdrukking wordt bewust overgeslagen bij:
+     - voortzetting van een lopend `LADEN`-blok (`prev_mode == LADEN` op $`t = 0`$, bij opstarten hersteld uit SQLite `active_mode`),
+     - `balancing_hard`, actieve `balancing_soft`-taper op $`t = 0`$, of een 1-kwartier `balancing_soft` top-up waarmee de accu daadwerkelijk op `>= max_soc_pct - 2%` uitkomt,
+     - een negatieve spotprijs ($`p_{\text{buy}} < p_{\text{floor}}`$).
+     Laadblokken worden nooit samengevoegd over een via forward-fill gedicht EPEX-gat heen.
+2. **Pass 2 — Unmasking van PV-gemaskeerde kwartieren (`net_load_t < 0,025 kWh` én `pv_pred > 0`):**
+   - Wanneer de zon het grootste deel van het dagdeelverbruik $`L_t`$ dekt (`net_load < 100 W`, bijvoorbeeld `PV = 600 W` om 18:00 bij `450 W` verbruik), blijft $`d_t`$ in Pass 1 onder `0,025 kWh` en kiest Pass 1 `NEUTRAAL`, ook als de inkoopprijs hoog is en koken plotseling extra vraag trekt.
+   - Omdat de Marstek in `ONTLADEN` (*Zelfconsumptie* met AstraMeter) eventueel PV-overschot ook automatisch opvangt, bepaalt Pass 2 voor elk dergelijk `NEUTRAAL`-kwartier (met `SoC > min_soc + 0,5%`, niet in `suppressed_laden_slots`, geen `EV-PAUZE` en geen harde balans-piekpauze) de drempelprijs `min_discharge_price`: de laagste `price_buy_eur` van een gepland `ONTLADEN`-kwartier vóór het eerstvolgende `LADEN`-blok of een lege accu (of $`v_{\text{end}} + c_{\text{deg}}`$ als er geen is).
+   - Zodra $`p_{\text{buy}, t} \ge \text{min\_discharge\_price}`$ óf (`SoC >= 95%` én $`p_{\text{buy}, t} > p_{\text{sell}, t} / \text{RTE} + c_{\text{deg}}`$), zet Pass 2 het kwartier om naar **`ONTLADEN`** (*"PV laden + stand-by voor piekvraag"* bij PV-overschot, of *"piekvraag dekken bij zon"* bij een klein tekort).
+3. **Pass 2.5 — Cutoff-hysterese op slot 0 (`mode_hysteresis_eur = 0,015`):**
+   - Voorkomt dat kleine prijsschommelingen rond de economische grens register `44003` elk kwartier tussen `NEUTRAAL` en `ONTLADEN` laten klapperen.
+   - Verzamelt `on_prices` en `ne_prices` over de komende 12 uur, strikt vóór het eerstvolgende `LADEN`-slot of een lege accu (`expected_soc <= min_soc + 0,5%`), en sluit `pv_unmasked_slots`, slots met `c_pv >= 0,025 kWh`, `suppressed_laden_slots` en `EV-PAUZE` uit.
+   - Als `on_prices` of `ne_prices` leeg is, of als `max(ne_prices) >= min(on_prices)` (geïnverteerde grens), wordt hysterese overgeslagen. Anders geldt `cutoff = 0,5 * (min(on_prices) + max(ne_prices))` en blijft `prev_mode` behouden wanneer $`\vert{}p_{\text{buy}, 0} - \text{cutoff}\vert{} < 0{,}015`$. Hysterese overschrijft nooit `EV-PAUZE`, `LADEN`, `suppressed_laden_slots`, `balancing_hard` of `min_soc`.
+4. **Pass 3 — Crash-vangnet `target_soc_pct` (`42011`) en uitleg:**
+   - Voor elk `LADEN`-kwartier wordt de geplande eind-SoC van het aaneengesloten `LADEN`-blok bepaald en als crash-vangnet naar Modbus-register `42011` geschreven.
+   - Register `42011` krijgt alleen `max_soc_pct` (`100%`) wanneer `balancing_hard` actief is, wanneer op $`t = 0`$ een `balancing_soft`-taper draait, of wanneer dat specifieke `LADEN`-blok zelf op `>= max_soc_pct - 2%` eindigt. Voor een los nachtelijk arbitrageblok tijdens `balancing_soft` (terwijl de zon pas de volgende middag de 100% haalt) blijft `42011` begrensd op `ceil(expected_soc_einde_blok)`, zodat een containercrash tijdens dat blok de accu niet onnodig tot 100% vollaadt.
+
+### 3.7 Toestandsmachine van de 4 standen
+
+```mermaid
+stateDiagram-v2
+    [*] --> NEUTRAAL : Start / Hold
+    NEUTRAAL --> LADEN : Goedkoop netladen of 100%-balans (buiten piek)
+    NEUTRAAL --> ONTLADEN : Duur kwartier of PV-unmasking bij piek/volle accu
+    ONTLADEN --> NEUTRAAL : Goedkoper blok, min SoC of harde balans-piekpauze
+    LADEN --> NEUTRAAL : Blok klaar, target SoC bereikt of balans-piekpauze
+    LADEN --> ONTLADEN : Directe overgang naar dure piek
+
+    ONTLADEN --> EV_PAUZE : POST /api/ev charging=true (<1 s)
+    NEUTRAAL --> EV_PAUZE : POST /api/ev charging=true (<1 s)
+    LADEN --> EV_PAUZE : charging=true bij ev_block_grid_charging=true
+    EV_PAUZE --> ONTLADEN : charging=false (+45 s debounce) of 12 u timeout -> duur kwartier
+    EV_PAUZE --> NEUTRAAL : charging=false (+45 s debounce) of 12 u timeout -> hold
+    EV_PAUZE --> LADEN : Goedkoop netlaadblok (bij ev_block_grid_charging=false)
+```
+
 ---
 
-## 4. Operationeel beheer, veiligheid en rapportage
+## 4. Laag 3: Marstek Modbus TCP (`:502`) en veiligheidsmechanismen
 
-- **Modbus TCP (`modbus.py`):** draait met `timeout=2.0`, `retries=0`, `reconnect_delay=0` (zodat `pymodbus` niet stil op de achtergrond herverbindt zonder opnieuw `SO_KEEPALIVE=1`, `TCP_KEEPIDLE=30`, `TCP_KEEPINTVL=10`, `TCP_KEEPCNT=3` in te stellen en de register-cache te legen), per-register write-on-change en een drift circuit breaker (open na 3 mislukte read-backs, 60 min pauze). `POST /api/override` weigert `mode="EV-PAUZE"` en `mode="LADEN"` met `charge_power_w=0` met HTTP `422`.
-- **Interne watchdog & liveness (`scheduler.py`):** `/health` en `_watchdog_loop` bewaken `last_poll_attempt_at` én `last_plan_attempt_at` (beide altijd bijgewerkt in `finally:`), zodat een tijdelijk onbereikbare Marstek of tijdelijke SQLite/LP-fout geen `SIGTERM` crash-loop veroorzaakt, terwijl een echt vastgelopen event loop na 5 min netjes herstart.
-- **SQLite-cache, dagelijkse backup & CLI-rapport (`storage.py`, `cli.py`):**
-  - Verse EPEX-prijzen en PV-forecasts worden eenmalig per fetch in `calibration_state` gecachet (`cached_price_slots_json` / `cached_pv_forecast_json`), zodat container-herstarts tijdens een API-storing op de bewaarde 36-uurshorizon kunnen doorplannen.
-  - Operationele dagtellers (`modbus_writes`, `bms_glitches`, `p1_stale_seconds`) worden per lokale kalenderdag in `daily_counters_json` bijgehouden, bij kwartier-rollover en `stop()` geflusht en om `03:15` vastgelegd in `daily_summary`.
-  - Om `03:20` lokaal maakt VenusPilot op een worker-thread via een aparte `PRAGMA query_only = ON`-connectie een atomaire backup (`.tmp` → `os.replace`) in `/data/backups/venuspilot-YYYY-MM-DD.db` met 7 dagen retentie.
-  - `python -m venuspilot.cli report --days 7` toont per dag en als totaal/gemiddelde de bruto en netto besparing (na `€ 0,06/kWh`), geladen/ontladen kWh, echte Modbus-writes, BMS-glitches, P1-stale-seconden en actuele kalibratiewaarden.
-- **Homey `/schedule`-widget (`static/schedule.html`):** haalt alle gegevens in één request op via `GET /api/schedule` (incl. `dry_run`, `ev_charging`, `override_active`, `circuit_breaker_open`, `load_profile_w` en `days_since_balance`), tekent een vloeiende verwachte SoC-lijn met `document.createElementNS` (nul `innerHTML`) en toont actieve statusbadges zoals `SHADOW MODE`, `EV-PAUZE`, `OVERRIDE` en `Modbus Circuit Breaker OPEN`.
-- **CI (`.github/workflows/ci.yml`):** verifieert bij elke push op `ubuntu-latest` (`linux/amd64`, Python 3.12) de lockfile met `--require-hashes --no-deps`, `compileall`, `ruff check`, `config/config.yaml.example`, Markdown-tabellen, GitHub-veilige MathJax-syntax en `pytest -v`.
+Alle communicatie met de Marstek loopt via één TCP-verbinding op poort `502` (Unit ID `1`) in [modbus.py](../src/venuspilot/modbus.py), geserialiseerd met een `asyncio.Lock`:
+
+- **Client-instellingen (`pymodbus==3.16.3`):** gebruikt consequent `device_id=` (geverifieerd met een signature-contracttest tegen `AsyncModbusTcpClient`), `timeout=2.0 s`, `retries=0` en `reconnect_delay=0`. Door `reconnect_delay=0` herverbindt `pymodbus` niet stil op de achtergrond zonder opnieuw TCP keepalives in te stellen en de registercache te legen.
+- **TCP keepalives en socket-opruiming:** direct na elke `connect()` zet de driver `SO_KEEPALIVE=1`, `TCP_KEEPIDLE=30` (op macOS `TCP_KEEPALIVE`), `TCP_KEEPINTVL=10` en `TCP_KEEPCNT=3` op de socket. Tussen opeenvolgende Modbus-requests zit standaard `inter_request_delay_ms = 50 ms`. Zowel `poll()` als `apply_mode()` sluiten de client bij elke fout of timeout direct met `close()`, zodat de 1-client Marstek nooit op een achtergebleven zombie-socket blijft hangen.
+- **Plausibiliteitscontrole:** polls met `abs(ac_power_w) > 5000` (bijvoorbeeld sentinel `0x8000_0000`) of een batterijspanning buiten `[0, 100] V` worden direct verworpen en tellen mee voor `check_outage()` zodat een vastgelopen omvormer alsnog een storing meldt. Ook bij read-back controleert `apply_mode()` dat `0 <= soc_raw <= 100`; bij een out-of-range waarde (zoals `0xFFFF = 65535`) valt de controle terug op `soc_filter.last_valid_soc` of faalt de read-back direct, zodat een corrupt register nooit onterecht `target_reached=True` geeft.
+
+### 4.1 Hardware-eisen en registermap (Marstek Venus E 3.0)
+
+> [!IMPORTANT]
+> - **Bedraad en firmware:** Modbus TCP werkt op de Marstek Venus E 3.0 alleen via een bedrade UTP-kabel vanaf firmware V144+.
+> - **Firmware-updates:** werk eenmalig bij naar een stabiele V144+-versie en update daarna niet blind; Marstek wijzigt registeradressen soms tussen firmwareversies. Optioneel kan de accu na inrichting in de router van internet worden afgeschermd.
+> - **Byte- en word-order (32-bits registers):** standaard Modbus big-endian bytes, big-endian words (MSW-first): `(reg[0] << 16) | reg[1]`.
+> - **Celtemperatuur (`35010`):** bewust niet uitgelezen; in het 800 W-regime blijft de accu in een normale woonomgeving rond ~30 °C.
+
+#### Leesregisters (elke 30 s gepolld)
+
+| Adres | Type | Schaal | Eenheid | Betekenis |
+| :--- | :--- | :--- | :--- | :--- |
+| `32100` | `uint16` | `× 0,01` | `V` | Batterijspanning |
+| `32101` | `int16` | `× 0,01` | `A` | Batterijstroom (`+` laden / `-` ontladen) |
+| `32102–32103` | `int32` | `× 1` | `W` | Batterij DC-vermogen |
+| `32104` | `uint16` | `× 1` | `%` | Ruwe State of Charge (gaat door `SocGlitchFilter`) |
+| `32200` | `uint16` | `× 0,1` | `V` | AC-netspanning |
+| `32202–32203` | `int32` | `× 1` | `W` | AC-vermogen omvormer (`+` laden / `-` ontladen; inverteerbaar via `ac_power_invert_sign`) |
+| `33000–33001` | `uint32` | `× 0,01` | `kWh` | Cumulatief totaal geladen energie *(verifieer schaal `0.01` vs `0.1` en AC-vs-DC live met `probe-modbus`)* |
+| `33002–33003` | `uint32` | `× 0,01` | `kWh` | Cumulatief totaal ontladen energie *(verifieer live met `probe-modbus` naast `32102` en `32202`)* |
+| `35100` | `uint16` | `1` | code | Interne omvormerstatus |
+
+#### Schrijf- en verificatieregisters
+
+| Adres | Waarden | Functie |
+| :--- | :--- | :--- |
+| `42000` | `21930` (`0x55AA`) = AAN, `21947` (`0x55BB`) = UIT | RS-485 / externe Force Mode schakelaar |
+| `42010` | `0` = Stop, `1` = Force Charge, `2` = Force Discharge | Force Mode opdracht |
+| `42011` | `12..100` (`%`) | Target SoC crash-vangnet bij `LADEN` |
+| `42020` | `0..max_charge_w` (stappen van `50 W`, nooit boven limiet) | Force Charge doelvermogen |
+| `43000` | `0` = Manual, `1` = Zelfconsumptie (Anti-feed), `2` = Trade | Native werkmodus Marstek |
+| `44002` | `0..max_charge_w` (stappen van `50 W`) | Max. laadvermogen in *Zelfconsumptie* |
+| `44003` | `0..max_discharge_w` (`0` blokkeert ontladen) | Max. ontlaadvermogen in *Zelfconsumptie* |
+
+### 4.2 Exacte schrijfvolgordes per stand
+
+Alle vermogens worden afgerond via `BatteryConfig.round_power_w()` in stappen van `50 W`, met een harde bovengrens zodat afronding nooit boven `max_charge_w` of `max_discharge_w` uitkomt.
+
+| Stand | Volledige registervolgorde | Gedrag van Marstek met AstraMeter |
+| :--- | :--- | :--- |
+| **`ONTLADEN`** | 1. `42010 = 0` (Force stop eerst)<br>2. `42000 = 0x55BB` (RS-485 uit)<br>3. `43000 = 1` (Zelfconsumptie)<br>4. `44002 = max_charge_w` (`800`)<br>5. `44003 = max_discharge_w` (`800`) | AstraMeter actief: ontlaadt tot `800 W` bij huisvraag en laadt gratis tot `800 W` bij PV-overschot. |
+| **`NEUTRAAL` / `EV-PAUZE`** *(standaard: `max_discharge_zero`)* | 1. `42010 = 0` (Force stop eerst)<br>2. `42000 = 0x55BB` (RS-485 uit)<br>3. `43000 = 1` (Zelfconsumptie)<br>4. `44002 = max_charge_w` (`800`)<br>5. `44003 = 0` | AstraMeter actief: ontlaadt niet (`0 W`), maar vangt onverwacht PV-overschot nog steeds automatisch op. |
+| **`NEUTRAAL` / `EV-PAUZE`** *(fallback: `force_standby`)* | 1. `42000 = 0x55AA`<br>2. `42010 = 0` | Alleen gebruiken als `probe-modbus --test-neutral` toont dat de firmware `44003 = 0` negeert. In `force_standby` wordt onverwacht PV-overschot in `NEUTRAAL` niet opgevangen. |
+| **`LADEN`** *(standaard: `enable_rs485_before_force_mode: true`)* | 1. `42020 = charge_w` (50 W-stap)<br>2. `42011 = target_soc` (crash-vangnet)<br>3. `42000 = 0x55AA`<br>4. `42010 = 1` (Force Charge als laatste) | Laadt geforceerd uit het net (en PV gaat mee). Stopt zelfstandig bij `target_soc`, ook als VenusPilot uitvalt. *(Verifieer `42000`/`42010`-volgorde live met `probe-modbus --test-charge-order`.)* |
+
+### 4.3 Per-register write-on-change, read-back en drift circuit breaker
+
+```mermaid
+sequenceDiagram
+    participant Sched as Scheduler (15m / EV)
+    participant Drv as MarstekModbusDriver
+    participant Bat as Marstek Venus E 3.0 (:502)
+    participant Hom as Homey Alert
+
+    Sched->>Drv: apply_mode(ModeCommand)
+    alt Alle registers matchen last_verified_registers
+        Drv-->>Sched: Sla write over (per-register write-on-change)
+    else DRY_RUN = true (Shadow Mode)
+        Drv-->>Sched: Logt [SHADOW MODE] gewijzigde registers + reden (0 writes)
+    else Live Modbus write (max 3 pogingen)
+        Drv->>Bat: Lock + schrijf alleen gewijzigde registers in vaste volgorde
+        Note over Drv: Wacht readback_delay_s (3,0 s)
+        Drv->>Bat: Lock + lees 32104, 42000, 42010, 42011, 42020, 43000, 44002, 44003
+        Bat-->>Drv: Actuele registerwaarden + SoC
+        alt Registers kloppen (of LADEN target bereikt met 42010==0)
+            Drv-->>Sched: Update last_verified_registers + reset drift/breaker -> OK
+        else Mismatch
+            Note over Drv: Wis last_verified_registers -> volgende poging schrijft volledige reeks
+            Drv-->>Sched: Na 3 pogingen fout -> Homey alert (bij 3x op rij: circuit breaker OPEN)
+        end
+    end
+```
+
+- **Cold-start seeding en per-register diff (`last_verified_registers`):** de eerste succesvolle `poll()` vult `last_verified_registers`, zodat `42010 = 0` bij opstarten niet onnodig wordt geschreven als hij al `0` is. Na elke geslaagde read-back bewaart de driver de teruggelezen waarden van `42000`, `42010`, `42011`, `42020`, `43000`, `44002` en `44003`. Een wissel tussen `ONTLADEN` en `NEUTRAAL` schrijft daardoor alleen register `44003`. `apply_mode()` slaat alleen over wanneer alle gewenste registerwaarden in `full_writes` exact overeenkomen met `last_verified_registers`.
+- **30s drift-detectie en `_applying_mode`-guard:** elke `poll()` vergelijkt de 7 controleregisters met het laatst opgelegde commando, behalve zolang `_applying_mode` waar is (tijdens de `3,0 s` read-back pauze). Bij een externe wijziging wist de driver de cache en start hij herstel met exponentiële backoff (`30 s → 5 m → 15 m → 60 m`, gemeten via `time.monotonic()`).
+- **EEPROM drift circuit breaker (`_last_attempted`):** faalt read-back 3 keer op rij voor hetzelfde commando, dan opent de circuit breaker en worden herstelwrites 60 minuten geblokkeerd (met één `CRITICAL` Homey-melding) om flash/EEPROM-slijtage te voorkomen. Omdat de reset is gekoppeld aan `_last_attempted` (en niet aan `_last_applied`), blijft de breaker dicht als hetzelfde falende commando een kwartier later opnieuw wordt aangeboden. De breaker en backoff resetten volledig bij: (a) een geslaagde read-back in `apply_mode()`, (b) een ander `ModeCommand`, (c) een weer overeenkomende `poll()`, (d) `POST /api/override` of `force=True`, of (e) één automatische herstelpoging na 60 minuten.
+- **Slimme target-SoC read-back:** zodra de Marstek tijdens `LADEN` de opgegeven `42011 TARGET_SOC` bereikt (of `>= 98%` bij `target == 100%`), zet de firmware zelf `42010` terug naar `0`. Zowel read-back als drift-detectie zien dat als normale voltooiing.
+
+### 4.4 BMS-glitchfilter en 100% LFP-celbalancering
+
+- **BMS-glitchfilter (`SocGlitchFilter`):** incidentele `0%`-uitlezingen of sprongen groter dan `15%` binnen één 30s-poll worden genegeerd en op de laatst geldige SoC vastgehouden, totdat 3 opeenvolgende polls binnen `±2%` van elkaar liggen. De property `is_settled` blijft `False` zolang er na opstarten nog geen bevestigde waarde is vastgelegd, zodat een eerste `0%`-glitch nooit als geldige meting het RTE-anker in gaat.
+- **Periodieke 100%-celbalancering (`BalanceMonitor`, volledig op `time.monotonic()`):**
+  - **Dag 7–13 (soft trigger):** als het normale 36-uurs plan niet vanzelf `99,5%` SoC bereikt, voegt de LP een zachte doelbeperking met slack-variabele $`s \ge 0`$ ($`e_{t^*} + s \ge E_{\text{usable}} - 0{,}01`$, strafkosten $`10{,}0 \cdot s`$) toe. Daardoor blijft de LP altijd oplosbaar (nooit `INFEASIBLE`), ook op een korte horizon vóór 13:05 CET.
+  - **Dag 14+ (hard trigger):** forceert `LADEN` (`42011 = 100%`), maar pauzeert automatisch in `NEUTRAAL` tijdens prijspieken (`price_buy >= P75` én `> daggemiddelde + € 0,005`, berekend over de volledige 96-kwartier kalenderdag). De accu ontlaadt niet, behoudt zijn opgebouwde lading en hervat `LADEN` zodra de piek voorbij is.
+  - **Afrondvoorwaarden (`BalanceMonitor.observe`):** de 10-minuten taper-timer (`SoC >= 99%` én `abs(AC) <= 50 W`) en de cumulatieve 120-minuten veiligheidstimeout (`SoC >= 98%`, opgeslagen in SQLite `balance_high_soc_elapsed_s` bij ≥ 60 s voortgang of afsluiten) lopen uitsluitend in een actieve laadcontext:
+    1. in stand `LADEN`, of
+    2. in `NEUTRAAL` of `ONTLADEN` met reëel PV-overschot (`> 100 W`), of
+    3. wanneer de firmware tijdens `LADEN` zelf `42010` op `0` heeft gezet bij `SoC >= 98%`.
+    Tijdens een piekpauze in `NEUTRAAL` of een incidentele dip naar `97%` blijft de 120m-teller behouden; hij reset pas na 3 opeenvolgende polls `< 97%`. De 10m-tapertimer reset na 2 opeenvolgende polls met `abs(AC) > 80 W` (de tussenband `50–80 W` zet die streak niet terug op 0).
+
+---
+
+## 5. Opslag, zelfkalibratie en rapportage (`storage.py`, `calibration.py`, `cli.py`)
+
+VenusPilot gebruikt **SQLite in WAL-mode** (`journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`, thread-safe via `RLock`, met dagelijkse `PRAGMA wal_checkpoint(TRUNCATE)` om `03:15`) met exact **3 tabellen** en ongeveer 200–300 writes per dag (`telemetry_15m` wordt alleen bij kwartier-rollover en `stop()` geflusht, niet elke 30 s). Alle zware SQLite-bewerkingen in asynchrone taken lopen via `asyncio.to_thread()`.
+
+1. **`telemetry_15m`** (retentie 90 dagen): kwartiergemiddelden van P1 (`grid_avg_w` primair uit DSMR kWh-tellerdelta), werkelijke PV en ruwe PV-forecast (`NULL` wanneer de forecast ontbreekt, nooit `0.0`), Marstek AC-vermogen, start- en eind-SoC, cumulatieve kWh-tellers, EV-vlag, prijzen en modus.
+2. **`calibration_state`**: actuele kalibratiewaarden (`load_profile_w` JSON, `load_profile_calibrated_blocks`, `base_load_w` = `nacht`-blok, `pv_factor`, `measured_rte`), RTE-anker (`rte_anchor_*`), balansstatus (`last_full_balance_at`, `balance_high_soc_elapsed_s`), herstelstatus (`active_mode`, `ev_charging`, `ev_charging_since`, `ev_release_at_utc`), dagmarkers (`last_insights_day`, `last_calibration_day`, `last_backup_day`), offline-caches (`cached_price_slots_json`, `cached_pv_forecast_json`, `last_full_day_buy_prices`, `last_plan_json`) en operationele dagtellers (`daily_counters_json`). Bij het inlezen controleert `load_calibration()` elke waarde met `math.isfinite()` en clampt op de geldige config-grenzen; corrupte ISO-timestamps worden door `_parse_iso()` veilig genegeerd.
+3. **`daily_summary`**: één dagelijkse samenvattingsrij per lokale kalenderdag met `base_load_w` (`nacht`), `pv_factor`, `measured_rte`, `charged_kwh`, `discharged_kwh`, `savings_eur`, `pv_pred_kwh`, `pv_actual_kwh`, `pv_error_kwh`, `mode_switches`, `modbus_uptime_pct`, `balanced_full` (blijft behouden over herstarts via `last_full_balance_at`) en de operationele tellers `modbus_writes`, `bms_glitches` en `p1_stale_seconds`.
+
+### 5.1 De 3 zelfkalibrerende parameters
+
+| Parameter | Start | Clamp | Timing en voorwaarden | Exacte berekening |
+| :--- | :---: | :---: | :--- | :--- |
+| **`load_profile_w`** *(5 dagdelen; `base_load_w` = `nacht`)* | `400/450/450/600/450 W` | Per blok (`[200, 700]` t/m `[200, 1500] W`; ook geclampt bij laden) | Dagelijks om **`03:15`** over de laatste **7 afgeronde lokale kalenderdagen**; per blok-dag **≥ 60% geldige kwartieren** (DST-exact) en **≥ 3 geldige dagen** | Reconstrueert per kwartier excl. EV: $`P_{\text{house}} = P_{\text{grid}} + P_{\text{pv,actual}} - P_{\text{batt,ac}}`$ ($`\ge 50\text{ W}`$, niet afgekapt op `800 W`; `batt_ac_avg_w IS NULL` overgeslagen zodra Modbus bestaat, bij koude start $`\le 2500\text{ W}`$). Ontbreken zowel `pv_actual_w` als `pv_forecast_raw_w`, dan wordt alleen tussen `00:00–05:00` lokaal `0 W` PV aangenomen (daarbuiten fail-closed overgeslagen). Neemt per `(dag, blok)` het rekenkundig daggemiddelde en daarna per blok de **mediaan (P50)**. Fallback bij `< 3` dagen: eerst de eerder gekalibreerde waarde van dat blok, dan gekalibreerde `nacht`, anders `block.default_w`. |
+| **`pv_factor`** *(strikt fysiek)* | `0,85` | `[0,50, 1,30]` | Dagelijks om **`03:15`** over gisteren (max. 1×/dag); **≥ 60% volledige-dag forecastdekking** (DST-exact), **min. 1,0 kWh** ruwe forecast én **≥ 80% dekking** op daglichtkwartieren (`pv_raw > 20 W`) | $`\text{ratio} = \text{clip}(\text{kWh}_{\text{pv,actual,paired}} / \text{kWh}_{\text{pv,raw,paired}},\; 0{,}50,\; 1{,}30)`$, gevolgd door EWMA ($`\alpha = 0{,}10`$): $`\text{pv\_factor}_{\text{nieuw}} = 0{,}10 \cdot \text{ratio} + 0{,}90 \cdot \text{pv\_factor}_{\text{oud}}`$. `pv_error_kwh` in `daily_summary` wordt over dezelfde gepaarde kwartieren berekend. |
+| **`measured_rte`** | `0,80` | `[0,74, 0,86]` | Gecheckt tijdens elke **`30 s` poll**; vereist **schone, bevestigde SoC** (`is_settled` én `soc_raw == soc_filtered`) én **rustige accu** (`ac_power_w is not None` én `abs(AC) <= 50 W`) of direct na 100%-balans; update pas bij **≥ 7 dagen én ≥ 15,0 kWh** geladen | Uit cumulatieve Marstek-tellers (`33000`/`33002`), SoC-gecompenseerd in AC-ontlaadbare kWh: $`\text{RTE}_{\text{window}} = \frac{\Delta E_{\text{dis}} + \Delta E_{\text{soc,ac}}}{\Delta E_{\text{chg}}}`$, EWMA ($`\alpha = 0{,}05`$). `measured_rte` en alle 4 ankersleutels worden in één atomaire transactie opgeslagen. |
+
+- **Teller-reset en sanity check op `measured_rte`:** bij een negatieve tellerdelta ($`\Delta E_{\text{chg}} < 0`$ of $`\Delta E_{\text{dis}} < 0`$, bijvoorbeeld na een firmware-reset) of een venster-RTE buiten `[0,50; 1,00]` wordt alleen het anker gereset zonder `measured_rte` te wijzigen.
+- **Standby-eigenverbruik in stille weken:** het eigenverbruik van de omvormer (`~10–12 W`, circa `1,8 kWh/week`) drukt de gemeten RTE in stille weken iets omlaag; de trage EWMA (`α = 0,05`) en de ondergrens `0,74` dempen dat effect.
+
+### 5.2 Offline-caches, dagelijkse backup en CLI-rapportage
+
+- **Persistente EPEX- en PV-cache:** verse fetches worden eenmalig weggeschreven naar `cached_price_slots_json` en `cached_pv_forecast_json`. Bij een herstart tijdens een externe storing herstelt `_restore_forecast_caches()` de slots vanaf vandaag `00:00` en splitst op het huidige kwartier: oude ochtendgaten kunnen daardoor nooit de actieve avond- of morgenprijzen afkappen.
+- **Operationele dagtellers (`daily_counters_json`):** `modbus_writes`, `bms_glitches` en `p1_stale_seconds` worden per lokale kalenderdag bijgehouden (maximaal 3 dagen), op de main event loop gekopieerd voor thread-safety en alleen bij kwartier-rollover, `03:15` en `stop()` opgeslagen.
+- **Dagelijkse SQLite-backup (`03:20` lokaal):** draait op een worker-thread via een aparte verbinding met `PRAGMA query_only = ON` (zonder de hoofd-`RLock` te blokkeren), schrijft eerst naar `.tmp`, vervangt atomair via `os.replace()` naar `/data/backups/venuspilot-YYYY-MM-DD.db`, ruimt `.tmp` bij fouten op en bewaart standaard de nieuwste 7 backups.
+- **CLI-rapportage en diagnose (`cli.py`):**
+  - `python -m venuspilot.cli report --days 7`: toont per dag en als totaal/gemiddelde de bruto en netto besparing (na `€ 0,06/kWh`), geladen/ontladen kWh, echte Modbus-writes, BMS-glitches, P1-stale-seconden en actuele kalibratie.
+  - `python -m venuspilot.cli probe-modbus`: controleert live de verbinding, schaalfactoren van `33000–33003`, `44003 = 0` (`--test-neutral`) en de `42000`/`42010`-volgorde (`--test-charge-order`).
+  - `python -m venuspilot.cli probe-homey`: read-only check van Bearer token, Insights-log en AVD-device.
+
+---
+
+## 6. Dagelijkse ritmiek, API, Homey-koppeling en faalmodus-matrix
+
+### 6.1 Tijdslijn, API en Homey-koppeling (`scheduler.py`, `homey.py`, `api.py`)
+
+- **Elke 30 s (`poll_once`):**
+  1. Pollt `p1-bridge` (`?allow_stale=true`, valideert `math.isfinite()` op `power_w` en de kWh-tellers) en handelt bij kwartierwissel de rollover en `daily_counters_json`-flush af.
+  2. Pollt Marstek Modbus (`32100–44003`), voert drift-detectie uit en controleert of een handmatige override is verlopen (zodat een verlopen override binnen maximaal 30 s terugkeert naar `AUTO`).
+  3. Werkt `BalanceMonitor` en `measured_rte` bij (met `soc_is_clean = soc_filter.is_settled and soc_raw == soc_filtered`).
+  4. Voert de EV-safetycheck en optionele Homey live PV-poll uit (beide apart verpakt in `try/except`, zodat kwartier-aggregatie in stap 5 nooit wordt overgeslagen).
+- **Elke 60 s (en bij moduswissel):** pusht de 7 velden (`SoC`, `Vermogen`, `Modus`, `Base load` = `nacht`-blok, `PV-factor`, `RTE`, `Besparing vandaag`) via `PUT /api/manager/devices/device/<id>/capability/<cap>` naar het Homey Advanced Virtual Device. Zolang er bij opstarten nog geen eerste Modbus-telemetrie is (`latest_telemetry is None`), wordt de push overgeslagen om geen valse `0%` SoC-dip in Homey Insights te schrijven. Met `homey_power_invert_sign: true` wordt alleen het gepushte AVD-vermogen omgekeerd (`+ ontladen / - laden`). Alerts gaan via `GET <HOMEY_BASE_URL>/webhook?event=<event>&tag=<bericht>` (configureerbaar via `homey_webhook_path`, 30 min monotonische cooldown).
+- **Elk kwartier (`:00/:15/:30/:45 + 3s`):** ververst externe EPEX- en Open-Meteo-data onder `_fetch_lock` **vóórdat** `_plan_lock` wordt opgepakt, zodat een trage externe API `POST /api/ev` niet blokkeert. Daarna draait `build_plan()` via `asyncio.to_thread()`, past Modbus per-register write-on-change toe en verstuurt eventuele Homey-pushes en alerts pas ná het vrijgeven van `_plan_lock`.
+- **Inkomende endpoints (`POST /api/ev` en `POST /api/override`):**
+  - Authenticatie loopt uitsluitend via header `X-API-Key` met `hmac.compare_digest` op UTF-8 bytes (geen crash op non-ASCII headers; geen `?token=` in URL's en `uvicorn` met `access_log=False`). Payloads weigeren `NaN`/`Infinity` (`allow_inf_nan=False`), en raw-bytes in validatiefouten worden veilig gesanitiseerd naar HTTP `422`. Bij een lege `WEBHOOK_SECRET` logt Shadow Mode een `WARNING`; in live mode (`DRY_RUN=false`) zijn beide endpoints fail-closed (`HTTP 503`).
+  - `POST /api/ev`: `charging: true` schakelt direct (`< 1 s`) naar `EV-PAUZE` en slaat `ev_charging_since` op; `charging: false` slaat `ev_release_at_utc` op en laat na `45 s` los. Met `ev_device_id` geconfigureerd pollt VenusPilot de laadpaal ook in rust (`180 s`, om gemiste starts op te vangen) en tijdens `EV-PAUZE` (`600 s`, overgeslagen zodra de release-debounce al loopt); bovendien heft `ev_max_pause_hours: 12` een vastgelopen pauze altijd op met een alert.
+  - `POST /api/override`: accepteert `AUTO`, `LADEN`, `NEUTRAAL` en `ONTLADEN`, reset de Modbus drift circuit breaker en weigert `mode="EV-PAUZE"` en `mode="LADEN"` met `charge_power_w=0` met HTTP `422`. Bij actieve EV-laadsessie én `ev_block_grid_charging=true` wordt `LADEN` geweigerd met HTTP `409 Conflict` (tenzij `force: true`). Verlopen overrides worden direct verborgen in `/api/status` en `/api/schedule` en binnen 30 s opgeruimd in `poll_once()`.
+- **24/7 liveness (`/health` en interne watchdog):** elke achtergrondtaak heeft een `try/except`-lus en een `done_callback` die bij een onverwachte exit `SIGTERM` stuurt. Omdat Docker `restart: unless-stopped` een `unhealthy` container niet zelf herstart, bewaakt `_watchdog_loop` elke 30 s de monotonische `last_poll_attempt_at` (`< 120 s`) en `last_plan_attempt_at` (`< 25 min`). Beide timestamps worden in `finally:` bijgewerkt, zodat een tijdelijk uitgeschakelde Marstek of falende LP geen crash-loop geeft. Blijft een **vastgelopen achtergrondtaak** na de opstartperiode van 120 s langer dan 5 minuten hangen, dan stuurt de watchdog zelf `SIGTERM` voor een schone herstart door Docker.
+- **Homey Dashboard widget (`/schedule`):** lichte HTML/SVG-pagina zonder externe CDN's. Haalt alle gegevens in één aanroep op via `GET /api/schedule` (met HTTP-statuscontrole, inclusief `dry_run`, `ev_charging`, `override_active`, `circuit_breaker_open`, `load_profile_w` en `days_since_balance`), tekent de prijsbalken en een vloeiende verwachte SoC-lijn (`preserveAspectRatio="xMidYMid meet"`) uitsluitend met `createElement`/`createElementNS`/`textContent` (nul `innerHTML`) en toont actieve statusbadges. De iframe werkt lokaal op LAN of via Tailscale/VPN (let bij `https://` Homey op *mixed content*).
+- **Nachtelijk onderhoud (`_daily_maintenance_loop`, lokale tijd):**
+  - **`03:10`:** 7-dagen Homey Insights sync (`last_insights_day` wordt pas na een geslaagde sync vastgelegd).
+  - **`03:15`:** kalibratie van `load_profile_w` en `pv_factor`, opslaan van `daily_summary`, opschonen van `telemetry_15m > 90 d` en `PRAGMA wal_checkpoint(TRUNCATE)` (`last_calibration_day` wordt vooraf vastgelegd tegen dubbele `pv_factor` EWMA).
+  - **`03:20`:** atomaire SQLite-backup (`last_backup_day` wordt pas na een geslaagde backup vastgelegd).
+- **CI (`.github/workflows/ci.yml`):** draait op `ubuntu-latest` (`linux/amd64`, Python 3.12) met `permissions: contents: read`. Verifieert `pip install --require-hashes --no-deps -r requirements.lock` + `pip check`, installeert dev-tools met constraints uit de lockfile (`/tmp/constraints.txt`), controleert `compileall`, `ruff check`, `config/config.yaml.example`, Markdown-tabellen, GitHub-veilige MathJax-syntax en `pytest -v`.
+
+### 6.2 Faalmodus-matrix
+
+| Storing | Direct gedrag van het systeem | Melding en herstel |
+| :--- | :--- | :--- |
+| **VenusPilot-container crasht tijdens `LADEN`** | Marstek laadt door tot maximaal `42011 TARGET_SOC` (blok-eind SoC of 100% bij balans) en stopt dan zelf (`42010 -> 0`). | Docker herstart `venuspilot` (`restart: unless-stopped`); `active_mode`, `balance_high_soc_elapsed_s` en EPEX/PV-caches worden uit SQLite hersteld. |
+| **Stille hang / deadlock van een achtergrondtaak** | `/health` geeft HTTP `503`; na `> 5 min` op `last_poll_attempt_at` of `last_plan_attempt_at` stuurt de interne watchdog `SIGTERM`. | Schone proces-exit met SQLite-flush zodat Docker `restart: unless-stopped` de container herstart. |
+| **Homey Energy Dongle offline of corrupte DSMR-frames** | `p1-bridge` weigert non-ASCII bytes (`>= 0x80`), lege of corrupte checksums (`allow_empty_crc=False`) en spikes `> 30 kW`; na `15 s` (monotonic) volgt HTTP `503` (of `0 W` bij `stale_http_mode=zero`) + reconnect backoff (`1–30 s`). | Na `60 s` stuurt VenusPilot een Homey-alert en herstelmelding; `QuarterAccumulator` verwerpt post-outage meterstanden (`> 90 s` van kwartiereinde). |
+| **Marstek Modbus TCP (`:502`) onbereikbaar of registerfout** | Socket sluit direct bij fout/timeout (`timeout=2s, retries=0, reconnect_delay=0`, TCP keepalive). Bij 3× mislukte read-back op hetzelfde commando opent de drift circuit breaker (60 min pauze, `_last_attempted` voorkomt reset-lus). | `modbus_outage` alert na `180 s` (ook bij aanhoudende sentinelwaarden; geen watchdog-restart zolang de poll-lus loopt); `CRITICAL` alert bij open breaker; automatische herstelpoging na 60 min of bij nieuwe modus/override. |
+| **EnergyZero API onbereikbaar, `NaN` of tijdgat** | Losse `NaN`/`null`-items worden overgeslagen; 1–2q gaten worden forward-filled, grote gaten getrunceerd; bij opstarten op gecachte prijzen kapt een oud ochtendgat actieve avond-/morgenprijzen niet af. | Legacy-endpoint fallback, SQLite-cache en `last_full_day_buy_prices`; elk uur (en elk kwartier na 13:05 CET) wordt opnieuw geprobeerd. |
+| **EPEX-cache leeg (> 36 u) of `linprog`-fout** | Harde fallback naar **`ONTLADEN`** (normale zelfconsumptie) zonder crash of vastzittende oude stand. | Logt `ERROR`/`WARNING` en stuurt één Homey-alert (`epex_cache_empty` of `planner_error`, 30 min monotonische cooldown). |
+| **Homey Pro herstart of onbereikbaar** | `p1-bridge`, `astrameter` en `venuspilot` draaien zelfstandig door op Proxmox; Homey-fouten in `poll_once()` verstoren de kwartier-aggregatie niet. | Optionele Homey EV-polling (`180 s` in rust / `600 s` actief) vangt gemiste EV-starts en -stops op, met 12 u harde `EV-PAUZE`-timeout als vangnet. |
+| **BMS meldt `0%` SoC of sentinelwaarden (`65535`, `-2^31 W`)** | `SocGlitchFilter` houdt laatst geldige SoC vast tot 3 polls binnen `±2%` (`is_settled` voorkomt valse start-`0%` in RTE); `poll()` weigert `abs(ac_w) > 5000` / `batt_v` buiten `[0, 100] V`; read-back weigert `soc_raw` buiten `[0, 100]`. | Geen foutieve `LADEN`-trigger, geen valse `target_reached`, geen corrupt RTE-anker en geen `0%`-dip bij opstarten in Homey Insights. |
