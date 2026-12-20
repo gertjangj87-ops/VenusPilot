@@ -1797,7 +1797,7 @@ class VenusPilotEngine:
             return False
 
         stalled_s = ts_mono - self._unhealthy_since_mono
-        if stalled_s >= self._watchdog_restart_after_s:
+        if stalled_s + 1e-9 >= self._watchdog_restart_after_s:
             logger.critical(
                 "Internal watchdog: VenusPilot remained unhealthy for %.0fs (>= %.0fs; %s); "
                 "sending SIGTERM for clean Docker restart",

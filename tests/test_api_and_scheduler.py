@@ -636,7 +636,8 @@ async def test_watchdog_sigterm_on_stall_ignores_offline_marstek_and_minimizes_s
         assert engine.check_watchdog_stall(now_mono=engine._last_poll_attempt_mono + 10.0) is False
 
         # 2. Genuine loop stall (>120s without poll attempt) persisting >= 300s -> sends SIGTERM!
-        t_stall_start = engine._last_poll_attempt_mono + 130.0
+        # Use an exact integer monotonic anchor so `(t + 300.0) - t` never hits IEEE-754 ULP truncation on fresh VMs.
+        t_stall_start = float(int(engine._last_poll_attempt_mono) + 131)
         assert engine.check_watchdog_stall(now_mono=t_stall_start) is False
         assert engine.check_watchdog_stall(now_mono=t_stall_start + 299.0) is False
         assert signals_sent == []
