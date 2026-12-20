@@ -6,6 +6,9 @@ VenusPilot is een lokale regelaar voor de Marstek Venus E 3.0 thuisbatterij, geb
 
 Het idee is simpel: de batterij vullen met eigen zonnestroom of goedkope netstroom, en die energie gebruiken wanneer stroom het duurst is. Voor een paar cent verschil blijft hij gewoon stil staan, zodat je de accu niet onnodig verslijt.
 
+> [!NOTE]
+> **Focus op Nederland:** VenusPilot is specifiek ontwikkeld en gekalibreerd voor **Nederland** (Nederlandse 2027 dynamische tarieven zonder saldering, Nederlandse 15-minuten EPEX SPOT via EnergyZero, DSMR P1-slimme meters, Nederlandse 800 W stekkerregels, `Europe/Amsterdam` en Nederlandse verbruiks-/PV-cijfers). Energiebelasting, btw, terugleververgoedingen, nettarieven (zoals het Belgische capaciteitstarief of Duitse EEG-regels), stekkerregels en stroommarkt-biedzones verschillen sterk per land — **alle kosten-, besparings-, terugverdientijd- en optimalisatie-uitkomsten kunnen buiten Nederland dus aanzienlijk afwijken** en vereisen aanpassing van `config.yaml` (en mogelijk de prijs-/meterbron).
+
 ## Hoe het werkt
 
 ### Twee snelheden
@@ -74,7 +77,7 @@ VenusPilot serveert zijn lokale LAN-API op poort `8080` met interactieve OpenAPI
 
 - **[Praktische installatie- en configuratiehandleiding (NL)](installation_and_configuration.md):** uitgebreide stap-voor-stap gids voor Marstek, Homey Energy Dongle, Proxmox/Docker, `.env`, `config.yaml`, AstraMeter, Homey AVD & Flows, Shadow Mode checklist, live gaan, backups en probleemoplossing.
 - **[Technische documentatie (NL)](architecture_and_control.md):** diepgaande uitleg over de drie lagen, DSMR/CRC16, tariefformule, LP-wiskunde, PV-unmasking, Modbus TCP registermap en schrijfvolgordes, watchdogs, celbalancering, kalibratie en faalmodus-matrix.
-- **[30-daags simulatieverslag (EN)](../simulation_report.md):** resultaten over 7 scenario's (Winter, Summer, Spring+EV, Flat, Extreme, Hard-balance en Summer+AC; 20.160 kwartieren), na te draaien met `python scripts/simulate.py`.
+- **[Uitgebreid simulatieverslag & parameterstudie (EN)](../simulation_report.md):** gekalibreerde Nederlandse simulatie over 57 scenario's (~428.500 kwartieren) met 1/2/4-persoonshuishoudens, 1–3 accu's (800 W en onbegrensd), met/zonder PV, 21 gevoeligheidsanalyses en 6 SVG-grafieken, na te draaien met `python scripts/simulate.py`.
 - **[Git-werkwijze & releaseproces (EN)](../git_workflow.md):** lichtgewicht `main` / `develop` branch-model, Release Candidate (`v0.1.0-rc.x`) naar `v1.0.0`, Proxmox-deployment op tags en rollback.
 - **[Engelstalige hoofddocumentatie](../../README.md):** [Installation & Configuration](../installation_and_configuration.md) · [Architecture & Control](../architecture_and_control.md).
 

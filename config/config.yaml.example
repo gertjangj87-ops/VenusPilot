@@ -1,6 +1,13 @@
 # ==============================================================================
 # VenusPilot configuration (copy to config/config.yaml)
 # Values from `.env` (IPs, API keys, DRY_RUN, DB_PATH) override these defaults.
+#
+# GEOGRAPHIC SCOPE — NETHERLANDS:
+# Defaults target the Netherlands (2027 post-net-metering dynamic tariffs,
+# EnergyZero NL 15m EPEX SPOT, DSMR P1 smart meter, Europe/Amsterdam).
+# Outside the Netherlands, electricity taxes, VAT, export rules, capacity/peak
+# tariffs, and bidding-zone prices differ — adjust `location`, `tariff`,
+# `battery` limits, and verify EPEX/meter compatibility for your country.
 # ==============================================================================
 
 location:
@@ -38,11 +45,13 @@ battery:
   degradation_eur_per_kwh: 0.06
   power_step_w: 50
 
-# Zonneplan 2027 dynamic tariff formula (no net metering):
+# Dutch 2027 dynamic tariff formula — Zonneplan example (Netherlands, no net metering):
 #   Buy (all-in) = (1 + vat_rate) * epex_bare + buy_markup_eur_kwh + energy_tax_eur_kwh
 #                = 1.21 * epex_bare + 0.1265
 #   Export       = epex_bare + sell_bonus_eur_kwh  (no VAT, no energy tax, allows negative)
-# Verify your utility's final 2027 energy tax and markup rates in early January 2027.
+# Verify your Dutch utility's final 2027 energy tax and markup rates in early January 2027.
+# NOTE (non-NL users): Tax/VAT rules, feed-in tariffs, and grid capacity charges differ per
+# country; costs, savings, and optimal dispatch behavior will differ outside the Netherlands.
 tariff:
   vat_rate: 0.21
   buy_markup_eur_kwh: 0.0200    # Purchasing fee (incl. VAT)

@@ -4,6 +4,9 @@
 
 VenusPilot is een lokale regelaar voor de Marstek Venus E 3.0 thuisbatterij. Het uitgangspunt is simpel: de batterij vullen met eigen zonnestroom of goedkope netstroom, en die energie pas gebruiken wanneer stroom het duurst is. Voor een paar cent verschil blijft de accu stil staan, zodat hij niet onnodig slijt.
 
+> [!NOTE]
+> **Focus op Nederland:** VenusPilot is specifiek ontwikkeld voor **Nederland** (Nederlandse 2027-tarieven zonder saldering, Nederlandse EPEX SPOT via EnergyZero, DSMR P1-slimme meters en vaste netbeheerkosten zonder piek-/capaciteitstarief). In andere landen — met afwijkende energiebelasting, btw, terugleverregels, capaciteitstarieven (zoals in België), vaste EEG-vergoedingen (Duitsland) of andere biedzones — **kunnen kosten, opbrengsten en de optimale sturing wezenlijk afwijken**.
+
 ## In het kort
 
 De aansturing werkt op twee snelheden. Elke seconde wordt het netto verbruik van de slimme meter uitgelezen, zodat de batterij binnen ongeveer een seconde kan bijregelen als je een apparaat aanzet of als er een wolk voor de zon trekt. Elk kwartier kijkt de planner tot 36 uur vooruit met echte kwartierprijzen (inclusief die van morgen zodra ze rond 13:05 bekend zijn) en een lokale zonvoorspelling.
@@ -120,8 +123,9 @@ p_{\text{buy}}(t) = (1 + \text{BTW}) \cdot p_{\text{spot}}(t) + c_{\text{inkoop}
 p_{\text{sell}}(t) = p_{\text{spot}}(t) + c_{\text{bonus}} = p_{\text{spot}}(t) + 0{,}0200
 ```
 
-- `0,0200` (inkoopvergoeding) en `0,1065` (energiebelasting) zijn al inclusief btw. De factor `1,21` gaat dus alleen over de kale EPEX-prijs. *(Controleer begin januari 2027 de definitieve energiebelasting en inkoopvergoeding van je leverancier in `config.yaml`.)*
+- `0,0200` (inkoopvergoeding) en `0,1065` (energiebelasting) zijn al inclusief btw. De factor `1,21` gaat dus alleen over de kale EPEX-prijs. *(Controleer begin januari 2027 de definitieve energiebelasting en inkoopvergoeding van je Nederlandse leverancier in `config.yaml`.)*
 - Op $`p_{\text{sell}}`$ zit geen `max(0, ...)`-clamp. Zakt de kale EPEX-prijs onder `-€ 0,02/kWh` (bijvoorbeeld `-€ 0,10/kWh`, dus $`p_{\text{sell}} = -€\ 0{,}08/\text{kWh}`$), dan ziet de planner dat terugleveren geld kost en geeft hij voorrang aan het opslaan van zonoverschot.
+- **Nederlandse tariefstructuur:** Deze kWh-formule gaat uit van afschaffing van saldering en geen vermogens-/capaciteitstarief. In landen met andere belastingstructuren, tijdafhankelijke nettarieven, capaciteitstarieven of een andere EPEX-biedzone moeten `config.yaml` en mogelijk de LP-doelfunctie of prijsbron worden aangepast.
 
 ### 3.3 Accucapaciteitsmodel (geen dubbele DoD)
 

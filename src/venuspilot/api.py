@@ -27,7 +27,8 @@ _ALLOWED_OVERRIDE_MODES = frozenset({"AUTO", "CHARGE", "HOLD", "DISCHARGE"})
 
 _API_DESCRIPTION = (
     "Local LAN HTTP API for **VenusPilot**, the 15-minute EPEX & PV strategic controller "
-    "for the Marstek Venus E 3.0 home battery.\n\n"
+    "for the Marstek Venus E 3.0 home battery (focused on the Netherlands: Dutch 2027 dynamic tariffs, "
+    "EPEX SPOT NL, and DSMR P1 smart meters; costs and optimization behavior may differ in other countries).\n\n"
     "### Security & Local Operation\n"
     "- All services run strictly on your local network (LAN / Tailscale).\n"
     "- Protected endpoints (`POST /api/ev`, `POST /api/override`, `GET /api/logs`) authenticate "

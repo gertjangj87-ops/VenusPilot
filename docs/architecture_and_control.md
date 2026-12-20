@@ -4,6 +4,9 @@
 
 VenusPilot is a local strategic controller for the Marstek Venus E 3.0 home battery. Its premise is simple: fill the battery with surplus solar power or cheap grid electricity, and discharge that energy only when grid electricity is most expensive. For marginal spreads of a few cents, the battery stays idle to avoid unnecessary cycle wear.
 
+> [!NOTE]
+> **Geographic focus — Netherlands:** VenusPilot is developed specifically for the **Netherlands** (Dutch 2027 post-net-metering tariffs, Dutch EPEX SPOT via EnergyZero, DSMR P1 smart meters, and flat kWh-based grid tariffs without peak demand charges). In other countries — where tax/VAT rules, export tariffs, capacity charges (e.g., Belgian *capaciteitstarief*), fixed feed-in regimes (e.g., German EEG), bidding-zone prices, or plug-in power regulations differ — **costs, savings, and optimal dispatch behavior may differ substantially**.
+
 ## Executive Summary
 
 Control runs at two distinct speeds. Every second, net grid power from the smart meter is read and exposed as a virtual meter so the battery balances household fluctuations and passing clouds in roughly one second. Every 15 minutes, the strategic planner looks up to 36 hours ahead using real quarter-hour EPEX prices (including tomorrow's prices once published around 13:05 CET) and a local solar irradiance forecast.
@@ -120,8 +123,9 @@ p_{\text{buy}}(t) = (1 + \text{VAT}) \cdot p_{\text{spot}}(t) + c_{\text{markup}
 p_{\text{sell}}(t) = p_{\text{spot}}(t) + c_{\text{bonus}} = p_{\text{spot}}(t) + 0.0200
 ```
 
-- `0.0200` (purchasing markup) and `0.1065` (energy tax) already include 21% VAT, so the `1.21` multiplier applies only to bare EPEX spot prices. *(Verify your utility's final 2027 energy tax and markup in early January 2027.)*
+- `0.0200` (purchasing markup) and `0.1065` (energy tax) already include 21% VAT, so the `1.21` multiplier applies only to bare EPEX spot prices. *(Verify your Dutch utility's final 2027 energy tax and markup in early January 2027.)*
 - $`p_{\text{sell}}`$ has NO `max(0, ...)` clamp. Whenever bare EPEX drops below `-€ 0.02/kWh` (e.g., `-€ 0.10/kWh` → $`p_{\text{sell}} = -€\ 0.08/\text{kWh}`$), the LP sees that exporting incurs a fee and prioritizes absorbing solar surplus.
+- **Netherlands-specific tariff structure:** This two-price kWh formula assumes no net metering and no peak capacity/demand tariff. Countries with different tax structures, time-of-use network fees, peak capacity charges, or non-NL EPEX bidding zones will require adapting both `config.yaml` and potentially the LP objective or price fetcher.
 
 ### 3.3 Battery Capacity Model (No Double-Counted DoD)
 
