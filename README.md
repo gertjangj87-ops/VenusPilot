@@ -6,6 +6,9 @@ VenusPilot is a local controller for the Marstek Venus E 3.0 home battery, desig
 
 The goal is straightforward: fill the battery with surplus solar energy or cheap grid electricity, and discharge it when electricity is most expensive. For a few cents of price spread, the battery stays idle so it does not wear unnecessarily.
 
+> [!NOTE]
+> **Geographic focus — Netherlands:** VenusPilot is designed and calibrated specifically for the **Netherlands** (Dutch 2027 post-net-metering dynamic tariffs, Dutch 15-minute EPEX SPOT via EnergyZero, DSMR P1 smart meters, Dutch 800 W plug-in rules, `Europe/Amsterdam`, and Dutch solar/household benchmarks). Electricity taxes, VAT, export/feed-in tariffs, capacity/peak demand charges (e.g., Belgium's *capaciteitstarief* or Germany's EEG rules), grid regulations, and bidding-zone prices differ significantly by country — so **all cost, profit, payback, and optimization outcomes may differ substantially outside the Netherlands** and will require adapting `config.yaml` (and potentially the price/meter data sources).
+
 ## How It Works
 
 ### Two Control Speeds
@@ -74,7 +77,7 @@ VenusPilot serves its local LAN API on port `8080` with interactive OpenAPI docu
 
 - **[Installation & Configuration Guide](docs/installation_and_configuration.md):** comprehensive step-by-step setup for Marstek Venus E 3.0, Homey Energy Dongle, Docker/Proxmox, `.env`, `config.yaml`, AstraMeter, Homey AVD & Flows, Shadow Mode checklist, going live, backups, and troubleshooting.
 - **[Architecture & Control Reference](docs/architecture_and_control.md):** deep technical specification covering the three layers, DSMR/CRC16, 2027 tariff formulas, LP formulation, multi-pass mode mapping & PV unmasking, Modbus TCP register map & write sequences, watchdogs, cell balancing, calibration, and failure modes.
-- **[30-Day Simulation Report](docs/simulation_report.md):** closed-loop simulation across 7 scenarios (Winter, Summer, Spring+EV, Flat, Extreme, Hard-balance, and Summer+AC; 20,160 quarters), reproducible via `python scripts/simulate.py`.
+- **[Comprehensive Simulation Report & Parameter Study](docs/simulation_report.md):** calibrated Dutch closed-loop simulation across 57 scenarios (~428,500 15-min LP solves) comparing 1/2/4-person households, 1–3 batteries (800 W & unrestricted), with/without PV, 21 parameter sensitivities, and 6 SVG charts, reproducible via `python scripts/simulate.py`.
 - **[Git Way of Working & Release Process](docs/git_workflow.md):** lightweight `main` / `develop` branching model, Release Candidate (`v0.1.0-rc.x`) to `v1.0.0` versioning, Proxmox tag deployment & rollback, and CI guidelines.
 - **[Nederlandse documentatie](docs/nl/README.md):** [Installatie & Configuratie (NL)](docs/nl/installation_and_configuration.md) · [Technische documentatie (NL)](docs/nl/architecture_and_control.md).
 

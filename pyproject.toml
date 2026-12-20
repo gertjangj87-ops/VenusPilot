@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "venuspilot"
-version = "0.1.0rc1"
-description = "Headless 15-minute EPEX & PV strategic controller for Marstek Venus E 3.0 with AstraMeter P1-Bridge and Homey integration"
+version = "0.1.0rc2"
+description = "Headless 15-minute EPEX & PV strategic controller for Marstek Venus E 3.0 (focused on the Netherlands) with AstraMeter P1-Bridge and Homey integration"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

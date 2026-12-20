@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 690" width="960" height="690" role="img" aria-label="Parameter Sensitivity Analysis — Impact on Annual Net Savings (€/yr vs. Baseline)">
+  <title>Parameter Sensitivity Analysis — Impact on Annual Net Savings (€/yr vs. Baseline)</title>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
+    .title { font-size: 16px; font-weight: 700; fill: #0f172a; }
+    .subtitle { font-size: 11.5px; fill: #475569; }
+    .panel-title { font-size: 12.5px; font-weight: 700; fill: #0f172a; }
+    .axis-label { font-size: 10.5px; fill: #475569; }
+    .tick { font-size: 10px; fill: #475569; }
+    .val { font-size: 9.5px; font-weight: 600; fill: #0f172a; }
+    .legend { font-size: 10.5px; fill: #0f172a; }
+  </style>
+  <rect x="0.5" y="0.5" width="959" height="689" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="24" y="30" class="title">Parameter Sensitivity Analysis — Impact on Annual Net Savings (€/yr vs. Baseline)</text>
+  <text x="24" y="47" class="subtitle">Reference baseline: 2-Person Home + 4 kWp South PV + 1× 800 W Venus E 3.0 (Net € 101/yr · Gross cash € 155/yr).</text>
+  <rect x="24.0" y="62.0" width="12" height="10" rx="2" fill="#059669"/>
+  <text x="44.0" y="72.0" class="legend">Increases Net Savings vs. Baseline (+€/yr)</text>
+  <rect x="312.4" y="62.0" width="12" height="10" rx="2" fill="#e11d48"/>
+  <text x="332.4" y="72.0" class="legend">Decreases Net Savings vs. Baseline (-€/yr)</text>
+  <line x1="306.0" y1="90" x2="306.0" y2="642" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="306.0" y="658" text-anchor="middle" class="tick">-100 €</text>
+  <line x1="410.3" y1="90" x2="410.3" y2="642" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="410.3" y="658" text-anchor="middle" class="tick">-50 €</text>
+  <line x1="514.7" y1="90" x2="514.7" y2="642" stroke="#64748b" stroke-width="1.5"/>
+  <text x="514.7" y="658" text-anchor="middle" class="tick">+0 €</text>
+  <line x1="619.0" y1="90" x2="619.0" y2="642" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="619.0" y="658" text-anchor="middle" class="tick">+50 €</text>
+  <line x1="723.3" y1="90" x2="723.3" y2="642" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="723.3" y="658" text-anchor="middle" class="tick">+100 €</text>
+  <line x1="827.7" y1="90" x2="827.7" y2="642" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="827.7" y="658" text-anchor="middle" class="tick">+150 €</text>
+  <line x1="932.0" y1="90" x2="932.0" y2="642" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="932.0" y="658" text-anchor="middle" class="tick">+200 €</text>
+  <rect x="20" y="96" width="920" height="26" fill="#f8fafc" opacity="0.7"/>
+  <text x="294.0" y="112.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">4p + Heat Pump (+2.8 MWh/yr, 2× 5 kW)</text>
+  <rect x="514.7" y="101.0" width="256.5" height="16" rx="3" fill="#059669"/>
+  <text x="777.1" y="112.5" class="val" style="fill:#0f172a;">+123 €/yr (net €224)</text>
+  <text x="294.0" y="138.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">Wear cost € 0.00/kWh (calendar-life view)</text>
+  <rect x="514.7" y="127.0" width="127.5" height="16" rx="3" fill="#059669"/>
+  <text x="648.2" y="138.5" class="val" style="fill:#0f172a;">+61 €/yr (net €162)</text>
+  <rect x="20" y="148" width="920" height="26" fill="#f8fafc" opacity="0.7"/>
+  <text x="294.0" y="164.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">4p + Heat Pump (+2.8 MWh/yr, 1× 800 W)</text>
+  <rect x="514.7" y="153.0" width="99.3" height="16" rx="3" fill="#059669"/>
+  <text x="620.0" y="164.5" class="val" style="fill:#0f172a;">+48 €/yr (net €148)</text>
+  <text x="294.0" y="190.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">EPEX High Volatility (1.5× spreads, 2028+)</text>
+  <rect x="514.7" y="179.0" width="84.1" height="16" rx="3" fill="#059669"/>
+  <text x="604.8" y="190.5" class="val" style="fill:#0f172a;">+40 €/yr (net €141)</text>
+  <rect x="20" y="200" width="920" height="26" fill="#f8fafc" opacity="0.7"/>
+  <text x="294.0" y="216.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">Wear cost € 0.10/kWh (conservative)</text>
+  <rect x="433.3" y="205.0" width="81.4" height="16" rx="3" fill="#e11d48"/>
+  <text x="427.3" y="216.5" text-anchor="end" class="val" style="fill:#0f172a;">-39 €/yr (net €62)</text>
+  <text x="294.0" y="242.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">Home-Office / Homelab (+150 W 24/7)</text>
+  <rect x="514.7" y="231.0" width="77.4" height="16" rx="3" fill="#059669"/>
+  <text x="598.1" y="242.5" class="val" style="fill:#0f172a;">+37 €/yr (net €138)</text>
+  <rect x="20" y="252" width="920" height="26" fill="#f8fafc" opacity="0.7"/>
+  <text x="294.0" y="268.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">Fixed 2027 Tariff (€0.28 buy / €0.05 exp)</text>
+  <rect x="514.7" y="257.0" width="64.7" height="16" rx="3" fill="#059669"/>
+  <text x="585.4" y="268.5" class="val" style="fill:#0f172a;">+31 €/yr (net €132)</text>
+  <text x="294.0" y="294.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">Wear cost € 0.03/kWh (lower wear hurdle)</text>
+  <rect x="514.7" y="283.0" width="62.4" height="16" rx="3" fill="#059669"/>
+  <text x="583.1" y="294.5" class="val" style="fill:#0f172a;">+30 €/yr (net €131)</text>
+  <rect x="20" y="304" width="920" height="26" fill="#f8fafc" opacity="0.7"/>
+  <text x="294.0" y="320.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">EPEX Low Volatility (0.6× spreads)</text>
+  <rect x="452.5" y="309.0" width="62.2" height="16" rx="3" fill="#e11d48"/>
+  <text x="446.5" y="320.5" text-anchor="end" class="val" style="fill:#0f172a;">-30 €/yr (net €71)</text>
+  <text x="294.0" y="346.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">PV: 4 kWp East-West (15° roof)</text>
+  <rect x="469.8" y="335.0" width="44.9" height="16" rx="3" fill="#e11d48"/>
+  <text x="463.8" y="346.5" text-anchor="end" class="val" style="fill:#0f172a;">-22 €/yr (net €79)</text>
+  <rect x="20" y="356" width="920" height="26" fill="#f8fafc" opacity="0.7"/>
+  <text x="294.0" y="372.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">Smart EV (night/midday, grid-chg allowed)</text>
+  <rect x="514.7" y="361.0" width="31.3" height="16" rx="3" fill="#059669"/>
+  <text x="552.0" y="372.5" class="val" style="fill:#0f172a;">+15 €/yr (net €116)</text>
+  <text x="294.0" y="398.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">Smart EV (night/midday, grid-chg blocked)</text>
+  <rect x="514.7" y="387.0" width="30.3" height="16" rx="3" fill="#059669"/>
+  <text x="550.9" y="398.5" class="val" style="fill:#0f172a;">+14 €/yr (net €115)</text>
+  <rect x="20" y="408" width="920" height="26" fill="#f8fafc" opacity="0.7"/>
+  <text x="294.0" y="424.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">Summer Air Conditioning (+850 W hot days)</text>
+  <rect x="514.7" y="413.0" width="21.5" height="16" rx="3" fill="#059669"/>
+  <text x="542.2" y="424.5" class="val" style="fill:#0f172a;">+10 €/yr (net €111)</text>
+  <text x="294.0" y="450.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">Lower Battery RTE (75% cold garage)</text>
+  <rect x="497.1" y="439.0" width="17.5" height="16" rx="3" fill="#e11d48"/>
+  <text x="491.1" y="450.5" text-anchor="end" class="val" style="fill:#0f172a;">-8 €/yr (net €92)</text>
+  <rect x="20" y="460" width="920" height="26" fill="#f8fafc" opacity="0.7"/>
+  <text x="294.0" y="476.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">Unscheduled Evening EV (17:30–19:30)</text>
+  <rect x="514.7" y="465.0" width="15.6" height="16" rx="3" fill="#059669"/>
+  <text x="536.3" y="476.5" class="val" style="fill:#0f172a;">+8 €/yr (net €108)</text>
+  <text x="294.0" y="502.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">Higher Battery RTE (85% optimal load)</text>
+  <rect x="514.7" y="491.0" width="11.3" height="16" rx="3" fill="#059669"/>
+  <text x="531.9" y="502.5" class="val" style="fill:#0f172a;">+5 €/yr (net €106)</text>
+  <rect x="20" y="512" width="920" height="26" fill="#f8fafc" opacity="0.7"/>
+  <text x="294.0" y="528.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">High Standby Draw (18 W off-grid port ON)</text>
+  <rect x="504.0" y="517.0" width="10.6" height="16" rx="3" fill="#e11d48"/>
+  <text x="498.0" y="528.5" text-anchor="end" class="val" style="fill:#0f172a;">-5 €/yr (net €96)</text>
+  <text x="294.0" y="554.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">PV: 8 kWp South (35° roof)</text>
+  <rect x="507.8" y="543.0" width="6.9" height="16" rx="3" fill="#e11d48"/>
+  <text x="501.8" y="554.5" text-anchor="end" class="val" style="fill:#0f172a;">-3 €/yr (net €98)</text>
+  <rect x="20" y="564" width="920" height="26" fill="#f8fafc" opacity="0.7"/>
+  <text x="294.0" y="580.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">Arbitrage margin € 0.05/kWh (strict)</text>
+  <rect x="512.2" y="569.0" width="2.5" height="16" rx="3" fill="#e11d48"/>
+  <text x="506.2" y="580.5" text-anchor="end" class="val" style="fill:#0f172a;">-1 €/yr (net €100)</text>
+  <text x="294.0" y="606.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">Arbitrage margin € 0.00/kWh (no buffer)</text>
+  <rect x="514.7" y="595.0" width="2.3" height="16" rx="3" fill="#059669"/>
+  <text x="523.0" y="606.5" class="val" style="fill:#0f172a;">+1 €/yr (net €102)</text>
+  <rect x="20" y="616" width="920" height="26" fill="#f8fafc" opacity="0.7"/>
+  <text x="294.0" y="632.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">PV: 6 kWp South (35° roof)</text>
+  <rect x="513.4" y="621.0" width="2.0" height="16" rx="3" fill="#e11d48"/>
+  <text x="507.4" y="632.5" text-anchor="end" class="val" style="fill:#0f172a;">-1 €/yr (net €100)</text>
+  <text x="936" y="680" text-anchor="end" class="tick">Each bar varies one parameter vs. baseline (except Heat Pump rows, which use a 4-person home + 4 kWp PV).</text>
+</svg>

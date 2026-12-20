@@ -45,8 +45,8 @@ class BatteryConfig(BaseModel):
     usable_capacity_kwh: float = Field(default=4.70, gt=0.0)
     min_soc_pct: float = Field(default=12.0, ge=0.0, lt=100.0)
     max_soc_pct: float = Field(default=100.0, gt=0.0, le=100.0)
-    max_charge_w: int = Field(default=800, ge=0, le=2500)
-    max_discharge_w: int = Field(default=800, ge=0, le=2500)
+    max_charge_w: int = Field(default=800, ge=0, le=10000)
+    max_discharge_w: int = Field(default=800, ge=0, le=10000)
     degradation_eur_per_kwh: float = Field(default=0.06, ge=0.0)
     power_step_w: int = Field(default=50, ge=1)
 

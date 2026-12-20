@@ -4,6 +4,9 @@
 
 This guide walks step by step through installing and configuring **VenusPilot**, **`p1-bridge`**, and **AstraMeter** on a Docker host (such as a Proxmox LXC/VM, mini-PC, or NAS), including one-time setup of the **Marstek Venus E 3.0**, the **Homey Energy Dongle**, **Homey Pro / Self-Hosted**, **Shadow Mode** verification, and switching safely to live control.
 
+> [!NOTE]
+> **Netherlands focus:** This setup, the default tariffs, the EnergyZero 15-minute EPEX price feed, the DSMR P1 smart-meter pipeline, and all cost/savings figures are built specifically for the **Netherlands**. If you run VenusPilot in another country (such as Belgium or Germany), local tax/VAT rules, export tariffs, grid capacity charges, plug-in power regulations, and wholesale bidding zones differ — so costs, savings, and optimal behavior will differ and require adjusting `config.yaml` (and potentially the price/meter integration).
+
 ---
 
 ## 1. Prerequisites & Network Layout
@@ -164,7 +167,7 @@ tariff:
   sell_bonus_eur_kwh: 0.0200    # Export bonus on top of bare EPEX
 ```
 
-If you use another dynamic utility (e.g., Tibber, ANWB, Frank Energie), update `buy_markup_eur_kwh` and `sell_bonus_eur_kwh` to match your contract (both `buy_markup` and `energy_tax` are **inclusive of VAT**).
+If you use another Dutch dynamic utility (e.g., Tibber, ANWB, Frank Energie), update `buy_markup_eur_kwh` and `sell_bonus_eur_kwh` to match your contract (both `buy_markup` and `energy_tax` are **inclusive of VAT**). Outside the Netherlands, note that the built-in EPEX fetcher queries the Dutch bidding zone (EnergyZero NL) and the LP does not model country-specific mechanisms such as Belgian peak capacity tariffs (*capaciteitstarief*) or German fixed EEG feed-in rates.
 
 #### Planner & EV Safety (`planner`)
 

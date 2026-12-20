@@ -4,6 +4,9 @@
 
 Deze handleiding loodst je stap voor stap door de complete installatie van **VenusPilot**, **`p1-bridge`** en **AstraMeter** op een Docker-host (zoals een Proxmox LXC/VM, mini-pc of NAS), inclusief de inrichting van de **Marstek Venus E 3.0**, de **Homey Energy Dongle**, **Homey Pro / Self-Hosted**, de verificatie in **Shadow Mode** en het veilig live zetten.
 
+> [!NOTE]
+> **Focus op Nederland:** Deze handleiding, de standaardtarieven, de EnergyZero 15-minuten EPEX-prijzen, de DSMR P1-koppeling en alle kosten-/besparingsberekeningen zijn specifiek gericht op **Nederland**. Buiten Nederland (zoals in België of Duitsland) gelden andere belastingen, btw-regels, terugleververgoedingen, nettarieven (bijv. het Belgische capaciteitstarief), stekkerlimieten en biedzones — kosten, rendement en optimale sturing kunnen daar dus wezenlijk afwijken en vereisen aanpassingen in `config.yaml` (en mogelijk in de prijs-/meterkoppeling).
+
 ---
 
 ## 1. Vereisten en netwerkoverzicht
@@ -164,7 +167,7 @@ tariff:
   sell_bonus_eur_kwh: 0.0200    # Terugleververgoeding bovenop kale EPEX
 ```
 
-Gebruik je een andere dynamische leverancier (bijv. Tibber, ANWB, Frank Energie), pas dan `buy_markup_eur_kwh` en `sell_bonus_eur_kwh` aan op hun actuele voorwaarden (alle bedragen in `buy_markup` en `energy_tax` zijn **inclusief btw**).
+Gebruik je een andere Nederlandse dynamische leverancier (bijv. Tibber, ANWB, Frank Energie), pas dan `buy_markup_eur_kwh` en `sell_bonus_eur_kwh` aan op hun actuele voorwaarden (alle bedragen in `buy_markup` en `energy_tax` zijn **inclusief btw**). Let buiten Nederland op dat de standaard EPEX-bron de Nederlandse biedzone (EnergyZero NL) opvraagt en dat de LP geen buitenlandse heffingen zoals het Belgische capaciteitstarief of Duitse EEG-vergoedingen modelleert.
 
 #### Planner en EV-veiligheid (`planner`)
 
