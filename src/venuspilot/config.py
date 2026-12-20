@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 from typing import Any, Literal
@@ -10,6 +11,8 @@ import yaml
 from pydantic import BaseModel, Field, model_validator
 
 from venuspilot.models import NeutralStrategy
+
+logger = logging.getLogger("venuspilot.config")
 
 
 class LocationConfig(BaseModel):
@@ -76,10 +79,13 @@ class BatteryConfig(BaseModel):
         return (delta_soc_pct / self.soc_span_pct) * self.usable_capacity_kwh
 
     def round_power_w(self, watts: float, limit_w: int) -> int:
-        """Clamp wattage to [0, limit_w] and round to nearest Marstek step."""
+        """Clamp wattage to [0, limit_w] and round to Marstek step without exceeding `limit_w`."""
         clamped = max(0.0, min(float(limit_w), float(watts)))
         step = self.power_step_w
-        return int(round(clamped / step) * step)
+        rounded = int(round(clamped / step) * step)
+        if rounded > limit_w:
+            rounded = int((limit_w // step) * step)
+        return max(0, rounded)
 
 
 class TariffConfig(BaseModel):
@@ -216,6 +222,19 @@ class CalibrationConfig(BaseModel):
             raise ValueError(f"load_profile_blocks must end at hour 24 (got {cursor})")
 
         self.load_profile_blocks = ordered
+
+        if self.rte_min < 0.5:
+            raise ValueError(f"rte_min ({self.rte_min}) must be >= 0.5")
+        if not (self.rte_min <= self.rte_default <= self.rte_max):
+            raise ValueError(
+                f"rte_default ({self.rte_default}) must lie within "
+                f"[rte_min={self.rte_min}, rte_max={self.rte_max}]"
+            )
+        if not (self.pv_factor_min <= self.pv_factor_default <= self.pv_factor_max):
+            raise ValueError(
+                f"pv_factor_default ({self.pv_factor_default}) must lie within "
+                f"[pv_factor_min={self.pv_factor_min}, pv_factor_max={self.pv_factor_max}]"
+            )
         return self
 
     @property
@@ -346,7 +365,20 @@ def _parse_bool(val: str) -> bool:
 def load_settings(config_path: str | Path | None = None) -> Settings:
     """Load Settings from YAML config file and apply environment overrides."""
     raw: dict[str, Any] = {}
-    resolved_path = Path(config_path or os.getenv("CONFIG_PATH", "config/config.yaml"))
+    env_config_path = os.getenv("CONFIG_PATH")
+    explicit_path = config_path if config_path is not None else env_config_path
+    if explicit_path:
+        resolved_path = Path(explicit_path)
+        if not resolved_path.is_file():
+            raise FileNotFoundError(f"Configuration file not found: {resolved_path}")
+    else:
+        resolved_path = Path("config/config.yaml")
+        if not resolved_path.is_file():
+            logger.warning(
+                "Default config file %s not found; using built-in Settings defaults",
+                resolved_path,
+            )
+
     if resolved_path.is_file():
         with resolved_path.open("r", encoding="utf-8") as fh:
             loaded = yaml.safe_load(fh)
@@ -396,4 +428,4 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
     if v := os.getenv("DB_PATH"):
         settings.storage.db_path = v
 
-    return settings
+    return Settings.model_validate(settings.model_dump())

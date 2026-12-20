@@ -87,6 +87,11 @@ class SocGlitchFilter:
         self._suspect_value: float | None = None
         self._glitches_suppressed: int = 0
 
+    @property
+    def is_settled(self) -> bool:
+        """True once at least one confirmed non-glitch SoC reading has been accepted."""
+        return self.last_valid_soc is not None
+
     def consume_glitches_suppressed(self) -> int:
         """Return and reset count of suppressed BMS SoC glitches since last consume."""
         count = self._glitches_suppressed
@@ -283,9 +288,8 @@ class BalanceMonitor:
                 self._taper_high_power_streak += 1
                 if self._taper_high_power_streak >= 2:
                     self._taper_since_mono = None
-            else:
-                # 50 W < |AC| <= 80 W: neither advances start nor breaks an active taper window
-                self._taper_high_power_streak = 0
+            # else: 50 W < |AC| <= 80 W deadband: keep both `_taper_since_mono` and
+            # `_taper_high_power_streak` unchanged so alternating 100W/75W cannot keep taper alive forever.
         else:
             self._taper_since_mono = None
             self._taper_high_power_streak = 0
@@ -529,6 +533,8 @@ class MarstekModbusDriver:
 
         # Plausibility sentinel guard (e.g. rejects 0x8000_0000 = -2147483648 W or corrupt batt_v)
         if abs(ac_w) > _MAX_PLAUSIBLE_AC_POWER_W or not (0.0 <= batt_v <= _MAX_PLAUSIBLE_BATT_VOLTAGE_V):
+            if self._first_failure_mono is None:
+                self._first_failure_mono = ts_mono
             logger.warning(
                 "Rejecting implausible Modbus sentinel telemetry (ac_power_w=%d, batt_v=%.2f V)",
                 ac_w,
@@ -980,17 +986,36 @@ class MarstekModbusDriver:
                         self._safe_close_client()
                         raise
 
-                ok, detail = self._verify_readback(
-                    cmd,
-                    rs485_ctrl=rs485_ctrl,
-                    force_mode=force_block[0],
-                    target_soc=force_block[1],
-                    force_chg_w=force_chg_w,
-                    work_mode=work_mode,
-                    max_chg_w=limit_block[0],
-                    max_dis_w=limit_block[1],
-                    current_soc=soc_raw,
-                )
+                if 0.0 <= soc_raw <= 100.0:
+                    verify_soc: float | None = soc_raw
+                elif self.soc_filter.last_valid_soc is not None:
+                    logger.warning(
+                        "Modbus read-back returned out-of-range SoC=%.1f%%; using last valid SoC=%.1f%%",
+                        soc_raw,
+                        self.soc_filter.last_valid_soc,
+                    )
+                    verify_soc = self.soc_filter.last_valid_soc
+                else:
+                    logger.warning(
+                        "Modbus read-back returned out-of-range SoC=%.1f%% with no valid fallback; failing read-back",
+                        soc_raw,
+                    )
+                    verify_soc = None
+
+                if verify_soc is None:
+                    ok, detail = False, f"out-of-range read-back soc={soc_raw:.1f}%"
+                else:
+                    ok, detail = self._verify_readback(
+                        cmd,
+                        rs485_ctrl=rs485_ctrl,
+                        force_mode=force_block[0],
+                        target_soc=force_block[1],
+                        force_chg_w=force_chg_w,
+                        work_mode=work_mode,
+                        max_chg_w=limit_block[0],
+                        max_dis_w=limit_block[1],
+                        current_soc=verify_soc,
+                    )
                 last_detail = detail
                 if ok:
                     self._last_verified_registers = {
@@ -1003,10 +1028,7 @@ class MarstekModbusDriver:
                         REG_MAX_DISCHARGE_W: limit_block[1],
                     }
                     self._last_applied = cmd
-                    self._drift_consecutive_failures = 0
-                    self._drift_circuit_open = False
-                    self._drift_circuit_opened_mono = None
-                    self._drift_circuit_alert_pending = False
+                    self.reset_drift_circuit_breaker()
                     logger.info(
                         "Applied & verified mode %s (attempt %d, wrote %d reg(s)): %s",
                         cmd.mode.value,

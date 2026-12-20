@@ -1095,3 +1095,102 @@ async def test_boot_epex_cache_ignores_old_morning_gap_and_missing_pv_persists_n
         assert rows[0]["pv_forecast_raw_w"] is None
     finally:
         await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_commit2_api_non_ascii_key_invalid_utf8_and_expired_override_cleanup(tmp_path, monkeypatch) -> None:
+    """Commit 2C/2F: non-ASCII X-API-Key -> 401; invalid UTF-8 -> 422; expired override cleared in poll_once; skip AVD push pre-telemetry."""
+    from venuspilot.config import ApiConfig, ModbusConfig, StorageConfig
+    from venuspilot.models import PlannedSlot, PlanResult
+    from venuspilot.scheduler import ManualOverride, extract_net_meter_kwh
+
+    settings = Settings(
+        storage=StorageConfig(db_path=str(tmp_path / "commit2.db")),
+        modbus=ModbusConfig(dry_run=True),
+        api=ApiConfig(webhook_secret="ascii-secret-123"),
+    )
+    engine = VenusPilotEngine(settings)
+    app = create_app(engine, manage_lifecycle=False)
+    try:
+        with TestClient(app) as client:
+            # 1. Non-ASCII X-API-Key header (Latin-1 wire bytes decoded to non-ASCII str by ASGI) -> 401 (never 500 TypeError!)
+            r_non_ascii = client.post(
+                "/api/ev",
+                headers={b"X-API-Key": b"geheim-\xe9"},
+                json={"charging": True},
+            )
+            assert r_non_ascii.status_code == 401
+
+            # 2. Raw invalid UTF-8 bytes body (e.g. text/plain) puts `bytes` in exc.errors() -> clean HTTP 422 (not 500!)
+            r_bad_utf8 = client.post(
+                "/api/ev",
+                headers={"X-API-Key": "ascii-secret-123", "Content-Type": "text/plain"},
+                content=b"\xff\xfe\x80",
+            )
+            assert r_bad_utf8.status_code == 422
+
+        # 3. extract_net_meter_kwh rejects NaN / Inf
+        assert extract_net_meter_kwh(
+            {"import_t1_kwh": float("nan"), "import_t2_kwh": 1.0, "export_t1_kwh": 0.0, "export_t2_kwh": 0.0}
+        ) is None
+
+        # 4. push_homey_state skips push while latest_telemetry is None (prevents false 0% SoC dip on boot)
+        pushed: list[float] = []
+
+        async def _spy_push(**kwargs):
+            pushed.append(kwargs["soc_pct"])
+            return True
+
+        monkeypatch.setattr(engine.homey, "push_avd_state", _spy_push)
+        await engine.push_homey_state()
+        assert pushed == []
+
+        # 5. Expired override hidden immediately in status/schedule and cleared in poll_once() within 30s
+        now = datetime.now(timezone.utc)
+        engine.active_mode = BatteryMode.LADEN
+        engine.override = ManualOverride(
+            mode=BatteryMode.LADEN,
+            until_utc=now - timedelta(seconds=5),
+            charge_power_w=800,
+            target_soc_pct=100,
+        )
+        engine.latest_plan = PlanResult(
+            generated_at=now,
+            current_soc_pct=60.0,
+            horizon_quarters=1,
+            tomorrow_available=True,
+            terminal_value_eur_kwh=0.15,
+            balancing_active=False,
+            ev_charging=False,
+            slots=[
+                PlannedSlot(
+                    start_utc=now,
+                    end_utc=now + timedelta(minutes=15),
+                    mode=BatteryMode.ONTLADEN,
+                    target_charge_w=0,
+                    target_soc_pct=100.0,
+                    expected_soc_pct=55.0,
+                    price_spot_eur=0.25,
+                    price_buy_eur=0.43,
+                    price_sell_eur=0.27,
+                    pv_pred_w=0.0,
+                    base_load_w=500.0,
+                    charge_grid_kwh=0.0,
+                    charge_pv_kwh=0.0,
+                    discharge_kwh=0.125,
+                    reason="Duur kwartier",
+                )
+            ],
+        )
+        assert engine.status_dict()["override_active"] is False
+        assert engine.schedule_dict()["override_active"] is False
+
+        async def _fake_poll(**_kwargs):
+            raise RuntimeError("offline modbus ok for override test")
+
+        monkeypatch.setattr(engine.modbus, "poll", _fake_poll)
+        await engine.poll_once()
+        assert engine.override is None
+        assert engine.active_mode == BatteryMode.ONTLADEN
+    finally:
+        await engine.stop()

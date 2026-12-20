@@ -72,7 +72,11 @@ def _parse_iso(val: str | None) -> datetime | None:
     if not val:
         return None
     text = val[:-1] + "+00:00" if val.endswith("Z") else val
-    dt = datetime.fromisoformat(text)
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        logger.warning("Ignoring corrupt ISO-8601 timestamp in SQLite: %r", val)
+        return None
     return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
@@ -392,18 +396,44 @@ class Storage:
         elif legacy_base_row is not None and legacy_base_row["value_num"] is not None:
             # Backwards compatibility if only legacy `base_load_w` was seeded
             raw_legacy = float(legacy_base_row["value_num"])
-            base_load_w = round(max(night_blk.min_w, min(night_blk.max_w, raw_legacy)), 1)
-            profile[night_name] = base_load_w
+            if math.isfinite(raw_legacy):
+                base_load_w = round(max(night_blk.min_w, min(night_blk.max_w, raw_legacy)), 1)
+                profile[night_name] = base_load_w
+            else:
+                logger.warning("Ignoring non-finite legacy base_load_w=%r in SQLite; using default", raw_legacy)
+                base_load_w = profile[night_name]
         else:
             base_load_w = profile[night_name]
+
+        raw_pv_factor = self.get_state_num("pv_factor", cfg.pv_factor_default)
+        if math.isfinite(raw_pv_factor):
+            pv_factor = max(cfg.pv_factor_min, min(cfg.pv_factor_max, raw_pv_factor))
+        else:
+            logger.warning(
+                "Ignoring non-finite pv_factor=%r in SQLite; using default %.2f",
+                raw_pv_factor,
+                cfg.pv_factor_default,
+            )
+            pv_factor = cfg.pv_factor_default
+
+        raw_rte = self.get_state_num("measured_rte", cfg.rte_default)
+        if math.isfinite(raw_rte):
+            measured_rte = max(cfg.rte_min, min(cfg.rte_max, raw_rte))
+        else:
+            logger.warning(
+                "Ignoring non-finite measured_rte=%r in SQLite; using default %.2f",
+                raw_rte,
+                cfg.rte_default,
+            )
+            measured_rte = cfg.rte_default
 
         anchor_soc_row = self.get_state_row("rte_anchor_soc")
         anchor_chg_row = self.get_state_row("rte_anchor_chg_kwh")
         anchor_dis_row = self.get_state_row("rte_anchor_dis_kwh")
         return CalibrationSnapshot(
             base_load_w=base_load_w,
-            pv_factor=self.get_state_num("pv_factor", cfg.pv_factor_default),
-            measured_rte=self.get_state_num("measured_rte", cfg.rte_default),
+            pv_factor=pv_factor,
+            measured_rte=measured_rte,
             load_profile_w=profile,
             last_full_balance_at=_parse_iso(self.get_state_text("last_full_balance_at")),
             rte_anchor_ts=_parse_iso(self.get_state_text("rte_anchor_ts")),
@@ -632,13 +662,31 @@ class Storage:
                 tmp_path.unlink()
             dst_conn = sqlite3.connect(str(tmp_path))
             src_conn.backup(dst_conn, pages=100, sleep=0.05)
+        except Exception:
+            if dst_conn is not None:
+                dst_conn.close()
+                dst_conn = None
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            raise
         finally:
             if dst_conn is not None:
                 dst_conn.close()
             if src_conn is not None:
                 src_conn.close()
 
-        os.replace(tmp_path, final_path)
+        try:
+            os.replace(tmp_path, final_path)
+        except Exception:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            raise
 
         # Prune older backups, keeping the newest `retention_days`
         keep = max(1, int(retention_days))

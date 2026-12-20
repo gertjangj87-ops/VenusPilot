@@ -142,7 +142,7 @@
   </div>
 
   <div class="chart-card">
-    <svg id="chart" viewBox="0 0 800 220" preserveAspectRatio="none"></svg>
+    <svg id="chart" viewBox="0 0 800 220" preserveAspectRatio="xMidYMid meet"></svg>
     <div class="legend">
       <span class="legend-item"><span class="dot" style="background:var(--laden)"></span>LADEN</span>
       <span class="legend-item"><span class="dot" style="background:var(--ontladen)"></span>ONTLADEN</span>
@@ -348,6 +348,7 @@
     async function refresh() {
       try {
         const scResp = await fetch("/api/schedule");
+        if (!scResp.ok) throw new Error(`HTTP ${scResp.status}`);
         const sched = await scResp.json();
         const tz = sched.timezone || "Europe/Amsterdam";
 

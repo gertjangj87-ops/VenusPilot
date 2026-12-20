@@ -211,7 +211,9 @@ def calibrate_load_profile_w(
         )
         night_calibrated = True
     elif night_blk.name in prev_calibrated:
-        night_val = round(_clamp(prev_profile[night_blk.name], night_blk.min_w, night_blk.max_w), 1)
+        prev_night_raw = _finite_float(prev_profile.get(night_blk.name))
+        prev_night = prev_night_raw if prev_night_raw is not None else float(night_blk.default_w)
+        night_val = round(_clamp(prev_night, night_blk.min_w, night_blk.max_w), 1)
         night_calibrated = True
         logger.warning(
             "Block %r had only %d/%d valid days; keeping previous calibrated value %.1f W",
@@ -244,7 +246,9 @@ def calibrate_load_profile_w(
             src = f"p50({len(means)}d)"
         elif blk.name in prev_calibrated:
             # Prefer previously calibrated value for this exact block (e.g. EV-heavy week in avondpiek!)
-            val = round(_clamp(prev_profile[blk.name], blk.min_w, blk.max_w), 1)
+            prev_blk_raw = _finite_float(prev_profile.get(blk.name))
+            prev_blk = prev_blk_raw if prev_blk_raw is not None else float(blk.default_w)
+            val = round(_clamp(prev_blk, blk.min_w, blk.max_w), 1)
             logger.warning(
                 "Block %r had only %d/%d valid days; preserving previous calibrated value %.1f W",
                 blk.name,
@@ -443,7 +447,12 @@ def calibrate_measured_rte(
     """
     ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     snap = storage.load_calibration(cal_cfg)
-    old_rte = snap.measured_rte
+    old_rte_raw = _finite_float(snap.measured_rte)
+    old_rte = (
+        _clamp(old_rte_raw, cal_cfg.rte_min, cal_cfg.rte_max)
+        if old_rte_raw is not None
+        else cal_cfg.rte_default
+    )
 
     soc_f = _finite_float(current_soc_pct)
     chg_f = _finite_float(current_chg_kwh)

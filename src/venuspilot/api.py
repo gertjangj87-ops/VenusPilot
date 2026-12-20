@@ -56,6 +56,8 @@ def _sanitize_json_value(obj: Any) -> Any:
     """Replace non-finite floats (NaN/Inf) and exceptions so 422 JSON serialization never crashes."""
     if isinstance(obj, float):
         return str(obj) if not math.isfinite(obj) else obj
+    if isinstance(obj, (bytes, bytearray)):
+        return obj.decode("utf-8", errors="replace")
     if isinstance(obj, BaseException):
         return str(obj)
     if isinstance(obj, dict):
@@ -99,7 +101,9 @@ def create_app(
                     detail="WEBHOOK_SECRET must be configured in live mode (DRY_RUN=false)",
                 )
             return
-        if not x_api_key or not hmac.compare_digest(x_api_key, secret):
+        if not x_api_key or not hmac.compare_digest(
+            x_api_key.encode("utf-8"), secret.encode("utf-8")
+        ):
             raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header")
 
     @app.get("/health")

@@ -1,4 +1,4 @@
-"""Module 2: 36-hour 3-mode Linear Programming planner (SciPy HiGHS).
+"""Module 2: 36-hour 4-mode Linear Programming planner (SciPy HiGHS).
 
 Models battery energy `e_t` directly in AC-dischargeable kWh over
 `[0.0, battery.usable_capacity_kwh]` (default 0..4.70 kWh across 12%..100% SoC):
@@ -572,6 +572,7 @@ def build_plan(
     balancing_active = False
     peak_slots: set[int] = set()
     hard_balance_end_idx: int = -1
+    hard_balance_lp_failed: bool = False
     soft_peaks: set[int] = (
         _identify_peak_slots(slots, reference_slots=ref_slots, tz_name=tz_name)
         if balancing_soft and not balancing_hard
@@ -619,6 +620,7 @@ def build_plan(
                     blocked_discharge_slots=blocked_dis,
                 )
             except RuntimeError as exc:
+                hard_balance_lp_failed = True
                 logger.warning("Hard-balance constrained LP failed (%s); applying direct peak-aware balance", exc)
         else:
             # Horizon shorter than needed to finish 100% (or max_charge_w == 0): charge on all non-peak slots, hold on peaks
@@ -642,7 +644,8 @@ def build_plan(
                     blocked_discharge_slots=set(range(n)),
                 )
             except RuntimeError as exc:
-                logger.warning("Short-horizon hard-balance LP failed (%s); keeping base plan", exc)
+                hard_balance_lp_failed = True
+                logger.warning("Short-horizon hard-balance LP failed (%s); applying direct peak-aware balance", exc)
     elif balancing_soft:
         # Soft balance (7..13d): only constrain if base plan does not already reach 99.5% SoC
         max_planned_soc = max(battery_cfg.usable_kwh_to_soc(float(e)) for e in e_next)
@@ -697,6 +700,7 @@ def build_plan(
     raw_charge_w: list[int] = []
     expected_socs: list[float] = [battery_cfg.usable_kwh_to_soc(float(e)) for e in e_next]
     soft_taper_active_t0 = False
+    ev_blocked_laden_t0 = False
 
     for t in range(n):
         cg = float(c_grid[t])
@@ -704,6 +708,13 @@ def build_plan(
         dis = float(d[t])
 
         if balancing_hard and t == 0:
+            if t in peak_slots or max_chg_kwh <= 0.0:
+                mode = BatteryMode.NEUTRAAL
+                chg_w = 0
+            else:
+                mode = BatteryMode.LADEN
+                chg_w = battery_cfg.round_power_w(battery_cfg.max_charge_w, battery_cfg.max_charge_w)
+        elif balancing_hard and hard_balance_lp_failed and t <= hard_balance_end_idx:
             if t in peak_slots or max_chg_kwh <= 0.0:
                 mode = BatteryMode.NEUTRAAL
                 chg_w = 0
@@ -739,6 +750,8 @@ def build_plan(
 
         # EV-PAUZE overrides current non-LADEN slot (and also LADEN when `ev_block_grid_charging=True`)
         if ev_charging and t == 0 and (mode != BatteryMode.LADEN or planner_cfg.ev_block_grid_charging):
+            if mode == BatteryMode.LADEN and planner_cfg.ev_block_grid_charging:
+                ev_blocked_laden_t0 = True
             mode = BatteryMode.EV_PAUZE
             chg_w = 0
 
@@ -770,8 +783,17 @@ def build_plan(
             run_len = end_t - t + 1
             is_continuing_laden = (t == 0 and prev_mode == BatteryMode.LADEN)
             is_soft_taper = (t == 0 and soft_taper_active_t0)
+            is_soft_completion = (
+                balancing_soft and expected_socs[end_t] >= battery_cfg.max_soc_pct - 2.0
+            )
             has_negative_spot = any(buy_prices[k] < fixed_buy_floor for k in range(t, end_t + 1))
-            if run_len < min_chg_q and not is_continuing_laden and not is_soft_taper and not has_negative_spot:
+            if (
+                run_len < min_chg_q
+                and not is_continuing_laden
+                and not is_soft_taper
+                and not is_soft_completion
+                and not has_negative_spot
+            ):
                 for k in range(t, end_t + 1):
                     raw_modes[k] = BatteryMode.EV_PAUZE if (ev_charging and k == 0) else BatteryMode.NEUTRAAL
                     raw_charge_w[k] = 0
@@ -886,7 +908,10 @@ def build_plan(
 
         # Human-readable reason
         if mode == BatteryMode.EV_PAUZE:
-            reason = "EV laadt — ontladen gepauzeerd"
+            if t == 0 and ev_blocked_laden_t0:
+                reason = "EV laadt — laden en ontladen gepauzeerd"
+            else:
+                reason = "EV laadt — ontladen gepauzeerd"
         elif mode == BatteryMode.LADEN:
             if balancing_hard:
                 reason = f"100%-balancering actief (€ {slot.buy_eur_kwh:.2f}/kWh)"

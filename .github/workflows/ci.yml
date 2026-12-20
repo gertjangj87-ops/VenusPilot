@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: ["main"]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -21,10 +24,26 @@ jobs:
           python-version: "3.12"
 
       - name: Install locked runtime dependencies (strict hashes, no deps)
-        run: pip install --require-hashes --no-deps -r requirements.lock
+        run: |
+          pip install --require-hashes --no-deps -r requirements.lock
+          pip check
 
-      - name: Install dev/test tooling (without fetching build backends for package)
-        run: pip install pytest pytest-asyncio respx ruff
+      - name: Install dev/test tooling constrained by requirements.lock
+        run: |
+          python -c '
+          import pathlib
+          pkgs = []
+          for line in pathlib.Path("requirements.lock").read_text(encoding="utf-8").splitlines():
+              s = line.strip()
+              if not s or s.startswith("#") or s.startswith("--hash="):
+                  continue
+              pkg = s.split("--hash=")[0].rstrip("\\").strip()
+              if pkg:
+                  pkgs.append(pkg)
+          pathlib.Path("/tmp/constraints.txt").write_text("\n".join(pkgs) + "\n", encoding="utf-8")
+          '
+          pip install -c /tmp/constraints.txt pytest pytest-asyncio respx ruff
+          pip check
 
       - name: Byte-compile check
         run: python -m compileall -q src tests scripts
@@ -48,17 +67,28 @@ jobs:
           errs = []
           for p in [pathlib.Path("README.md"), *sorted(pathlib.Path("docs").glob("*.md"))]:
               lines = p.read_text(encoding="utf-8").splitlines()
-              in_code = False
+              fence_ticks = 0
+              fence_lang = ""
               expected_cols = None
               for idx, line in enumerate(lines, 1):
                   s = line.strip()
-                  for m in re.finditer(r"\\text\{([^}]*)\}", line):
-                      if re.search(r"(?<!\\)_", m.group(1)):
-                          errs.append(f"{p}:{idx}: unescaped _ inside \\text{{{m.group(1)}}}")
-                  if s.startswith("```"):
-                      in_code = not in_code
+                  m_fence = re.match(r"^(`{3,})(.*)$", s)
+                  if m_fence:
+                      ticks = len(m_fence.group(1))
+                      info = m_fence.group(2).strip().lower()
+                      if fence_ticks == 0:
+                          fence_ticks = ticks
+                          fence_lang = info
+                      elif ticks >= fence_ticks and not info:
+                          fence_ticks = 0
+                          fence_lang = ""
                       expected_cols = None
                       continue
+                  in_code = fence_ticks > 0
+                  if (not in_code) or (fence_lang == "math"):
+                      for m in re.finditer(r"\\text\{([^}]*)\}", line):
+                          if re.search(r"(?<!\\)_", m.group(1)):
+                              errs.append(f"{p}:{idx}: unescaped _ inside \\text{{{m.group(1)}}}")
                   if in_code:
                       continue
                   if s == "$$" or re.search(r"(?<!\$)\$\$(?!\$)", line):

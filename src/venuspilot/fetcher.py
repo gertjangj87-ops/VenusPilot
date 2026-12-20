@@ -116,7 +116,7 @@ def parse_energyzero_public_response(
             start_utc = _parse_iso_utc(item["start"])
             end_utc = _parse_iso_utc(item["end"])
             spot = float(item["price"]["value"])
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, AttributeError):
             skipped += 1
             continue
         if not math.isfinite(spot):
@@ -148,7 +148,7 @@ def parse_energyzero_legacy_response(
             start_utc = _parse_iso_utc(item["readingDate"])
             end_utc = start_utc + timedelta(hours=1)
             spot = float(item["price"])
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, AttributeError):
             skipped += 1
             continue
         if not math.isfinite(spot):
@@ -309,13 +309,13 @@ async def fetch_pv_forecast(
             }
             resp = await http.get(OPEN_METEO_URL, params=params)
             resp.raise_for_status()
-            data = resp.json().get("minutely_15", {})
-            times = data.get("time", [])
-            gti_vals = data.get("global_tilted_irradiance", [])
+            data = (resp.json().get("minutely_15") or {})
+            times = data.get("time") or []
+            gti_vals = data.get("global_tilted_irradiance") or []
             for raw_t, raw_gti in zip(times, gti_vals, strict=False):
                 try:
                     dt = _align_open_meteo_quarter_start(_parse_iso_utc(raw_t))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, AttributeError):
                     continue
                 if raw_gti is None:
                     gti = 0.0
@@ -466,7 +466,8 @@ async def fetch_homey_live_pv_w(
     if not homey_cfg.api_key or not device_id or not cap_id:
         return None
 
-    url = f"{homey_cfg.base_url.rstrip('/')}/api/manager/devices/device/{device_id}"
+    encoded_id = quote(device_id, safe="")
+    url = f"{homey_cfg.base_url.rstrip('/')}/api/manager/devices/device/{encoded_id}"
     headers = {"Authorization": f"Bearer {homey_cfg.api_key}"}
 
     owns_client = client is None
@@ -477,7 +478,11 @@ async def fetch_homey_live_pv_w(
         device = resp.json()
         cap_obj = (device.get("capabilitiesObj") or {}).get(cap_id)
         if isinstance(cap_obj, dict) and cap_obj.get("value") is not None:
-            return max(0.0, float(cap_obj["value"]))
+            val = float(cap_obj["value"])
+            if not math.isfinite(val):
+                logger.warning("Ignoring non-finite live PV power value=%r from Homey", cap_obj["value"])
+                return None
+            return max(0.0, val)
         return None
     except Exception as exc:
         logger.warning("Failed to poll live PV power from Homey: %s", exc)
@@ -502,7 +507,8 @@ async def fetch_homey_ev_charging_state(
     if not homey_cfg.api_key or not device_id or not cap_id:
         return None
 
-    url = f"{homey_cfg.base_url.rstrip('/')}/api/manager/devices/device/{device_id}"
+    encoded_id = quote(device_id, safe="")
+    url = f"{homey_cfg.base_url.rstrip('/')}/api/manager/devices/device/{encoded_id}"
     headers = {"Authorization": f"Bearer {homey_cfg.api_key}"}
 
     owns_client = client is None
@@ -517,7 +523,11 @@ async def fetch_homey_ev_charging_state(
         val = cap_obj["value"]
         if isinstance(val, bool):
             return val
-        return float(val) >= homey_cfg.ev_active_threshold_w
+        num = float(val)
+        if not math.isfinite(num):
+            logger.warning("Ignoring non-finite EV power value=%r from Homey", val)
+            return None
+        return num >= homey_cfg.ev_active_threshold_w
     except Exception as exc:
         logger.warning("Failed to poll EV charger fallback from Homey: %s", exc)
         return None

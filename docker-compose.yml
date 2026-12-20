@@ -8,6 +8,8 @@ services:
     container_name: venuspilot-p1-bridge
     command: ["python", "-m", "venuspilot.p1_bridge"]
     restart: unless-stopped
+    # Optioneel strakker: vervang `env_file` door expliciete `environment:`-variabelen
+    # als je WEBHOOK_SECRET / HOMEY_API_KEY niet aan p1-bridge wilt blootstellen.
     env_file: .env
     environment:
       - P1_LISTEN_HOST=0.0.0.0
@@ -36,6 +38,7 @@ services:
 
   # 2. AstraMeter (virtuele Marstek CT002/Shelly over UDP, ~0,6-1,0s nul-op-de-meter)
   astrameter:
+    # Tip: pin na het eerste succesvolle proefdraaien op een vaste tag/digest i.p.v. :latest
     image: ghcr.io/tomquist/astrameter:latest
     container_name: astrameter
     command: ["astrameter", "-c", "/config/config.ini"]

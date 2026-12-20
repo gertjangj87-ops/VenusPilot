@@ -38,7 +38,6 @@ _RE_IMPORT_T1 = re.compile(r"^1-0:1\.8\.1\(([0-9]+(?:\.[0-9]+)?)\*kWh\)", re.MUL
 _RE_IMPORT_T2 = re.compile(r"^1-0:1\.8\.2\(([0-9]+(?:\.[0-9]+)?)\*kWh\)", re.MULTILINE)
 _RE_EXPORT_T1 = re.compile(r"^1-0:2\.8\.1\(([0-9]+(?:\.[0-9]+)?)\*kWh\)", re.MULTILINE)
 _RE_EXPORT_T2 = re.compile(r"^1-0:2\.8\.2\(([0-9]+(?:\.[0-9]+)?)\*kWh\)", re.MULTILINE)
-_RE_FRAME = re.compile(r"(/[\s\S]*?!([0-9A-Fa-f]{4})?)")
 
 _MAX_BUFFER_BYTES = 32_768
 _WS_MAX_MESSAGE_BYTES = 65_536

@@ -1193,3 +1193,75 @@ def test_soft_balance_does_not_set_42011_to_100pct_on_separate_night_arbitrage_b
     # Night block stops well below 100% (solar fills battery to 100% later) -> crash-safety 42011 MUST stay < 65%, NOT 100%!
     assert all(s.target_soc_pct < 65.0 for s in night_laden)
     assert max(s.expected_soc_pct for s in plan.slots[40:68]) >= 99.0
+
+
+def test_commit2_soft_balance_1q_topup_hard_balance_lp_fallback_and_ev_block_reason(monkeypatch) -> None:
+    """Commit 2D: 1q soft-balance top-up not suppressed; hard-balance LP failure forces peak-aware LADEN/NEUTRAAL; EV reason."""
+    import venuspilot.planner as planner_mod
+
+    t0 = datetime(2027, 1, 15, 0, 0, tzinfo=timezone.utc)
+    # 1. Battery at 97.5% SoC during balancing_soft needs only 1 quarter (~0.13 kWh) to reach 100%.
+    # With min_charge_block_quarters=2, that single top-up quarter MUST NOT be suppressed!
+    spots = [0.05] + [0.20] * 15 + [0.35] * 8 + [0.20] * 72
+    slots = _make_slots(spots, start=t0)
+    cal = CalibrationSnapshot(base_load_w=400.0, pv_factor=0.85, measured_rte=0.80)
+    plan_topup = build_plan(
+        price_slots=slots,
+        pv_forecast={},
+        current_soc_pct=97.5,
+        calibration=cal,
+        battery_cfg=BatteryConfig(),
+        planner_cfg=PlannerConfig(min_charge_block_quarters=2),
+        day_reference_slots=slots,
+        balancing_soft=True,
+        now_utc=t0,
+    )
+    assert plan_topup.slots[0].mode == BatteryMode.LADEN
+    assert plan_topup.slots[0].target_soc_pct == 100.0
+
+    # 2. EV-PAUZE with ev_block_grid_charging=True on an otherwise LADEN slot gets refined reason text
+    plan_ev_blk = build_plan(
+        price_slots=slots,
+        pv_forecast={},
+        current_soc_pct=97.5,
+        calibration=cal,
+        battery_cfg=BatteryConfig(),
+        planner_cfg=PlannerConfig(ev_block_grid_charging=True),
+        day_reference_slots=slots,
+        ev_charging=True,
+        balancing_hard=True,
+        now_utc=t0,
+    )
+    assert plan_ev_blk.slots[0].mode == BatteryMode.EV_PAUZE
+    assert plan_ev_blk.slots[0].reason == "EV laadt — laden en ontladen gepauzeerd"
+
+    # 3. If constrained hard-balance LP raises RuntimeError, Pass 1 MUST force LADEN / NEUTRAAL (NEVER ONTLADEN!)
+    orig_solve = planner_mod._solve_lp
+    calls = {"n": 0}
+
+    def _fail_second_lp(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise RuntimeError("Simulated hard-balance solver failure")
+        return orig_solve(*args, **kwargs)
+
+    monkeypatch.setattr(planner_mod, "_solve_lp", _fail_second_lp)
+    # High prices at slots 1..4 so base LP wants ONTLADEN; hard balance fallback MUST force NEUTRAAL on peaks & LADEN on cheap!
+    hb_spots = [0.05] + [0.55] * 4 + [0.05] * 20 + [0.25] * 71
+    hb_slots = _make_slots(hb_spots, start=t0)
+    plan_fb = build_plan(
+        price_slots=hb_slots,
+        pv_forecast={},
+        current_soc_pct=85.0,
+        calibration=cal,
+        battery_cfg=BatteryConfig(),
+        planner_cfg=PlannerConfig(),
+        day_reference_slots=hb_slots,
+        balancing_hard=True,
+        now_utc=t0,
+    )
+    assert calls["n"] == 2
+    assert plan_fb.slots[0].mode == BatteryMode.LADEN
+    # Peak slots 1..4 during hard balance MUST be NEUTRAAL (never ONTLADEN from base LP!)
+    assert all(plan_fb.slots[i].mode == BatteryMode.NEUTRAAL for i in range(1, 5))
+    assert plan_fb.slots[5].mode == BatteryMode.LADEN

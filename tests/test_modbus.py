@@ -714,3 +714,70 @@ async def test_circuit_breaker_uses_last_attempted_blocks_4th_same_cmd_and_reset
     ok_forced, did_write_forced = await driver.apply_mode(cmd_neutral, force=True, now_mono=1500.0)
     assert ok_forced is True and did_write_forced is True
     assert driver.drift_circuit_open is False
+
+
+@pytest.mark.asyncio
+async def test_commit2_modbus_soc_65535_guard_is_settled_full_drift_reset_sentinel_outage_and_deadband() -> None:
+    """Commit 2A: soc_raw=65535 read-back guard, is_settled, full drift reset, sentinel outage, taper deadband."""
+    # 1. SocGlitchFilter.is_settled stays False on unconfirmed startup 0% glitch, True once confirmed
+    filt = SocGlitchFilter(max_jump_pct=15.0, confirm_reads=3)
+    assert filt.is_settled is False
+    assert filt.filter(0.0) == 0.0
+    assert filt.is_settled is False
+    assert filt.filter(55.0) == 55.0
+    assert filt.is_settled is True
+
+    # 2. soc_raw=65535 (0xFFFF) during LADEN read-back with force_mode=0 MUST NOT pass as target_reached!
+    fake = _FakeModbusClient()
+    fake.regs[REG_BATT_SOC] = 65535
+    fake.ignore_writes_to.add(REG_FORCE_MODE)  # force_mode remains 0!
+    driver = MarstekModbusDriver(
+        ModbusConfig(dry_run=False, readback_delay_s=0.0, readback_retries=1, inter_request_delay_ms=0),
+        BatteryConfig(),
+        client=fake,
+    )
+    cmd_laden = ModeCommand(mode=BatteryMode.LADEN, charge_power_w=800, target_soc_pct=85)
+    # Without fallback last_valid_soc -> fails directly
+    ok_no_fb, _ = await driver.apply_mode(cmd_laden, now_mono=10.0)
+    assert ok_no_fb is False
+    # With fallback last_valid_soc=50.0 -> still fails (50% < 85%) instead of using 65535%!
+    driver.soc_filter.filter(50.0)
+    ok_with_fb, _ = await driver.apply_mode(cmd_laden, force=True, now_mono=20.0)
+    assert ok_with_fb is False
+
+    # 3. Successful apply_mode() resets BOTH `_drift_streak` and `_drift_next_retry_mono`!
+    fake.ignore_writes_to.clear()
+    fake.regs[REG_BATT_SOC] = 50
+    driver._drift_streak = 3
+    driver._drift_next_retry_mono = 99999.0
+    ok_clean, _ = await driver.apply_mode(cmd_laden, force=True, now_mono=30.0)
+    assert ok_clean is True
+    assert driver._drift_streak == 0
+    assert driver._drift_next_retry_mono is None
+
+    # 4. Sentinel ValueError in poll() counts toward check_outage()!
+    fake.regs[REG_AC_POWER] = 0x8000
+    fake.regs[REG_AC_POWER + 1] = 0x0000  # -2147483648 W sentinel
+    driver_outage = MarstekModbusDriver(
+        ModbusConfig(dry_run=False, outage_alert_after_s=300, inter_request_delay_ms=0),
+        BatteryConfig(),
+        client=fake,
+    )
+    with pytest.raises(ValueError, match="Implausible Modbus telemetry sentinel"):
+        await driver_outage.poll(now_mono=100.0)
+    down1, _ = driver_outage.check_outage(now_mono=200.0)
+    assert down1 is False
+    with pytest.raises(ValueError, match="Implausible Modbus telemetry sentinel"):
+        await driver_outage.poll(now_mono=450.0)
+    down2, _ = driver_outage.check_outage(now_mono=450.0)
+    assert down2 is True
+
+    # 5. BalanceMonitor taper deadband: alternating 100 W / 75 W resets taper timer (no infinite hang)
+    mon = BalanceMonitor(ModbusConfig(balance_taper_w=50, balance_taper_minutes=10))
+    assert mon.observe(soc_pct=99.0, ac_power_w=30, now_mono=0.0) is False
+    assert mon._taper_since_mono == 0.0
+    assert mon.observe(soc_pct=99.0, ac_power_w=100, now_mono=60.0) is False
+    assert mon._taper_since_mono == 0.0
+    assert mon.observe(soc_pct=99.0, ac_power_w=75, now_mono=120.0) is False  # deadband keeps streak=1!
+    assert mon.observe(soc_pct=99.0, ac_power_w=100, now_mono=180.0) is False  # streak hits 2 -> resets!
+    assert mon._taper_since_mono is None

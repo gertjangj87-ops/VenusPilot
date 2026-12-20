@@ -250,3 +250,68 @@ async def test_homey_insights_parses_epoch_ms_and_warns_on_unexpected_unit(caplo
         rows = await fetch_homey_insights_7d(cfg, "homey:device:1", "meter_power")
     assert len(rows) == 1
     assert any("unexpected unit='kWh'" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_commit2_homey_live_nan_and_url_encoding_plus_config_validation(tmp_path, monkeypatch) -> None:
+    """Commit 2H/2I: Homey live PV/EV NaN guard & URL-encoding; round_power_w, FileNotFoundError, env revalidation."""
+    from pydantic import ValidationError
+
+    from venuspilot.config import (
+        BatteryConfig,
+        CalibrationConfig,
+        HomeyConfig,
+        HomeyInsightsConfig,
+        load_settings,
+    )
+    from venuspilot.fetcher import fetch_homey_ev_charging_state, fetch_homey_live_pv_w
+
+    # 1. Homey live PV & EV polling: URL-encodes device_id and rejects NaN/Inf cleanly
+    cfg = HomeyConfig(
+        base_url="http://homey.local",
+        api_key="tok",
+        ev_device_id="dev/with space",
+        ev_power_capability="measure_power",
+        insights=HomeyInsightsConfig(
+            pv_live_device_id="pv/dev#1",
+            pv_live_capability="measure_power",
+        ),
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get("http://homey.local/api/manager/devices/device/pv%2Fdev%231").mock(
+            return_value=httpx.Response(200, json={"capabilitiesObj": {"measure_power": {"value": "NaN"}}})
+        )
+        mock.get("http://homey.local/api/manager/devices/device/dev%2Fwith%20space").mock(
+            return_value=httpx.Response(200, json={"capabilitiesObj": {"measure_power": {"value": "Infinity"}}})
+        )
+        assert await fetch_homey_live_pv_w(cfg) is None
+        assert await fetch_homey_ev_charging_state(cfg) is None
+
+    # 2. BatteryConfig.round_power_w NEVER exceeds limit_w after step rounding!
+    batt = BatteryConfig(power_step_w=50)
+    assert batt.round_power_w(830, 820) == 800
+    assert batt.round_power_w(840, 840) == 800
+    assert batt.round_power_w(800, 800) == 800
+
+    # 3. CalibrationConfig bounds validation
+    with pytest.raises(ValidationError, match="rte_min"):
+        CalibrationConfig(rte_min=0.40)
+    with pytest.raises(ValidationError, match="rte_default"):
+        CalibrationConfig(rte_min=0.74, rte_default=0.90, rte_max=0.86)
+    with pytest.raises(ValidationError, match="pv_factor_default"):
+        CalibrationConfig(pv_factor_min=0.50, pv_factor_default=1.50, pv_factor_max=1.30)
+
+    # 4. load_settings raises FileNotFoundError on explicit missing path or CONFIG_PATH
+    with pytest.raises(FileNotFoundError):
+        load_settings(tmp_path / "does_not_exist.yaml")
+    monkeypatch.setenv("CONFIG_PATH", str(tmp_path / "env_missing.yaml"))
+    with pytest.raises(FileNotFoundError):
+        load_settings()
+
+    # 5. load_settings revalidates env overrides (MARSTEK_PORT=99999 MUST fail!)
+    cfg_file = tmp_path / "ok.yaml"
+    cfg_file.write_text("log_level: INFO\n", encoding="utf-8")
+    monkeypatch.setenv("CONFIG_PATH", str(cfg_file))
+    monkeypatch.setenv("MARSTEK_PORT", "99999")
+    with pytest.raises(ValidationError):
+        load_settings()

@@ -823,3 +823,46 @@ def test_storage_schema_migration_backup_7d_retention_and_cli_report(tmp_path) -
             verify_conn.close()
     finally:
         st.close()
+
+
+def test_commit2_storage_load_calibration_nan_clamping_and_corrupt_iso() -> None:
+    """Commit 2E/2G: load_calibration guards & clamps NaN/out-of-range values; _parse_iso handles corrupt timestamps."""
+    import math
+
+    from venuspilot.storage import _parse_iso
+
+    st = Storage(":memory:")
+    cfg = CalibrationConfig()
+    try:
+        # Inject NaN / Inf / out-of-range values directly into SQLite calibration_state
+        st.set_state("pv_factor", value_num=float("nan"))
+        st.set_state("measured_rte", value_num=float("inf"))
+        st.set_state("base_load_w", value_num=float("nan"))
+        st.set_state("last_full_balance_at", value_text="not-a-valid-iso-timestamp")
+        st.set_state("rte_anchor_ts", value_text="2027-99-99T99:99:99Z")
+
+        snap = st.load_calibration(cfg)
+        assert snap.pv_factor == cfg.pv_factor_default
+        assert snap.measured_rte == cfg.rte_default
+        assert snap.base_load_w == cfg.night_block.default_w
+        assert snap.last_full_balance_at is None
+        assert snap.rte_anchor_ts is None
+        assert _parse_iso("corrupt-iso") is None
+
+        # Out-of-range finite values are clamped strictly to configured bounds
+        st.set_state("pv_factor", value_num=9.99)
+        st.set_state("measured_rte", value_num=0.10)
+        snap2 = st.load_calibration(cfg)
+        assert snap2.pv_factor == cfg.pv_factor_max
+        assert snap2.measured_rte == cfg.rte_min
+        assert math.isfinite(snap2.pv_factor) and math.isfinite(snap2.measured_rte)
+
+        # calibrate_measured_rte survives even if passed NaN telemetry or clamped snapshot
+        rte, upd = calibrate_measured_rte(
+            st, cfg, BatteryConfig(),
+            current_soc_pct=50.0, current_chg_kwh=10.0, current_dis_kwh=8.0,
+            ac_power_w=0, soc_is_clean=True,
+        )
+        assert upd is False and rte == cfg.rte_min
+    finally:
+        st.close()

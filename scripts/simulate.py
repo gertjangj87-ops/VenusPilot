@@ -8,7 +8,7 @@ over synthetic 15-minute weather, household load, EV, and Dutch EPEX series.
 Compares three strategies over identical 30-day periods:
   1. Geen accu (baseline bill)
   2. Alleen AstraMeter (dumb 24/7 self-consumption, always ONTLADEN)
-  3. VenusPilot + AstraMeter (15m LP 3-mode control, EV-PAUZE, 14d balancing, calibration)
+  3. VenusPilot + AstraMeter (15m LP 4-mode control, EV-PAUZE, 14d balancing, calibration)
 
 Usage:
     .venv/bin/python scripts/simulate.py --days 30 --out docs/simulation_report.md
@@ -927,7 +927,7 @@ def render_markdown_report(results: list[ScenarioResult]) -> str:
     lines.append("")
     lines.append(
         "> [!NOTE]\n"
-        f"> Gesloten-lus simulatie over **{days} dagen ({days * 96:,} kwartieren) per scenario** "
+        f"> Gesloten-lus simulatie over **{days} dagen (~{days * 96:,} kwartieren, DST-afhankelijk) per scenario** "
         "op de echte VenusPilot-logica (`build_plan`, 2027 Zonneplan-tarieven, `usable_capacity_kwh = 4.70`, "
         "`min_arbitrage_margin_eur = 0.02`, `mode_hysteresis_eur = 0.015`, `min_charge_block_quarters = 2`, "
         "`€ 0,06/kWh` afschrijving, `11 W` omvormer standby-verlies, 13:15 CET dag-vooruit publicatie, "
