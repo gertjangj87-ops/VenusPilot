@@ -597,7 +597,7 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
             soc_pct=plant_vp.soc_pct,
             ac_power_w=int(round(batt_ac_w)),
             is_actively_charging_context=is_charging_ctx,
-            now_utc=ts_utc,
+            now_mono=float(i * 900),
         ):
             storage.set_state(
                 "last_full_balance_at",

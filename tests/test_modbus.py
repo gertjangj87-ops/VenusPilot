@@ -245,20 +245,20 @@ def test_balance_monitor_taper_and_timeout() -> None:
     assert mon.status(t0 - timedelta(days=15), now_utc=t0) == (True, True)
 
     # Item 5: 15 min in NEUTRAAL peak pause (is_actively_charging_context=False) at 99% / 0 W MUST NOT complete!
-    assert mon.observe(soc_pct=99.0, ac_power_w=0, is_actively_charging_context=False, now_utc=t0) is False
-    assert mon.observe(soc_pct=99.0, ac_power_w=0, is_actively_charging_context=False, now_utc=t0 + timedelta(minutes=15)) is False
+    assert mon.observe(soc_pct=99.0, ac_power_w=0, is_actively_charging_context=False, now_mono=1000.0) is False
+    assert mon.observe(soc_pct=99.0, ac_power_w=0, is_actively_charging_context=False, now_mono=1900.0) is False
 
     # 10 min in LADEN (is_actively_charging_context=True) at 99% / 30 W DOES complete!
-    assert mon.observe(soc_pct=99.0, ac_power_w=30, is_actively_charging_context=True, now_utc=t0) is False
-    assert mon.observe(soc_pct=99.0, ac_power_w=30, is_actively_charging_context=True, now_utc=t0 + timedelta(minutes=10)) is True
+    assert mon.observe(soc_pct=99.0, ac_power_w=30, is_actively_charging_context=True, now_mono=2000.0) is False
+    assert mon.observe(soc_pct=99.0, ac_power_w=30, is_actively_charging_context=True, now_mono=2600.0) is True
 
     # Safety timeout at SoC 98% when actively charging completes at 120 min
-    assert mon.observe(soc_pct=98.0, ac_power_w=120, is_actively_charging_context=True, now_utc=t0) is False
-    assert mon.observe(soc_pct=98.0, ac_power_w=120, is_actively_charging_context=True, now_utc=t0 + timedelta(minutes=120)) is True
+    assert mon.observe(soc_pct=98.0, ac_power_w=120, is_actively_charging_context=True, now_mono=3000.0) is False
+    assert mon.observe(soc_pct=98.0, ac_power_w=120, is_actively_charging_context=True, now_mono=3000.0 + 7200.0) is True
 
     # Firmware auto-reset during LADEN at SoC >= 99% also advances completion
-    assert mon.observe(soc_pct=99.5, ac_power_w=0, is_actively_charging_context=False, firmware_reset_done=True, now_utc=t0) is False
-    assert mon.observe(soc_pct=99.5, ac_power_w=0, is_actively_charging_context=False, firmware_reset_done=True, now_utc=t0 + timedelta(minutes=10)) is True
+    assert mon.observe(soc_pct=99.5, ac_power_w=0, is_actively_charging_context=False, firmware_reset_done=True, now_mono=11000.0) is False
+    assert mon.observe(soc_pct=99.5, ac_power_w=0, is_actively_charging_context=False, firmware_reset_done=True, now_mono=11600.0) is True
 
 
 @pytest.mark.asyncio
@@ -340,31 +340,30 @@ def test_balance_monitor_pauses_cumulative_timeout_and_tolerates_single_oscillat
             balance_timeout_minutes=120,
         )
     )
-    t0 = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
 
     # Accumulate 70 min at SoC 98.5% in LADEN
-    assert mon.observe(soc_pct=98.5, ac_power_w=120, is_actively_charging_context=True, now_utc=t0) is False
-    assert mon.observe(soc_pct=98.5, ac_power_w=120, is_actively_charging_context=True, now_utc=t0 + timedelta(minutes=70)) is False
+    assert mon.observe(soc_pct=98.5, ac_power_w=120, is_actively_charging_context=True, now_mono=1000.0) is False
+    assert mon.observe(soc_pct=98.5, ac_power_w=120, is_actively_charging_context=True, now_mono=1000.0 + 70 * 60.0) is False
 
     # 30-min peak pause in NEUTRAAL at SoC 98.5% / 0 W -> pauses without completing OR wiping 70m!
-    assert mon.observe(soc_pct=98.5, ac_power_w=0, is_actively_charging_context=False, now_utc=t0 + timedelta(minutes=85)) is False
-    assert mon.observe(soc_pct=98.5, ac_power_w=0, is_actively_charging_context=False, now_utc=t0 + timedelta(minutes=100)) is False
+    assert mon.observe(soc_pct=98.5, ac_power_w=0, is_actively_charging_context=False, now_mono=1000.0 + 85 * 60.0) is False
+    assert mon.observe(soc_pct=98.5, ac_power_w=0, is_actively_charging_context=False, now_mono=1000.0 + 100 * 60.0) is False
 
     # Resume LADEN -> needs only 50 more minutes (70 + 50 = 120 min), not a full 120 min!
-    assert mon.observe(soc_pct=98.5, ac_power_w=120, is_actively_charging_context=True, now_utc=t0 + timedelta(minutes=105)) is False
-    assert mon.observe(soc_pct=98.5, ac_power_w=120, is_actively_charging_context=True, now_utc=t0 + timedelta(minutes=155)) is True
+    assert mon.observe(soc_pct=98.5, ac_power_w=120, is_actively_charging_context=True, now_mono=1000.0 + 105 * 60.0) is False
+    assert mon.observe(soc_pct=98.5, ac_power_w=120, is_actively_charging_context=True, now_mono=1000.0 + 155 * 60.0) is True
 
     # Taper oscillation test (40 W -> single 110 W spike -> 40 W -> completes at 10 min!)
-    assert mon.observe(soc_pct=99.0, ac_power_w=40, is_actively_charging_context=True, now_utc=t0) is False
-    assert mon.observe(soc_pct=99.0, ac_power_w=110, is_actively_charging_context=True, now_utc=t0 + timedelta(minutes=5)) is False
-    assert mon.observe(soc_pct=99.0, ac_power_w=40, is_actively_charging_context=True, now_utc=t0 + timedelta(minutes=10)) is True
+    assert mon.observe(soc_pct=99.0, ac_power_w=40, is_actively_charging_context=True, now_mono=20000.0) is False
+    assert mon.observe(soc_pct=99.0, ac_power_w=110, is_actively_charging_context=True, now_mono=20000.0 + 5 * 60.0) is False
+    assert mon.observe(soc_pct=99.0, ac_power_w=40, is_actively_charging_context=True, now_mono=20000.0 + 10 * 60.0) is True
 
     # Two consecutive polls > 80 W DO reset taper timer!
-    assert mon.observe(soc_pct=99.0, ac_power_w=40, is_actively_charging_context=True, now_utc=t0) is False
-    assert mon.observe(soc_pct=99.0, ac_power_w=110, is_actively_charging_context=True, now_utc=t0 + timedelta(minutes=3)) is False
-    assert mon.observe(soc_pct=99.0, ac_power_w=115, is_actively_charging_context=True, now_utc=t0 + timedelta(minutes=4)) is False
-    assert mon.observe(soc_pct=99.0, ac_power_w=40, is_actively_charging_context=True, now_utc=t0 + timedelta(minutes=10)) is False
-    assert mon.observe(soc_pct=99.0, ac_power_w=40, is_actively_charging_context=True, now_utc=t0 + timedelta(minutes=20)) is True
+    assert mon.observe(soc_pct=99.0, ac_power_w=40, is_actively_charging_context=True, now_mono=30000.0) is False
+    assert mon.observe(soc_pct=99.0, ac_power_w=110, is_actively_charging_context=True, now_mono=30000.0 + 3 * 60.0) is False
+    assert mon.observe(soc_pct=99.0, ac_power_w=115, is_actively_charging_context=True, now_mono=30000.0 + 4 * 60.0) is False
+    assert mon.observe(soc_pct=99.0, ac_power_w=40, is_actively_charging_context=True, now_mono=30000.0 + 10 * 60.0) is False
+    assert mon.observe(soc_pct=99.0, ac_power_w=40, is_actively_charging_context=True, now_mono=30000.0 + 20 * 60.0) is True
 
 
 @pytest.mark.asyncio
@@ -666,3 +665,52 @@ async def test_modbus_charge_power_is_none_default_vs_explicit_value() -> None:
     ok_default, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.LADEN, target_soc_pct=85))
     assert ok_default is True
     assert fake.regs[REG_FORCE_CHARGE_W] == 800
+
+
+@pytest.mark.asyncio
+async def test_circuit_breaker_uses_last_attempted_blocks_4th_same_cmd_and_resets_on_new_or_force() -> None:
+    """Commit 1 #2: New failing command opens breaker after 3 tries; 4th same cmd does 0 writes; new cmd or force resets."""
+    fake = _FakeModbusClient()
+    driver = MarstekModbusDriver(
+        ModbusConfig(dry_run=False, readback_delay_s=0.0, readback_retries=2, inter_request_delay_ms=0),
+        BatteryConfig(),
+        client=fake,
+    )
+    # Start cleanly in ONTLADEN (`_last_applied == ONTLADEN`)
+    ok_init, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.ONTLADEN), now_mono=100.0)
+    assert ok_init is True
+
+    # Firmware now refuses writes to 44003 -> switching to NEUTRAAL fails 3 consecutive times (`_last_applied` stays ONTLADEN!)
+    fake.ignore_writes_to.add(REG_MAX_DISCHARGE_W)
+    cmd_neutral = ModeCommand(mode=BatteryMode.NEUTRAAL)
+    for idx, t in enumerate((200.0, 260.0, 600.0), start=1):
+        ok, did_write = await driver.apply_mode(cmd_neutral, now_mono=t)
+        assert ok is False and did_write is True
+        if idx < 3:
+            assert driver.drift_circuit_open is False
+    assert driver.drift_circuit_open is True
+
+    # 4th call with the SAME failing command within 60m -> MUST NOT reset breaker and MUST do ZERO writes!
+    fake.writes.clear()
+    ok4, did_write4 = await driver.apply_mode(cmd_neutral, now_mono=900.0)
+    assert ok4 is False
+    assert did_write4 is False
+    assert fake.writes == []
+    assert driver.drift_circuit_open is True
+
+    # A DIFFERENT command (LADEN) DOES reset the circuit breaker and writes normally
+    ok_laden, did_write_laden = await driver.apply_mode(
+        ModeCommand(mode=BatteryMode.LADEN, charge_power_w=800, target_soc_pct=90),
+        now_mono=910.0,
+    )
+    assert ok_laden is True and did_write_laden is True
+    assert driver.drift_circuit_open is False
+
+    # Trip breaker on NEUTRAAL again, then verify `force=True` DOES reset breaker and writes!
+    for t in (1000.0, 1060.0, 1400.0):
+        await driver.apply_mode(cmd_neutral, now_mono=t)
+    assert driver.drift_circuit_open is True
+    fake.ignore_writes_to.clear()
+    ok_forced, did_write_forced = await driver.apply_mode(cmd_neutral, force=True, now_mono=1500.0)
+    assert ok_forced is True and did_write_forced is True
+    assert driver.drift_circuit_open is False

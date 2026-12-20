@@ -1018,3 +1018,80 @@ def test_schedule_api_single_request_fields_status_and_xss_free_widget(tmp_path)
     assert "OVERRIDE" in html
     assert "createElementNS" in html
     engine.storage.close()
+
+
+@pytest.mark.asyncio
+async def test_boot_epex_cache_ignores_old_morning_gap_and_missing_pv_persists_null(
+    tmp_path, monkeypatch
+) -> None:
+    """Commit 1 #6 & #7: 03:00-05:00 gap earlier today does NOT truncate 18:00..tomorrow cache; missing PV stores NULL."""
+    from zoneinfo import ZoneInfo
+
+    db_file = tmp_path / "gap_and_null_pv.db"
+    tz = ZoneInfo("Europe/Amsterdam")
+    # Simulate restart at 18:00 local time on 2027-01-15
+    boot_local = datetime(2027, 1, 15, 18, 0, tzinfo=tz)
+    boot_utc = boot_local.astimezone(timezone.utc)
+    today_start_local = datetime(2027, 1, 15, 0, 0, tzinfo=tz)
+
+    settings = Settings()
+    settings.storage.db_path = str(db_file)
+    settings.modbus.dry_run = True
+    tariff = settings.tariff
+
+    # Build 2 days (192 slots) WITH a 2-hour gap at 03:00..05:00 local (indices 12..19 missing!)
+    slots_with_morning_gap = []
+    for q in range(192):
+        if 12 <= q < 20:
+            continue  # 2-hour historical gap earlier today!
+        s_utc = (today_start_local + timedelta(minutes=15 * q)).astimezone(timezone.utc)
+        slots_with_morning_gap.append(
+            PriceSlot(
+                start_utc=s_utc,
+                end_utc=s_utc + timedelta(minutes=15),
+                spot_eur_kwh=0.10 if q % 96 < 48 else 0.30,
+                buy_eur_kwh=tariff.buy_price(0.10 if q % 96 < 48 else 0.30),
+                sell_eur_kwh=tariff.sell_price(0.10 if q % 96 < 48 else 0.30),
+            )
+        )
+    st = Storage(db_file)
+    st.save_cached_price_slots(slots_with_morning_gap, now_utc=boot_utc)
+    st.close()
+
+    engine = VenusPilotEngine(settings)
+    engine._price_slots = []
+    engine._tomorrow_available = False
+    engine._restore_forecast_caches(now_utc=boot_utc)
+
+    # All active slots from 18:00 today through 23:45 tomorrow (24 + 96 = 120 slots) MUST survive!
+    active_restored = [s for s in engine._price_slots if s.start_utc >= boot_utc]
+    assert len(active_restored) == 120
+    assert engine._tomorrow_available is True
+
+    # Commit 1 #7: Planning when `_pv_forecast` misses current slot MUST store `pv_forecast_raw_w = NULL` (NOT 0.0!)
+    now_q = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    now_q = now_q.replace(minute=(now_q.minute // 15) * 15)
+    engine._price_slots = [
+        PriceSlot(
+            start_utc=now_q + timedelta(minutes=15 * i),
+            end_utc=now_q + timedelta(minutes=15 * (i + 1)),
+            spot_eur_kwh=0.15,
+            buy_eur_kwh=tariff.buy_price(0.15),
+            sell_eur_kwh=tariff.sell_price(0.15),
+        )
+        for i in range(8)
+    ]
+    engine._pv_forecast = {}  # Missing PV forecast (simulating Open-Meteo outage!)
+
+    async def _noop_refresh(*, force: bool = False) -> None:
+        return None
+
+    monkeypatch.setattr(engine, "_refresh_external_forecasts", _noop_refresh)
+    try:
+        plan = await engine.replan_and_apply()
+        assert plan is not None
+        rows = engine.storage.get_telemetry_range(now_q, now_q + timedelta(minutes=15))
+        assert len(rows) == 1
+        assert rows[0]["pv_forecast_raw_w"] is None
+    finally:
+        await engine.stop()

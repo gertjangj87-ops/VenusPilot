@@ -872,12 +872,13 @@ def build_plan(
         slot = slots[t]
 
         if mode == BatteryMode.LADEN:
-            if balancing_active:
+            end_t = t
+            while end_t + 1 < n and raw_modes[end_t + 1] == BatteryMode.LADEN:
+                end_t += 1
+            block_reaches_full = expected_socs[end_t] >= battery_cfg.max_soc_pct - 2.0
+            if balancing_hard or (t == 0 and soft_taper_active_t0) or block_reaches_full:
                 target_soc = battery_cfg.max_soc_pct
             else:
-                end_t = t
-                while end_t + 1 < n and raw_modes[end_t + 1] == BatteryMode.LADEN:
-                    end_t += 1
                 target_soc = min(battery_cfg.max_soc_pct, math.ceil(expected_socs[end_t]))
                 target_soc = max(battery_cfg.min_soc_pct, float(target_soc))
         else:

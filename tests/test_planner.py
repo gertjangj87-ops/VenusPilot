@@ -1155,3 +1155,41 @@ def test_planner_1c_export_fail_closed_soft_balance_negative_pv_skewed_ts_and_in
         now_utc=day_start,
     )
     assert plan_nan_pv.slots[0].pv_pred_w == 0.0
+
+
+def test_soft_balance_does_not_set_42011_to_100pct_on_separate_night_arbitrage_block() -> None:
+    """Commit 1 #5: Night arbitrage LADEN (~40% SoC) keeps target_soc < 50% even when tomorrow PV hits 100% under balancing_soft."""
+    t0 = datetime(2027, 6, 15, 0, 0, tzinfo=timezone.utc)
+    # 00:00-02:00 cheap night (0.04) -> 06:00-08:00 morning peak (0.38) -> 10:00-17:00 huge free solar filling to 100%
+    spots = (
+        [0.04] * 8    # 00:00-02:00 cheap night grid charge
+        + [0.22] * 16  # 02:00-06:00 neutral
+        + [0.38] * 8   # 06:00-08:00 morning peak (only needs ~1.2 kWh = ~25% SoC)
+        + [0.15] * 8   # 08:00-10:00
+        + [0.08] * 28  # 10:00-17:00 sunny midday (free PV charges 12% -> 100%!)
+        + [0.40] * 16  # 17:00-21:00 evening peak
+        + [0.20] * 12  # 21:00-24:00
+    )
+    slots = _make_slots(spots, start=t0)
+    pv = {
+        slots[i].start_utc: PvForecastSlot(start_utc=slots[i].start_utc, raw_w=2500.0)
+        for i in range(40, 68)
+    }
+    cal = CalibrationSnapshot(base_load_w=500.0, pv_factor=0.90, measured_rte=0.80)
+    plan = build_plan(
+        price_slots=slots,
+        pv_forecast=pv,
+        current_soc_pct=15.0,
+        calibration=cal,
+        battery_cfg=BatteryConfig(),
+        planner_cfg=PlannerConfig(),
+        day_reference_slots=slots,
+        balancing_soft=True,
+        now_utc=t0,
+    )
+    assert plan.balancing_active is True
+    night_laden = [s for s in plan.slots[:8] if s.mode == BatteryMode.LADEN]
+    assert night_laden, "Expected cheap night arbitrage LADEN block for morning peak"
+    # Night block stops well below 100% (solar fills battery to 100% later) -> crash-safety 42011 MUST stay < 65%, NOT 100%!
+    assert all(s.target_soc_pct < 65.0 for s in night_laden)
+    assert max(s.expected_soc_pct for s in plan.slots[40:68]) >= 99.0

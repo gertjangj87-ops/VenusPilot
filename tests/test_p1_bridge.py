@@ -228,3 +228,24 @@ def test_p1_bridge_stale_uses_monotonic_clock_immune_to_ntp_backward_jump() -> N
     # At monotonic 1020.0 -> STALE (20s > 15s), despite wall clock being in the future!
     snap_stale = state.snapshot(now_mono=1020.0)
     assert snap_stale["stale"] is True and snap_stale["age_s"] == 20.0
+
+
+def test_dsmr_fragmented_corrupt_non_hex_checksum_and_empty_crc_rejected_by_default() -> None:
+    """Commit 1 #1: Fragmented `!A1BG` (no newline) MUST NOT bypass CRC16; empty CRC rejected unless opted in."""
+    valid = _make_dsmr(import_kw="00.500", export_kw="00.000")
+    body = valid[: valid.rfind("!") + 1].encode("ascii")
+
+    # 1. Corrupt 4-byte non-hex checksum without trailing newline
+    buf = DsmrStreamBuffer()
+    frames = buf.feed(body + b"A1BG")
+    assert len(frames) == 1
+    assert frames[0].endswith(b"!A1BG")
+    assert verify_dsmr_crc(frames[0]) is False
+    assert parse_dsmr_telegram(frames[0]) is None
+
+    # 2. Empty checksum (DSMR 2.2 `!...!`) rejected by default, allowed only with explicit opt-in
+    assert verify_dsmr_crc(body) is False
+    assert parse_dsmr_telegram(body) is None
+    assert verify_dsmr_crc(body, allow_empty_crc=True) is True
+    parsed_v22 = parse_dsmr_telegram(body, allow_empty_crc=True)
+    assert parsed_v22 is not None and parsed_v22.power_w == 500.0

@@ -183,12 +183,8 @@ class BalanceMonitor:
         self._low_soc_reset_streak = 0
 
     @staticmethod
-    def _resolve_mono(now_utc: datetime | None, now_mono: float | None) -> float:
-        if now_mono is not None:
-            return now_mono
-        if now_utc is not None:
-            return now_utc.astimezone(timezone.utc).timestamp()
-        return time.monotonic()
+    def _resolve_mono(now_mono: float | None) -> float:
+        return now_mono if now_mono is not None else time.monotonic()
 
     def status(
         self,
@@ -242,7 +238,7 @@ class BalanceMonitor:
             self._taper_high_power_streak = 0
             return False
 
-        ts_mono = self._resolve_mono(now_utc, now_mono)
+        ts_mono = self._resolve_mono(now_mono)
 
         if soc_pct >= 98.0:
             self._low_soc_reset_streak = 0
@@ -340,6 +336,7 @@ class MarstekModbusDriver:
         )
         self.balance_monitor = BalanceMonitor(modbus_cfg)
         self._last_applied: ModeCommand | None = None
+        self._last_attempted: ModeCommand | None = None
         self._last_verified_registers: dict[int, int] = {}
         self._applying_mode: bool = False
         self._drift_detected: bool = False
@@ -348,6 +345,7 @@ class MarstekModbusDriver:
         self._drift_next_retry_mono: float | None = None
         self._drift_circuit_open: bool = False
         self._drift_circuit_opened_mono: float | None = None
+        self._drift_circuit_probe_allowed: bool = False
         self._drift_circuit_alert_pending: bool = False
         self._first_failure_mono: float | None = None
         self._outage_alerted: bool = False
@@ -380,6 +378,7 @@ class MarstekModbusDriver:
         self._drift_next_retry_mono = None
         self._drift_circuit_open = False
         self._drift_circuit_opened_mono = None
+        self._drift_circuit_probe_allowed = False
         self._drift_circuit_alert_pending = False
 
     def consume_drift(self) -> bool:
@@ -490,11 +489,7 @@ class MarstekModbusDriver:
         """
         self.poll_attempts += 1
         ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        ts_mono = (
-            now_mono
-            if now_mono is not None
-            else (now_utc.astimezone(timezone.utc).timestamp() if now_utc is not None else time.monotonic())
-        )
+        ts_mono = now_mono if now_mono is not None else time.monotonic()
         async with self._lock:
             try:
                 await self._ensure_connected()
@@ -644,6 +639,7 @@ class MarstekModbusDriver:
             if (ts_mono - opened) >= _DRIFT_CIRCUIT_COOLDOWN_S:
                 # Auto-probe after 60m cooldown for ONE fresh attempt (e.g. BMS fault recovered)
                 self._drift_circuit_opened_mono = ts_mono
+                self._drift_circuit_probe_allowed = True
                 self._drift_detected = True
                 logger.warning(
                     "Modbus drift circuit breaker 60m cooldown elapsed (mode=%s: %s); allowing 1 recovery probe",
@@ -683,15 +679,11 @@ class MarstekModbusDriver:
     def check_outage(
         self,
         *,
-        now_utc: datetime | None = None,
+        now_utc: datetime | None = None,  # noqa: ARG002 - kept for backwards signature compatibility
         now_mono: float | None = None,
     ) -> tuple[bool, bool]:
         """Return `(should_alert_outage, should_alert_recovery)` using monotonic elapsed time."""
-        ts_mono = (
-            now_mono
-            if now_mono is not None
-            else (now_utc.astimezone(timezone.utc).timestamp() if now_utc is not None else time.monotonic())
-        )
+        ts_mono = now_mono if now_mono is not None else time.monotonic()
         if self._first_failure_mono is None:
             if self._outage_alerted:
                 self._outage_alerted = False
@@ -875,8 +867,9 @@ class MarstekModbusDriver:
         Returns `(verified_ok, did_write)`.
         In Shadow Mode (`dry_run=True`), logs exact register diff and writes NOTHING.
         """
-        # Reset drift circuit breaker whenever a genuinely new command or forced override arrives
-        if force or (self._last_applied is not None and cmd != self._last_applied):
+        # Reset drift circuit breaker ONLY when forced OR when a genuinely different command is attempted
+        # (keyed on `_last_attempted`, NOT `_last_applied`, so repeated failures of a new command stay gated!).
+        if force or (self._last_attempted is not None and cmd != self._last_attempted):
             self.reset_drift_circuit_breaker()
 
         full_writes = self.build_register_writes(cmd)
@@ -884,7 +877,25 @@ class MarstekModbusDriver:
             self._last_verified_registers.get(addr) == val for addr, val in full_writes
         )
         if not force and self._last_applied == cmd and cache_matches_all:
+            self._last_attempted = cmd
             return True, False
+
+        ts_mono = now_mono if now_mono is not None else time.monotonic()
+        if not force and self._drift_circuit_open:
+            opened = self._drift_circuit_opened_mono or 0.0
+            cooldown_elapsed = (ts_mono - opened) >= _DRIFT_CIRCUIT_COOLDOWN_S
+            if self._drift_circuit_probe_allowed or cooldown_elapsed:
+                self._drift_circuit_probe_allowed = False
+                self._drift_circuit_opened_mono = ts_mono
+            else:
+                logger.warning(
+                    "Suppressing Modbus apply_mode(%s) while drift circuit breaker OPEN (%.0fs left)",
+                    cmd.mode.value,
+                    max(0.0, _DRIFT_CIRCUIT_COOLDOWN_S - (ts_mono - opened)),
+                )
+                return False, False
+
+        self._last_attempted = cmd
 
         if self.cfg.dry_run:
             pending = (
@@ -918,7 +929,6 @@ class MarstekModbusDriver:
             self._last_applied = cmd
             return True, False
 
-        ts_mono = now_mono if now_mono is not None else time.monotonic()
         last_detail = ""
         did_write_any = False
         self._applying_mode = True

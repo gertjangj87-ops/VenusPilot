@@ -8,6 +8,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tzdata \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY requirements.lock ./
 RUN pip install --no-cache-dir --require-hashes --no-deps -r requirements.lock
 
@@ -15,7 +19,7 @@ COPY src ./src
 
 RUN useradd --create-home --shell /bin/bash venuspilot \
     && mkdir -p /data /app/config \
-    && chown -R venuspilot:venuspilot /data /app
+    && chown -R venuspilot:venuspilot /data /app/config
 
 USER venuspilot
 

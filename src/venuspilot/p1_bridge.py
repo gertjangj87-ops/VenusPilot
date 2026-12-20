@@ -71,10 +71,15 @@ def compute_dsmr_crc16(payload: bytes) -> int:
     return crc & 0xFFFF
 
 
-def verify_dsmr_crc(telegram: bytes | bytearray | str) -> bool:
+def verify_dsmr_crc(
+    telegram: bytes | bytearray | str,
+    *,
+    allow_empty_crc: bool = False,
+) -> bool:
     """Verify strict ASCII integrity and CRC16 suffix (`!<4 hex>`) on raw DSMR bytes.
 
     Rejects any frame containing non-ASCII bytes (>= 0x80) BEFORE computing CRC16.
+    Empty checksums (DSMR 2.2) are rejected by default unless `allow_empty_crc=True`.
     """
     raw = _to_raw_bytes(telegram)
     if has_non_ascii_bytes(raw):
@@ -86,7 +91,7 @@ def verify_dsmr_crc(telegram: bytes | bytearray | str) -> bool:
 
     checksum_bytes = raw[bang_idx + 1 :].strip()
     if not checksum_bytes:
-        return True
+        return bool(allow_empty_crc)
     if len(checksum_bytes) != 4 or not all(b in _HEX_BYTES for b in checksum_bytes):
         return False
 
@@ -101,6 +106,7 @@ def parse_dsmr_telegram(
     now: datetime | None = None,
     now_mono: float | None = None,
     validate_crc: bool = True,
+    allow_empty_crc: bool = False,
     max_plausible_power_w: float = 30000.0,
 ) -> P1Reading | None:
     """Parse a single raw DSMR telegram into a net total-power P1Reading.
@@ -114,7 +120,7 @@ def parse_dsmr_telegram(
         logger.warning("Dropping DSMR telegram containing non-ASCII bytes (>= 0x80)")
         return None
 
-    if validate_crc and not verify_dsmr_crc(raw):
+    if validate_crc and not verify_dsmr_crc(raw, allow_empty_crc=allow_empty_crc):
         logger.warning("Dropping DSMR telegram with invalid CRC16")
         return None
 
@@ -201,7 +207,9 @@ class DsmrStreamBuffer:
                 end = bang + 5
             else:
                 nl = after_bang.find(b"\n")
-                end = bang + 1 + (nl if nl != -1 else 0)
+                # Never truncate corrupt non-hex checksum bytes off at `bang + 1`: pass them
+                # through to `verify_dsmr_crc()` so CRC corruption is detected and counted.
+                end = bang + 1 + nl if nl != -1 else bang + 5
 
             telegrams.append(bytes(self._buf[:end]))
             del self._buf[:end]

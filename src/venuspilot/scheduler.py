@@ -48,7 +48,11 @@ from venuspilot.models import (
     PriceSlot,
     PvForecastSlot,
 )
-from venuspilot.planner import _normalize_contiguous_slots, build_plan
+from venuspilot.planner import (
+    _dedup_finite_reference_slots,
+    _normalize_contiguous_slots,
+    build_plan,
+)
 from venuspilot.storage import Storage, _parse_iso
 
 logger = logging.getLogger("venuspilot.scheduler")
@@ -362,12 +366,18 @@ class VenusPilotEngine:
         self._restore_forecast_caches()
 
     def _restore_forecast_caches(self, *, now_utc: datetime | None = None) -> None:
-        """Load persisted EPEX & PV caches at boot, filtering out slots older than local_today 00:00."""
+        """Load persisted EPEX & PV caches at boot, normalizing active & past slots separately.
+
+        Splitting at `current_q` ensures an old gap earlier today (e.g. 03:00-05:00) NEVER
+        truncates valid active prices from now through tomorrow, while preserving today's past
+        slots for `day_reference_slots` (`v_end` & peak detection).
+        """
         ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         local_today = ts_now.astimezone(self.tz).date()
         today_start_utc = datetime(
             local_today.year, local_today.month, local_today.day, 0, 0, tzinfo=self.tz
         ).astimezone(timezone.utc)
+        current_q = floor_quarter(ts_now)
 
         try:
             raw_prices = self.storage.load_cached_price_slots()
@@ -376,15 +386,21 @@ class VenusPilotEngine:
             raw_prices = []
         recent_prices = [s for s in raw_prices if s.start_utc >= today_start_utc]
         if recent_prices:
-            normalized_prices, _ = _normalize_contiguous_slots(recent_prices, max_quarters=200)
-            if normalized_prices:
-                self._price_slots = normalized_prices
+            past_raw = [s for s in recent_prices if s.start_utc < current_q]
+            active_raw = [s for s in recent_prices if s.start_utc >= current_q]
+            past_clean = _dedup_finite_reference_slots(past_raw)
+            active_clean, _ = _normalize_contiguous_slots(active_raw, max_quarters=200)
+            combined = past_clean + active_clean
+            if combined:
+                self._price_slots = combined
                 self._tomorrow_available = any(
-                    s.start_utc.astimezone(self.tz).date() > local_today for s in normalized_prices
+                    s.start_utc.astimezone(self.tz).date() > local_today for s in active_clean
                 )
                 logger.info(
-                    "Restored %d cached EPEX slots from SQLite (tomorrow_available=%s)",
-                    len(normalized_prices),
+                    "Restored %d cached EPEX slots from SQLite (past=%d, active=%d, tomorrow_available=%s)",
+                    len(combined),
+                    len(past_clean),
+                    len(active_clean),
                     self._tomorrow_available,
                 )
 
@@ -664,11 +680,7 @@ class VenusPilotEngine:
         Returns `True` if EV state changed or a release debounce was newly scheduled.
         """
         ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        ts_mono = (
-            now_mono
-            if now_mono is not None
-            else (now_utc.astimezone(timezone.utc).timestamp() if now_utc is not None else time.monotonic())
-        )
+        ts_mono = now_mono if now_mono is not None else time.monotonic()
 
         # Idle EV-start polling fallback: catches missed `charging: true` webhooks (e.g. during Homey reboot)
         if not self.ev_charging:
@@ -1234,13 +1246,13 @@ class VenusPilotEngine:
             except sqlite3.Error as exc:
                 logger.error("SQLite error saving last_plan_json: %s", exc)
 
-            # Record current quarter forecast + prices in telemetry_15m
+            # Record current quarter forecast + prices in telemetry_15m (keep NULL if PV forecast missing!)
             cur = plan.current_slot
             if cur is not None:
-                raw_pv = (
+                raw_pv: float | None = (
                     self._pv_forecast[cur.start_utc].raw_w
                     if cur.start_utc in self._pv_forecast
-                    else 0.0
+                    else None
                 )
                 try:
                     await asyncio.to_thread(
