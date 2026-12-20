@@ -186,3 +186,6 @@ class DailySummary:
     mode_switches: int
     modbus_uptime_pct: float
     balanced_full: bool
+    modbus_writes: int = 0
+    bms_glitches: int = 0
+    p1_stale_seconds: int = 0

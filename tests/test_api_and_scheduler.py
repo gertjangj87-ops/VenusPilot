@@ -873,3 +873,148 @@ async def test_ev_idle_poll_catches_homey_timeout_without_alert_spam(tmp_path) -
             assert alert_route.call_count == 0
         finally:
             await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_epex_pv_sqlite_cache_boot_restore_corrupt_json_and_operational_counters(
+    tmp_path, monkeypatch
+) -> None:
+    """Commit 3A & 3B: Boot restores >144 EPEX + PV cache (survives API outage), handles corrupt JSON, tracks counters."""
+    from zoneinfo import ZoneInfo
+
+    from venuspilot.models import PvForecastSlot
+
+    db_file = tmp_path / "cache_test.db"
+    tz = ZoneInfo("Europe/Amsterdam")
+    now_utc = datetime.now(timezone.utc)
+    local_today = now_utc.astimezone(tz).date()
+    today_start_utc = datetime(
+        local_today.year, local_today.month, local_today.day, 0, 0, tzinfo=tz
+    ).astimezone(timezone.utc)
+
+    # 1. Seed 10 yesterday slots (must be dropped on boot) + 192 today+tomorrow slots (> 144!) + PV forecast
+    settings = Settings()
+    settings.storage.db_path = str(db_file)
+    settings.modbus.dry_run = True
+    tariff = settings.tariff
+
+    st = Storage(db_file)
+    cached_prices = [
+        PriceSlot(
+            start_utc=today_start_utc - timedelta(minutes=15 * (10 - i)),
+            end_utc=today_start_utc - timedelta(minutes=15 * (9 - i)),
+            spot_eur_kwh=0.10,
+            buy_eur_kwh=tariff.buy_price(0.10),
+            sell_eur_kwh=tariff.sell_price(0.10),
+        )
+        for i in range(10)
+    ] + [
+        PriceSlot(
+            start_utc=today_start_utc + timedelta(minutes=15 * i),
+            end_utc=today_start_utc + timedelta(minutes=15 * (i + 1)),
+            spot_eur_kwh=0.05 if i % 96 < 48 else 0.35,
+            buy_eur_kwh=tariff.buy_price(0.05 if i % 96 < 48 else 0.35),
+            sell_eur_kwh=tariff.sell_price(0.05 if i % 96 < 48 else 0.35),
+        )
+        for i in range(192)
+    ]
+    cached_pv = {
+        today_start_utc + timedelta(minutes=15 * i): PvForecastSlot(
+            start_utc=today_start_utc + timedelta(minutes=15 * i), raw_w=500.0
+        )
+        for i in range(96)
+    }
+    st.save_cached_price_slots(cached_prices, now_utc=now_utc)
+    st.save_cached_pv_forecast(cached_pv, now_utc=now_utc)
+    st.close()
+
+    # 2. Boot a fresh engine while BOTH EnergyZero & Open-Meteo fail -> keeps planning from SQLite cache!
+    engine = VenusPilotEngine(settings)
+    assert len(engine._price_slots) == 192  # Yesterday's 10 dropped; all 192 today+tomorrow kept (max_quarters=200)!
+    assert engine._tomorrow_available is True
+    assert len(engine._pv_forecast) == 96
+
+    async def _fail_epex(*_args, **_kwargs):
+        raise httpx.ConnectError("EnergyZero down")
+
+    async def _fail_pv(*_args, **_kwargs):
+        raise httpx.ConnectError("Open-Meteo down")
+
+    monkeypatch.setattr("venuspilot.scheduler.fetch_epex_prices", _fail_epex)
+    monkeypatch.setattr("venuspilot.scheduler.fetch_pv_forecast", _fail_pv)
+
+    # Also exercise operational counters (Modbus write count, BMS glitch count, P1 stale seconds)
+    engine.modbus._write_register_calls += 7
+    engine.modbus.soc_filter.filter(50.0)
+    engine.modbus.soc_filter.filter(0.0)  # Suppressed 0% BMS glitch (#1)
+    await engine._track_p1_stale(100.0, now_utc=now_utc)
+    await engine._track_p1_stale(130.0, now_utc=now_utc)  # +30s stale
+
+    try:
+        plan = await engine.replan_and_apply(force_fetch=True)
+        assert plan is not None
+        assert plan.horizon_quarters > 0
+        today_key = local_today.strftime("%Y-%m-%d")
+        await engine.run_daily_calibration(target_day=today_key)
+        summary = engine.storage.get_daily_summary(today_key)
+        assert summary is not None
+        assert summary.modbus_writes == 7
+        assert summary.bms_glitches == 1
+        assert summary.p1_stale_seconds == 30
+    finally:
+        await engine.stop()
+
+    # 3. Corrupt JSON & NaN in SQLite cache -> boot never crashes!
+    st_bad = Storage(db_file)
+    st_bad.set_state("cached_price_slots_json", value_text="{corrupt-json!!!")
+    st_bad.set_state("cached_pv_forecast_json", value_text='[["2027-01-01T00:00:00Z", NaN]]')
+    st_bad.close()
+
+    engine_bad = VenusPilotEngine(settings)
+    try:
+        assert engine_bad._price_slots == []
+        assert engine_bad._pv_forecast == {}
+    finally:
+        await engine_bad.stop()
+
+
+def test_schedule_api_single_request_fields_status_and_xss_free_widget(tmp_path) -> None:
+    """Commit 3C: /api/schedule carries all widget status fields in 1 request; schedule.html has zero innerHTML."""
+    settings = Settings()
+    settings.storage.db_path = str(tmp_path / "widget.db")
+    settings.modbus.dry_run = True
+    engine = _seed_engine(settings)
+    engine.storage.set_state(
+        "last_full_balance_at",
+        value_text=(datetime.now(timezone.utc) - timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+    engine.modbus._drift_circuit_open = True
+    engine.ev_charging = True
+
+    app = create_app(engine, manage_lifecycle=False)
+    client = TestClient(app)
+
+    sched = client.get("/api/schedule").json()
+    assert sched["dry_run"] is True
+    assert sched["ev_charging"] is True
+    assert sched["override_active"] is False
+    assert sched["circuit_breaker_open"] is True
+    assert set(sched["load_profile_w"].keys()) == {"nacht", "ochtend", "middag", "avondpiek", "late_avond"}
+    assert sched["days_since_balance"] is not None and 4.9 <= sched["days_since_balance"] <= 5.1
+
+    status = client.get("/api/status").json()
+    assert status["circuit_breaker_open"] is True
+    assert status["days_since_balance"] is not None and 4.9 <= status["days_since_balance"] <= 5.1
+
+    html = client.get("/schedule").text
+    assert "innerHTML" not in html
+    assert "outerHTML" not in html
+    assert "insertAdjacentHTML" not in html
+    assert 'fetch("/api/schedule")' in html
+    assert 'fetch("/api/status")' not in html
+    assert "Modbus Circuit Breaker OPEN" in html
+    assert "SHADOW MODE" in html
+    assert "EV-PAUZE" in html
+    assert "OVERRIDE" in html
+    assert "createElementNS" in html
+    engine.storage.close()

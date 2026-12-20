@@ -18,6 +18,7 @@ import sqlite3
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -47,7 +48,7 @@ from venuspilot.models import (
     PriceSlot,
     PvForecastSlot,
 )
-from venuspilot.planner import build_plan
+from venuspilot.planner import _normalize_contiguous_slots, build_plan
 from venuspilot.storage import Storage, _parse_iso
 
 logger = logging.getLogger("venuspilot.scheduler")
@@ -347,12 +348,77 @@ class VenusPilotEngine:
         self._ev_release_task: asyncio.Task[None] | None = None
         self._accumulator = QuarterAccumulator(slot_start=floor_quarter(datetime.now(timezone.utc)))
         self._p1_stale_since_mono: float | None = None
+        self._last_p1_stale_tick_mono: float | None = None
         self._p1_stale_alerted: bool = False
+        self._daily_counters: dict[str, dict[str, int]] = self.storage.load_daily_counters()
         self._balanced_today: bool = False
         self._last_insights_day: str | None = self.storage.get_state_text("last_insights_day")
         self._last_calibration_day: str | None = self.storage.get_state_text("last_calibration_day")
+        self._last_backup_day: str | None = self.storage.get_state_text("last_backup_day")
         self._stop_event = asyncio.Event()
         self._tasks: list[asyncio.Task[None]] = []
+
+        # Restore persisted EPEX & PV caches from SQLite so restarts during API outages keep planning
+        self._restore_forecast_caches()
+
+    def _restore_forecast_caches(self, *, now_utc: datetime | None = None) -> None:
+        """Load persisted EPEX & PV caches at boot, filtering out slots older than local_today 00:00."""
+        ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        local_today = ts_now.astimezone(self.tz).date()
+        today_start_utc = datetime(
+            local_today.year, local_today.month, local_today.day, 0, 0, tzinfo=self.tz
+        ).astimezone(timezone.utc)
+
+        try:
+            raw_prices = self.storage.load_cached_price_slots()
+        except sqlite3.Error as exc:
+            logger.warning("SQLite error loading cached EPEX prices at boot: %s", exc)
+            raw_prices = []
+        recent_prices = [s for s in raw_prices if s.start_utc >= today_start_utc]
+        if recent_prices:
+            normalized_prices, _ = _normalize_contiguous_slots(recent_prices, max_quarters=200)
+            if normalized_prices:
+                self._price_slots = normalized_prices
+                self._tomorrow_available = any(
+                    s.start_utc.astimezone(self.tz).date() > local_today for s in normalized_prices
+                )
+                logger.info(
+                    "Restored %d cached EPEX slots from SQLite (tomorrow_available=%s)",
+                    len(normalized_prices),
+                    self._tomorrow_available,
+                )
+
+        try:
+            raw_pv = self.storage.load_cached_pv_forecast()
+        except sqlite3.Error as exc:
+            logger.warning("SQLite error loading cached PV forecast at boot: %s", exc)
+            raw_pv = {}
+        recent_pv = {dt: slot for dt, slot in raw_pv.items() if dt >= today_start_utc}
+        if recent_pv:
+            self._pv_forecast = recent_pv
+            logger.info("Restored %d cached Open-Meteo PV slots from SQLite", len(recent_pv))
+
+    def _ensure_counter_bucket(self, local_day: str) -> dict[str, int]:
+        bucket = self._daily_counters.get(local_day)
+        if bucket is None:
+            bucket = {"modbus_writes": 0, "bms_glitches": 0, "p1_stale_seconds": 0}
+            self._daily_counters[local_day] = bucket
+        return bucket
+
+    def _harvest_operational_counters(self, now_utc: datetime) -> str:
+        """Fold live Modbus write & BMS glitch deltas into today's local-day counter bucket."""
+        local_day = now_utc.astimezone(self.tz).strftime("%Y-%m-%d")
+        bucket = self._ensure_counter_bucket(local_day)
+        bucket["modbus_writes"] += self.modbus.consume_write_register_calls()
+        bucket["bms_glitches"] += self.modbus.soc_filter.consume_glitches_suppressed()
+        return local_day
+
+    def _flush_daily_counters_sync(self, *, now_utc: datetime | None = None) -> None:
+        ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        self._harvest_operational_counters(ts_now)
+        kept = sorted(self._daily_counters.keys())[-3:]
+        self._daily_counters = {d: self._daily_counters[d] for d in kept}
+        self.storage.save_daily_counters(self._daily_counters, max_days=3, now_utc=ts_now)
 
     def _on_background_task_done(self, task: asyncio.Task[None]) -> None:
         if self._stop_event.is_set() or task.cancelled():
@@ -432,6 +498,7 @@ class VenusPilotEngine:
         self._tasks.clear()
         try:
             self._persist_balance_progress_if_changed(force=True)
+            self._flush_daily_counters_sync()
             self._accumulator.flush(self.storage, final=False)
         except sqlite3.Error as exc:
             logger.error("SQLite error during clean shutdown flush: %s", exc)
@@ -788,6 +855,7 @@ class VenusPilotEngine:
                         grid_w = float(p1_data["power_w"])
                         net_meter_kwh = extract_net_meter_kwh(p1_data)
                         self._p1_stale_since_mono = None
+                        self._last_p1_stale_tick_mono = None
                         if self._p1_stale_alerted:
                             self._p1_stale_alerted = False
                             await self.homey.send_alert(
@@ -796,10 +864,10 @@ class VenusPilotEngine:
                                 bypass_cooldown=True,
                             )
                     else:
-                        await self._track_p1_stale(now_mono)
+                        await self._track_p1_stale(now_mono, now_utc=now_utc)
             except Exception as exc:
                 logger.debug("P1-bridge poll error: %s", exc)
-                await self._track_p1_stale(now_mono)
+                await self._track_p1_stale(now_mono, now_utc=now_utc)
 
             if current_q != self._accumulator.slot_start:
                 old_acc = self._accumulator
@@ -812,6 +880,7 @@ class VenusPilotEngine:
                         closing_ts=now_utc,
                         closing_mono=now_mono,
                     )
+                    await asyncio.to_thread(self._flush_daily_counters_sync, now_utc=now_utc)
                 except sqlite3.Error as exc:
                     logger.error("SQLite error flushing quarter %s: %s", old_acc.slot_start.isoformat(), exc)
                     await self.homey.send_alert(
@@ -954,9 +1023,17 @@ class VenusPilotEngine:
             self.last_poll_at = attempt_now
             self._last_poll_attempt_mono = time.monotonic()
 
-    async def _track_p1_stale(self, now_mono: float) -> None:
+    async def _track_p1_stale(self, now_mono: float, *, now_utc: datetime | None = None) -> None:
         if self._p1_stale_since_mono is None:
             self._p1_stale_since_mono = now_mono
+            self._last_p1_stale_tick_mono = now_mono
+        elif self._last_p1_stale_tick_mono is not None:
+            dt_s = max(0.0, min(120.0, now_mono - self._last_p1_stale_tick_mono))
+            self._last_p1_stale_tick_mono = now_mono
+            ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+            local_day = ts_now.astimezone(self.tz).strftime("%Y-%m-%d")
+            bucket = self._ensure_counter_bucket(local_day)
+            bucket["p1_stale_seconds"] += int(round(dt_s))
         down_s = max(0.0, now_mono - self._p1_stale_since_mono)
         if down_s >= self.settings.p1_bridge.p1_stale_alert_after_s and not self._p1_stale_alerted:
             self._p1_stale_alerted = True
@@ -994,6 +1071,13 @@ class VenusPilotEngine:
                     self._price_slots = slots
                     self._tomorrow_available = tomorrow_ok
                     self._prices_fetched_at = now_utc
+                    # Persist fresh EPEX slots to SQLite (only on actual fresh fetch, survives restarts!)
+                    try:
+                        await asyncio.to_thread(
+                            self.storage.save_cached_price_slots, slots, now_utc=now_utc
+                        )
+                    except sqlite3.Error as db_exc:
+                        logger.error("SQLite error caching EPEX price slots: %s", db_exc)
                     # Cache latest full local calendar day (>=92q) in SQLite for incomplete-day v_end fallback
                     by_day: dict[str, list[float]] = {}
                     for s in slots:
@@ -1026,13 +1110,21 @@ class VenusPilotEngine:
         )
         if need_pv:
             try:
-                self._pv_forecast = await fetch_pv_forecast(
+                fresh_pv = await fetch_pv_forecast(
                     self.settings.location,
                     self.settings.pv_planes,
                     client=self._http,
                 )
-                self._pv_fetched_at = now_utc
-                logger.info("Fetched %d Open-Meteo 15m GTI slots", len(self._pv_forecast))
+                if fresh_pv:
+                    self._pv_forecast = fresh_pv
+                    self._pv_fetched_at = now_utc
+                    try:
+                        await asyncio.to_thread(
+                            self.storage.save_cached_pv_forecast, fresh_pv, now_utc=now_utc
+                        )
+                    except sqlite3.Error as db_exc:
+                        logger.error("SQLite error caching PV forecast: %s", db_exc)
+                    logger.info("Fetched %d Open-Meteo 15m GTI slots", len(self._pv_forecast))
             except Exception as exc:
                 logger.error("Failed to fetch Open-Meteo PV forecast: %s", exc)
 
@@ -1276,6 +1368,12 @@ class VenusPilotEngine:
         day_str = target_day or local_yesterday
         uptime_pct = self.modbus.uptime_pct
         balanced_today = self._balanced_today
+        self._harvest_operational_counters(now_utc)
+        day_counters = dict(
+            self._daily_counters.get(
+                day_str, {"modbus_writes": 0, "bms_glitches": 0, "p1_stale_seconds": 0}
+            )
+        )
 
         def _do_db_work():
             calibrate_load_profile_w(
@@ -1300,8 +1398,12 @@ class VenusPilotEngine:
                 pv_error_kwh=pv_error,
                 modbus_uptime_pct=uptime_pct,
                 balanced_full=balanced_today,
+                modbus_writes=day_counters.get("modbus_writes", 0),
+                bms_glitches=day_counters.get("bms_glitches", 0),
+                p1_stale_seconds=day_counters.get("p1_stale_seconds", 0),
                 tz_name=self.settings.location.timezone,
             )
+            self._flush_daily_counters_sync(now_utc=now_utc)
             pruned = self.storage.prune_old_telemetry(self.settings.storage.retention_days, now_utc=now_utc)
             self.storage.wal_checkpoint_truncate()
             return summary, pruned
@@ -1310,12 +1412,23 @@ class VenusPilotEngine:
         self.modbus.reset_daily_uptime()
         self._balanced_today = False
         logger.info(
-            "Daily summary %s saved: savings=€%.2f, pv_actual=%.2f/%.2f kWh, pruned=%d old rows",
+            "Daily summary %s saved: savings=€%.2f, pv_actual=%.2f/%.2f kWh, modbus_writes=%d, pruned=%d old rows",
             summary.day,
             summary.savings_eur,
             summary.pv_actual_kwh,
             summary.pv_pred_kwh,
+            summary.modbus_writes,
             pruned,
+        )
+
+    async def run_daily_backup(self, *, day_str: str | None = None) -> Path | None:
+        """Create a clean WAL-safe SQLite backup (03:20 daily) on a worker thread."""
+        tag = day_str or datetime.now(self.tz).strftime("%Y-%m-%d")
+        return await asyncio.to_thread(
+            self.storage.create_backup,
+            backup_dir=self.settings.storage.backup_dir or None,
+            day_str=tag,
+            retention_days=self.settings.storage.backup_retention_days,
         )
 
     # ------------------------------------------------------------------
@@ -1351,14 +1464,22 @@ class VenusPilotEngine:
             savings_today_eur=self.compute_today_savings(),
         )
 
+    def _days_since_balance(self, last_full_balance_at: datetime | None) -> float | None:
+        if last_full_balance_at is None:
+            return None
+        elapsed_d = (datetime.now(timezone.utc) - last_full_balance_at).total_seconds() / 86400.0
+        return round(max(0.0, elapsed_d), 1)
+
     def status_dict(self) -> dict[str, Any]:
         cal = self.storage.load_calibration(self.settings.calibration)
         tel = self.latest_telemetry
+        days_since_bal = self._days_since_balance(cal.last_full_balance_at)
         return {
             "dry_run": self.settings.modbus.dry_run,
             "active_mode": self.active_mode.value,
             "ev_charging": self.ev_charging,
             "ev_power_w": self.ev_power_w,
+            "override_active": self.override is not None,
             "override": (
                 {
                     "mode": self.override.mode.value,
@@ -1367,6 +1488,8 @@ class VenusPilotEngine:
                 if self.override
                 else None
             ),
+            "circuit_breaker_open": self.modbus.drift_circuit_open,
+            "days_since_balance": days_since_bal,
             "battery": {
                 "soc_pct": tel.soc_filtered_pct if tel else None,
                 "soc_raw_pct": tel.soc_raw_pct if tel else None,
@@ -1376,6 +1499,7 @@ class VenusPilotEngine:
                 "total_discharge_kwh": tel.total_discharge_kwh if tel else None,
                 "last_poll_utc": tel.timestamp.isoformat() if tel else None,
                 "modbus_uptime_pct": self.modbus.uptime_pct,
+                "circuit_breaker_open": self.modbus.drift_circuit_open,
             },
             "p1": self.latest_p1,
             "calibration": {
@@ -1387,10 +1511,52 @@ class VenusPilotEngine:
                 "last_full_balance_at": cal.last_full_balance_at.isoformat()
                 if cal.last_full_balance_at
                 else None,
+                "days_since_balance": days_since_bal,
             },
             "savings_today_eur": self.compute_today_savings(),
             "tomorrow_prices_available": self._tomorrow_available,
             "timezone": self.settings.location.timezone,
+        }
+
+    def schedule_dict(self) -> dict[str, Any]:
+        """Single-request payload for `/api/schedule` and the Homey `/schedule` dashboard widget."""
+        cal = self.storage.load_calibration(self.settings.calibration)
+        tel = self.latest_telemetry
+        days_since_bal = self._days_since_balance(cal.last_full_balance_at)
+        plan_dict = (
+            self.latest_plan.to_dict()
+            if self.latest_plan is not None
+            else (self.storage.load_last_plan() or {"slots": []})
+        )
+        return {
+            **plan_dict,
+            "dry_run": self.settings.modbus.dry_run,
+            "active_mode": self.active_mode.value,
+            "timezone": self.settings.location.timezone,
+            "ev_charging": self.ev_charging,
+            "override_active": self.override is not None,
+            "override": (
+                {
+                    "mode": self.override.mode.value,
+                    "until_utc": self.override.until_utc.isoformat(),
+                }
+                if self.override
+                else None
+            ),
+            "circuit_breaker_open": self.modbus.drift_circuit_open,
+            "load_profile_w": cal.load_profile_w,
+            "days_since_balance": days_since_bal,
+            "battery": {
+                "soc_pct": tel.soc_filtered_pct if tel else None,
+                "ac_power_w": tel.ac_power_w if tel else None,
+            },
+            "calibration": {
+                "base_load_w": cal.base_load_w,
+                "load_profile_w": cal.load_profile_w,
+                "pv_factor": cal.pv_factor,
+                "measured_rte_pct": round(cal.measured_rte * 100.0, 1),
+            },
+            "savings_today_eur": self.compute_today_savings(),
         }
 
     def health_check(
@@ -1589,6 +1755,23 @@ class VenusPilotEngine:
                     except sqlite3.Error as exc:
                         logger.error("SQLite error saving last_calibration_day: %s", exc)
                     await self._safe_run("daily_calibration", self.run_daily_calibration)
+
+                if (
+                    local_now.hour == 3
+                    and local_now.minute >= 20
+                    and self._last_backup_day != today_key
+                ):
+                    self._last_backup_day = today_key
+                    try:
+                        await asyncio.to_thread(
+                            self.storage.set_state, "last_backup_day", value_text=today_key
+                        )
+                    except sqlite3.Error as exc:
+                        logger.error("SQLite error saving last_backup_day: %s", exc)
+                    await self._safe_run(
+                        "daily_backup",
+                        lambda day=today_key: self.run_daily_backup(day_str=day),
+                    )
 
                 try:
                     await asyncio.wait_for(self._stop_event.wait(), timeout=30.0)

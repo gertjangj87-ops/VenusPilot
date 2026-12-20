@@ -715,3 +715,111 @@ def test_calibration_1b_nan_guards_pv_fail_closed_rte_guards_and_savings_null_gr
         ac_power_w=0, soc_is_clean=True, now_utc=t0
     ) == (0.80, False)
     st_rte.close()
+
+
+def test_storage_schema_migration_backup_7d_retention_and_cli_report(tmp_path) -> None:
+    """Commit 3B: Idempotent daily_summary ALTER TABLE migration, WAL-safe backup + 7d retention, and cli.py report."""
+    import sqlite3
+
+    from venuspilot.cli import render_report
+    from venuspilot.config import Settings
+    from venuspilot.models import DailySummary
+
+    # 1. Create a pre-migration legacy DB WITHOUT modbus_writes / bms_glitches / p1_stale_seconds
+    db_file = tmp_path / "legacy.db"
+    conn = sqlite3.connect(str(db_file))
+    conn.executescript(
+        """
+        CREATE TABLE daily_summary (
+            day TEXT PRIMARY KEY,
+            base_load_w REAL, pv_factor REAL, measured_rte REAL,
+            charged_kwh REAL, discharged_kwh REAL, savings_eur REAL,
+            pv_pred_kwh REAL, pv_actual_kwh REAL, pv_error_kwh REAL,
+            mode_switches INTEGER, modbus_uptime_pct REAL, balanced_full INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO daily_summary VALUES (
+            '2026-12-10', 380.0, 0.88, 0.805, 5.0, 4.0, 1.24, 3.0, 3.1, 0.1, 6, 99.5, 0
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    # Open with Storage -> idempotently migrates columns while preserving existing row
+    st = Storage(db_file)
+    try:
+        cols = {
+            r["name"] for r in st._conn.execute("PRAGMA table_info(daily_summary)").fetchall()
+        }
+        assert {"modbus_writes", "bms_glitches", "p1_stale_seconds"} <= cols
+        legacy_row = st.get_daily_summary("2026-12-10")
+        assert legacy_row is not None
+        assert legacy_row.savings_eur == pytest.approx(1.24)
+        assert legacy_row.modbus_writes == 0
+        assert legacy_row.bms_glitches == 0
+        assert legacy_row.p1_stale_seconds == 0
+
+        # Upsert a second day WITH operational counters & verify CLI report bruto/netto math!
+        st.upsert_daily_summary(
+            DailySummary(
+                day="2026-12-11",
+                base_load_w=375.0,
+                pv_factor=0.89,
+                measured_rte=0.806,
+                charged_kwh=6.0,
+                discharged_kwh=5.0,
+                savings_eur=1.50,
+                pv_pred_kwh=4.0,
+                pv_actual_kwh=4.2,
+                pv_error_kwh=0.2,
+                mode_switches=8,
+                modbus_uptime_pct=100.0,
+                balanced_full=True,
+                modbus_writes=14,
+                bms_glitches=2,
+                p1_stale_seconds=45,
+            )
+        )
+        t_bal = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+        st.set_state("last_full_balance_at", value_text="2026-12-09T12:00:00Z", now_utc=t_bal)
+
+        settings = Settings()
+        report = render_report(
+            st, settings, days=7, now_utc=datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
+        )
+        assert "Bruto (€)" in report
+        assert "Netto (€)" in report
+        assert "2026-12-11" in report
+        # Day 2026-12-11: bruto +1.50, discharged 5.0 kWh * 0.06 = 0.30 -> netto +1.20
+        assert "+1.50" in report
+        assert "+1.20" in report
+        assert "14" in report
+        assert "45" in report
+        assert "3.0 dagen geleden" in report
+        assert "5-dagdelen profiel" in report
+
+        # 2. WAL-safe backup & 7-day retention pruning (create 9 backups -> keep newest 7, no .tmp left)
+        backup_dir = tmp_path / "backups"
+        for d_idx in range(1, 10):
+            out = st.create_backup(
+                backup_dir=backup_dir,
+                day_str=f"2026-12-{d_idx:02d}",
+                retention_days=7,
+            )
+            assert out is not None and out.exists()
+
+        kept = sorted(p.name for p in backup_dir.glob("venuspilot-*.db"))
+        assert len(kept) == 7
+        assert kept[0] == "venuspilot-2026-12-03.db"
+        assert kept[-1] == "venuspilot-2026-12-09.db"
+        assert list(backup_dir.glob("*.tmp")) == []
+
+        # Verify newest backup is a valid standalone readable SQLite DB containing our rows
+        verify_conn = sqlite3.connect(str(backup_dir / kept[-1]))
+        try:
+            count = verify_conn.execute("SELECT COUNT(*) FROM daily_summary").fetchone()[0]
+            assert count == 2
+        finally:
+            verify_conn.close()
+    finally:
+        st.close()

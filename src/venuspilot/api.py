@@ -113,17 +113,7 @@ def create_app(
 
     @app.get("/api/schedule")
     async def api_schedule() -> dict[str, Any]:
-        plan_dict = (
-            engine.latest_plan.to_dict()
-            if engine.latest_plan is not None
-            else (engine.storage.load_last_plan() or {"slots": []})
-        )
-        return {
-            "dry_run": engine.settings.modbus.dry_run,
-            "active_mode": engine.active_mode.value,
-            "timezone": engine.settings.location.timezone,
-            **plan_dict,
-        }
+        return engine.schedule_dict()
 
     @app.post("/api/ev", dependencies=[Depends(verify_secret)])
     async def api_ev(payload: EvWebhookPayload) -> dict[str, Any]:

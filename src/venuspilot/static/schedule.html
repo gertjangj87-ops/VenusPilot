@@ -17,6 +17,8 @@
       --ev: #f59e0b;
       --price: #38bdf8;
       --soc: #f8fafc;
+      --danger: #dc2626;
+      --override: #eab308;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -34,7 +36,7 @@
       gap: 8px;
       margin-bottom: 10px;
     }
-    .title { font-size: 15px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+    .title { font-size: 15px; font-weight: 600; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
     .badge {
       font-size: 11px;
       font-weight: 600;
@@ -48,11 +50,14 @@
     .badge.NEUTRAAL { background: var(--neutraal); }
     .badge.EV-PAUZE { background: var(--ev); color: #111; }
     .badge.shadow { background: #7c3aed; }
+    .badge.ev-flag { background: var(--ev); color: #111; }
+    .badge.override-flag { background: var(--override); color: #111; }
+    .badge.breaker-flag { background: var(--danger); color: #fff; }
     .stats {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(105px, 1fr));
       gap: 8px;
-      margin-bottom: 10px;
+      margin-bottom: 8px;
     }
     .stat {
       background: var(--card);
@@ -62,6 +67,21 @@
     }
     .stat-label { color: var(--muted); font-size: 11px; }
     .stat-val { font-size: 15px; font-weight: 600; margin-top: 2px; }
+    .status-strip {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      margin-bottom: 10px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .status-strip strong { color: var(--text); font-weight: 600; }
     .chart-card {
       background: var(--card);
       border: 1px solid var(--border);
@@ -101,7 +121,10 @@
     <div class="title">
       <span>VenusPilot</span>
       <span id="mode-badge" class="badge NEUTRAAL">—</span>
-      <span id="shadow-badge" class="badge shadow" style="display:none">SHADOW</span>
+      <span id="shadow-badge" class="badge shadow" style="display:none">SHADOW MODE</span>
+      <span id="ev-badge" class="badge ev-flag" style="display:none">EV-PAUZE</span>
+      <span id="override-badge" class="badge override-flag" style="display:none">OVERRIDE</span>
+      <span id="breaker-badge" class="badge breaker-flag" style="display:none">Modbus Circuit Breaker OPEN</span>
     </div>
     <div id="updated-at" style="color:var(--muted);font-size:11px">Laden...</div>
   </div>
@@ -111,6 +134,11 @@
     <div class="stat"><div class="stat-label">Accu</div><div id="st-pwr" class="stat-val">—</div></div>
     <div class="stat"><div class="stat-label">Besparing vandaag</div><div id="st-sav" class="stat-val">—</div></div>
     <div class="stat"><div class="stat-label">Base / PV / RTE</div><div id="st-cal" class="stat-val" style="font-size:12px">—</div></div>
+  </div>
+
+  <div class="status-strip">
+    <div>Profiel: <strong id="st-profile">—</strong></div>
+    <div>100%-balans: <strong id="st-balance">—</strong></div>
   </div>
 
   <div class="chart-card">
@@ -157,6 +185,7 @@
       const el = document.getElementById("detail");
       const range = `${fmtDayTime(slot.start_utc, tz)}–${fmtTime(slot.end_utc, tz)}`;
       const pv = Math.round(slot.pv_pred_w || 0);
+      const loadW = Math.round(slot.base_load_w || 0);
 
       const left = document.createElement("div");
       const leftMain = document.createElement("span");
@@ -174,10 +203,26 @@
       rightMain.textContent = `Inkoop € ${slot.price_buy_eur.toFixed(3)} · Terugl. € ${slot.price_sell_eur.toFixed(3)}`;
       const rightSub = document.createElement("div");
       rightSub.className = "detail-sub";
-      rightSub.textContent = `SoC → ${slot.expected_soc_pct.toFixed(0)}% · PV ${pv} W`;
+      rightSub.textContent = `SoC → ${slot.expected_soc_pct.toFixed(0)}% · PV ${pv} W · Last ${loadW} W`;
       right.append(rightMain, rightSub);
 
       el.replaceChildren(left, right);
+    }
+
+    function buildSmoothPath(points) {
+      if (!points.length) return "";
+      if (points.length === 1) return `M ${points[0][0].toFixed(1)} ${points[0][1].toFixed(1)}`;
+      let d = `M ${points[0][0].toFixed(1)} ${points[0][1].toFixed(1)}`;
+      for (let i = 1; i < points.length; i++) {
+        const prev = points[i - 1];
+        const cur = points[i];
+        const mx = ((prev[0] + cur[0]) / 2).toFixed(1);
+        const my = ((prev[1] + cur[1]) / 2).toFixed(1);
+        d += ` Q ${prev[0].toFixed(1)} ${prev[1].toFixed(1)} ${mx} ${my}`;
+      }
+      const last = points[points.length - 1];
+      d += ` L ${last[0].toFixed(1)} ${last[1].toFixed(1)}`;
+      return d;
     }
 
     function renderChart(slots, tz) {
@@ -197,7 +242,7 @@
       }
 
       const W = 800, H = 220;
-      const padL = 38, padR = 32, padT = 14, padB = 26;
+      const padL = 38, padR = 34, padT = 14, padB = 26;
       const plotW = W - padL - padR;
       const plotH = H - padT - padB;
       const n = slots.length;
@@ -224,16 +269,16 @@
         const t = add("text", { x: padL - 5, y: y + 4, fill: "#8b9bb0", "font-size": 10, "text-anchor": "end" });
         t.textContent = `€${val.toFixed(2)}`;
       }
-      // Right-hand SoC labels (0%, 50%, 100%)
+      // Subtle right-hand SoC axis labels (0%, 50%, 100%)
       for (const s of [0, 50, 100]) {
         const y = ySoc(s);
-        const t = add("text", { x: W - padR + 5, y: y + 4, fill: "#8b9bb0", "font-size": 10, "text-anchor": "start" });
+        const t = add("text", { x: W - padR + 5, y: y + 4, fill: "#cbd5e1", "font-size": 10, "text-anchor": "start" });
         t.textContent = `${s}%`;
       }
 
-      // Mode bars (height encodes price level for visual intuition, colored by mode)
+      // Mode bars (height encodes price level, colored by mode)
       const pricePts = [];
-      const socPts = [];
+      const socCoords = [];
       slots.forEach((slot, i) => {
         const x = padL + i * barW;
         const yP = yPrice(slot.price_buy_eur);
@@ -256,10 +301,9 @@
 
         const cx = x + barW / 2;
         pricePts.push(`${cx.toFixed(1)},${yP.toFixed(1)}`);
-        socPts.push(`${cx.toFixed(1)},${ySoc(slot.expected_soc_pct).toFixed(1)}`);
+        socCoords.push([cx, ySoc(slot.expected_soc_pct)]);
 
-        // X-axis tick every 4 hours (16 quarters)
-        const d = new Date(slot.start_utc);
+        // X-axis tick every 4 hours
         const hm = fmtTime(slot.start_utc, tz);
         if (hm.endsWith(":00") && parseInt(hm.slice(0, 2), 10) % 4 === 0) {
           const lbl = add("text", {
@@ -273,48 +317,61 @@
         }
       });
 
-      // Price polyline & SoC dashed polyline
+      // Price polyline & smooth expected SoC curve
       add("polyline", {
         points: pricePts.join(" "),
         fill: "none",
         stroke: "#38bdf8",
-        "stroke-width": 2,
+        "stroke-width": 1.8,
         "pointer-events": "none"
       });
-      add("polyline", {
-        points: socPts.join(" "),
+      add("path", {
+        d: buildSmoothPath(socCoords),
         fill: "none",
         stroke: "#f8fafc",
-        "stroke-width": 1.6,
-        "stroke-dasharray": "4,3",
+        "stroke-width": 1.8,
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
         "pointer-events": "none"
       });
 
       showDetail(slots[0], tz);
     }
 
+    function fmtLoadProfile(profile) {
+      if (!profile || typeof profile !== "object") return "—";
+      const entries = Object.entries(profile);
+      if (!entries.length) return "—";
+      return entries.map(([k, v]) => `${k} ${Math.round(Number(v) || 0)}W`).join(" · ");
+    }
+
     async function refresh() {
       try {
-        const [stResp, scResp] = await Promise.all([
-          fetch("/api/status"),
-          fetch("/api/schedule")
-        ]);
-        const status = await stResp.json();
+        const scResp = await fetch("/api/schedule");
         const sched = await scResp.json();
-        const tz = sched.timezone || status.timezone || "Europe/Amsterdam";
+        const tz = sched.timezone || "Europe/Amsterdam";
 
         const badge = document.getElementById("mode-badge");
-        badge.textContent = status.active_mode || "—";
-        badge.className = `badge ${status.active_mode || "NEUTRAAL"}`;
-        document.getElementById("shadow-badge").style.display = status.dry_run ? "inline-block" : "none";
+        badge.textContent = sched.active_mode || "—";
+        badge.className = `badge ${sched.active_mode || "NEUTRAAL"}`;
 
-        const batt = status.battery || {};
+        document.getElementById("shadow-badge").style.display = sched.dry_run ? "inline-block" : "none";
+        document.getElementById("ev-badge").style.display = sched.ev_charging ? "inline-block" : "none";
+        document.getElementById("override-badge").style.display = sched.override_active ? "inline-block" : "none";
+        document.getElementById("breaker-badge").style.display = sched.circuit_breaker_open ? "inline-block" : "none";
+
+        const batt = sched.battery || {};
         document.getElementById("st-soc").textContent = batt.soc_pct != null ? `${batt.soc_pct.toFixed(0)}%` : "—";
         document.getElementById("st-pwr").textContent = batt.ac_power_w != null ? `${batt.ac_power_w} W` : "—";
-        document.getElementById("st-sav").textContent = `€ ${(status.savings_today_eur ?? 0).toFixed(2)}`;
-        const cal = status.calibration || {};
+        document.getElementById("st-sav").textContent = `€ ${(sched.savings_today_eur ?? 0).toFixed(2)}`;
+
+        const cal = sched.calibration || {};
         document.getElementById("st-cal").textContent =
           `${Math.round(cal.base_load_w || 0)}W · ${(cal.pv_factor || 0).toFixed(2)} · ${Math.round(cal.measured_rte_pct || 0)}%`;
+
+        document.getElementById("st-profile").textContent = fmtLoadProfile(sched.load_profile_w || cal.load_profile_w);
+        document.getElementById("st-balance").textContent =
+          sched.days_since_balance != null ? `${sched.days_since_balance.toFixed(1)} d geleden` : "nooit";
 
         document.getElementById("updated-at").textContent = sched.generated_at
           ? `Plan ${fmtTime(sched.generated_at, tz)} (${sched.horizon_quarters || 0} blokken)`

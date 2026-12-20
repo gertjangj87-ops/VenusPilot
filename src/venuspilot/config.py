@@ -320,6 +320,8 @@ class ApiConfig(BaseModel):
 class StorageConfig(BaseModel):
     db_path: str = "/data/venuspilot.db"
     retention_days: int = Field(default=90, ge=14)
+    backup_dir: str = ""
+    backup_retention_days: int = Field(default=7, ge=1)
 
 
 class Settings(BaseModel):

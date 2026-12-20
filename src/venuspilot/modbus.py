@@ -85,10 +85,18 @@ class SocGlitchFilter:
         self.last_valid_soc: float | None = None
         self._suspect_count: int = 0
         self._suspect_value: float | None = None
+        self._glitches_suppressed: int = 0
+
+    def consume_glitches_suppressed(self) -> int:
+        """Return and reset count of suppressed BMS SoC glitches since last consume."""
+        count = self._glitches_suppressed
+        self._glitches_suppressed = 0
+        return count
 
     def filter(self, raw_soc: float) -> float:
         # Out-of-range hardware value
         if raw_soc < 0.0 or raw_soc > 100.0:
+            self._glitches_suppressed += 1
             if self.last_valid_soc is not None:
                 logger.warning("Ignoring out-of-range SoC=%.1f%%; holding %.1f%%", raw_soc, self.last_valid_soc)
                 return self.last_valid_soc
@@ -99,6 +107,7 @@ class SocGlitchFilter:
             if raw_soc == 0.0 and self.confirm_reads > 1:
                 self._suspect_count += 1
                 if self._suspect_count < self.confirm_reads:
+                    self._glitches_suppressed += 1
                     logger.warning(
                         "Startup SoC=0%% suspected BMS glitch (%d/%d); waiting",
                         self._suspect_count,
@@ -133,6 +142,7 @@ class SocGlitchFilter:
                 self._suspect_value = None
                 return raw_soc
 
+            self._glitches_suppressed += 1
             logger.warning(
                 "Filtered BMS SoC glitch raw=%.1f%% (held=%.1f%%, confirm=%d/%d)",
                 raw_soc,
@@ -343,6 +353,13 @@ class MarstekModbusDriver:
         self._outage_alerted: bool = False
         self.poll_successes: int = 0
         self.poll_attempts: int = 0
+        self._write_register_calls: int = 0
+
+    def consume_write_register_calls(self) -> int:
+        """Return and reset count of real Modbus `write_register` calls since last consume."""
+        count = self._write_register_calls
+        self._write_register_calls = 0
+        return count
 
     @property
     def last_verified_registers(self) -> dict[int, int]:
@@ -450,6 +467,7 @@ class MarstekModbusDriver:
         return list(resp.registers)
 
     async def _write_reg(self, address: int, value: int) -> None:
+        self._write_register_calls += 1
         resp = await self._client.write_register(
             address=address,
             value=int(value),

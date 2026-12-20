@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from venuspilot.config import CalibrationConfig
-from venuspilot.models import CalibrationSnapshot, DailySummary
+from venuspilot.models import CalibrationSnapshot, DailySummary, PriceSlot, PvForecastSlot
 
 logger = logging.getLogger("venuspilot.storage")
 
@@ -55,7 +56,10 @@ CREATE TABLE IF NOT EXISTS daily_summary (
     pv_error_kwh      REAL,
     mode_switches     INTEGER,
     modbus_uptime_pct REAL,
-    balanced_full     INTEGER NOT NULL DEFAULT 0
+    balanced_full     INTEGER NOT NULL DEFAULT 0,
+    modbus_writes     INTEGER NOT NULL DEFAULT 0,
+    bms_glitches      INTEGER NOT NULL DEFAULT 0,
+    p1_stale_seconds  INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -90,6 +94,20 @@ class Storage:
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.executescript(SCHEMA_SQL)
+            self._migrate_daily_summary_columns()
+
+    def _migrate_daily_summary_columns(self) -> None:
+        """Idempotently add new operational counter columns to existing `daily_summary` tables."""
+        existing = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(daily_summary)").fetchall()
+        }
+        for col in ("modbus_writes", "bms_glitches", "p1_stale_seconds"):
+            if col not in existing:
+                self._conn.execute(
+                    f"ALTER TABLE daily_summary ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"
+                )
+                logger.info("Migrated daily_summary table: added column %s", col)
 
     def close(self) -> None:
         with self._lock:
@@ -437,6 +455,203 @@ class Storage:
         except json.JSONDecodeError:
             return None
 
+    def save_cached_price_slots(
+        self,
+        slots: list[PriceSlot],
+        *,
+        now_utc: datetime | None = None,
+    ) -> None:
+        """Persist freshly fetched EPEX price slots as compact JSON (survives restarts during outages)."""
+        payload = [
+            [
+                _iso(s.start_utc),
+                round(float(s.spot_eur_kwh), 5),
+                round(float(s.buy_eur_kwh), 5),
+                round(float(s.sell_eur_kwh), 5),
+            ]
+            for s in slots
+            if math.isfinite(s.spot_eur_kwh)
+            and math.isfinite(s.buy_eur_kwh)
+            and math.isfinite(s.sell_eur_kwh)
+        ]
+        if payload:
+            self.set_state("cached_price_slots_json", value_text=json.dumps(payload), now_utc=now_utc)
+
+    def load_cached_price_slots(self) -> list[PriceSlot]:
+        """Load persisted EPEX price slots, validating finiteness and timestamps safely."""
+        raw = self.get_state_text("cached_price_slots_json")
+        if not raw:
+            return []
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            logger.warning("Corrupt cached_price_slots_json in SQLite (%s); starting with empty cache", exc)
+            return []
+        if not isinstance(parsed, list):
+            logger.warning("Unexpected cached_price_slots_json type; starting with empty cache")
+            return []
+        slots: list[PriceSlot] = []
+        for item in parsed:
+            if not isinstance(item, list) or len(item) != 4:
+                continue
+            try:
+                start_dt = _parse_iso(str(item[0]))
+                spot = float(item[1])
+                buy = float(item[2])
+                sell = float(item[3])
+            except (TypeError, ValueError):
+                continue
+            if start_dt is None or not (math.isfinite(spot) and math.isfinite(buy) and math.isfinite(sell)):
+                continue
+            slots.append(
+                PriceSlot(
+                    start_utc=start_dt,
+                    end_utc=start_dt + timedelta(minutes=15),
+                    spot_eur_kwh=spot,
+                    buy_eur_kwh=buy,
+                    sell_eur_kwh=sell,
+                )
+            )
+        return slots
+
+    def save_cached_pv_forecast(
+        self,
+        pv_forecast: dict[datetime, PvForecastSlot],
+        *,
+        now_utc: datetime | None = None,
+    ) -> None:
+        """Persist freshly fetched Open-Meteo PV forecast as compact JSON."""
+        payload = [
+            [_iso(dt), round(float(slot.raw_w), 1)]
+            for dt, slot in sorted(pv_forecast.items())
+            if math.isfinite(slot.raw_w) and slot.raw_w >= 0.0
+        ]
+        if payload:
+            self.set_state("cached_pv_forecast_json", value_text=json.dumps(payload), now_utc=now_utc)
+
+    def load_cached_pv_forecast(self) -> dict[datetime, PvForecastSlot]:
+        """Load persisted Open-Meteo PV forecast, dropping non-finite/corrupt entries safely."""
+        raw = self.get_state_text("cached_pv_forecast_json")
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            logger.warning("Corrupt cached_pv_forecast_json in SQLite (%s); starting with empty cache", exc)
+            return {}
+        if not isinstance(parsed, list):
+            logger.warning("Unexpected cached_pv_forecast_json type; starting with empty cache")
+            return {}
+        result: dict[datetime, PvForecastSlot] = {}
+        for item in parsed:
+            if not isinstance(item, list) or len(item) != 2:
+                continue
+            try:
+                dt = _parse_iso(str(item[0]))
+                raw_w = float(item[1])
+            except (TypeError, ValueError):
+                continue
+            if dt is None or not math.isfinite(raw_w) or raw_w < 0.0:
+                continue
+            result[dt] = PvForecastSlot(start_utc=dt, raw_w=raw_w)
+        return result
+
+    def save_daily_counters(
+        self,
+        counters_by_day: dict[str, dict[str, int]],
+        *,
+        max_days: int = 3,
+        now_utc: datetime | None = None,
+    ) -> None:
+        """Persist per-local-day operational counters (keeps at most `max_days` recent dates)."""
+        kept_days = sorted(counters_by_day.keys())[-max(1, max_days) :]
+        trimmed = {
+            day: {
+                "modbus_writes": int(counters_by_day[day].get("modbus_writes", 0)),
+                "bms_glitches": int(counters_by_day[day].get("bms_glitches", 0)),
+                "p1_stale_seconds": int(counters_by_day[day].get("p1_stale_seconds", 0)),
+            }
+            for day in kept_days
+        }
+        self.set_state("daily_counters_json", value_text=json.dumps(trimmed), now_utc=now_utc)
+
+    def load_daily_counters(self) -> dict[str, dict[str, int]]:
+        """Load per-local-day operational counters safely (empty dict on missing/corrupt JSON)."""
+        raw = self.get_state_text("daily_counters_json")
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            logger.warning("Corrupt daily_counters_json in calibration_state; starting fresh")
+            return {}
+        if not isinstance(parsed, dict):
+            return {}
+        result: dict[str, dict[str, int]] = {}
+        for day, bucket in parsed.items():
+            if not isinstance(day, str) or not isinstance(bucket, dict):
+                continue
+            try:
+                result[day] = {
+                    "modbus_writes": max(0, int(bucket.get("modbus_writes", 0))),
+                    "bms_glitches": max(0, int(bucket.get("bms_glitches", 0))),
+                    "p1_stale_seconds": max(0, int(bucket.get("p1_stale_seconds", 0))),
+                }
+            except (TypeError, ValueError):
+                continue
+        return result
+
+    def create_backup(
+        self,
+        *,
+        backup_dir: str | Path | None = None,
+        day_str: str | None = None,
+        retention_days: int = 7,
+    ) -> Path | None:
+        """Create a clean, atomic SQLite backup using a separate query-only WAL-safe connection.
+
+        Does NOT acquire `self._lock`, writes to `.tmp` first and atomically replaces the final
+        file with `os.replace()`, and prunes backups older than the newest `retention_days`.
+        """
+        if str(self.db_path) == ":memory:":
+            return None
+
+        target_dir = Path(backup_dir) if backup_dir else (self.db_path.parent / "backups")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        tag = day_str or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        final_path = target_dir / f"venuspilot-{tag}.db"
+        tmp_path = target_dir / f"venuspilot-{tag}.db.tmp"
+
+        src_conn: sqlite3.Connection | None = None
+        dst_conn: sqlite3.Connection | None = None
+        try:
+            # Separate standard connection + PRAGMA query_only=ON (WAL-safe; never touches main RLock)
+            src_conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+            src_conn.execute("PRAGMA query_only = ON;")
+            if tmp_path.exists():
+                tmp_path.unlink()
+            dst_conn = sqlite3.connect(str(tmp_path))
+            src_conn.backup(dst_conn, pages=100, sleep=0.05)
+        finally:
+            if dst_conn is not None:
+                dst_conn.close()
+            if src_conn is not None:
+                src_conn.close()
+
+        os.replace(tmp_path, final_path)
+
+        # Prune older backups, keeping the newest `retention_days`
+        keep = max(1, int(retention_days))
+        existing = sorted(target_dir.glob("venuspilot-*.db"))
+        for old_file in existing[:-keep]:
+            try:
+                old_file.unlink()
+            except OSError as exc:
+                logger.warning("Could not remove old backup %s: %s", old_file, exc)
+
+        logger.info("SQLite backup created at %s (%d backup(s) retained)", final_path, min(len(existing), keep))
+        return final_path
+
     # ------------------------------------------------------------------
     # Table 3: daily_summary
     # ------------------------------------------------------------------
@@ -448,8 +663,9 @@ class Storage:
                     day, base_load_w, pv_factor, measured_rte,
                     charged_kwh, discharged_kwh, savings_eur,
                     pv_pred_kwh, pv_actual_kwh, pv_error_kwh,
-                    mode_switches, modbus_uptime_pct, balanced_full
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    mode_switches, modbus_uptime_pct, balanced_full,
+                    modbus_writes, bms_glitches, p1_stale_seconds
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(day) DO UPDATE SET
                     base_load_w       = excluded.base_load_w,
                     pv_factor         = excluded.pv_factor,
@@ -462,7 +678,10 @@ class Storage:
                     pv_error_kwh      = excluded.pv_error_kwh,
                     mode_switches     = excluded.mode_switches,
                     modbus_uptime_pct = excluded.modbus_uptime_pct,
-                    balanced_full     = excluded.balanced_full
+                    balanced_full     = excluded.balanced_full,
+                    modbus_writes     = excluded.modbus_writes,
+                    bms_glitches      = excluded.bms_glitches,
+                    p1_stale_seconds  = excluded.p1_stale_seconds
                 """,
                 (
                     summary.day,
@@ -478,14 +697,14 @@ class Storage:
                     summary.mode_switches,
                     summary.modbus_uptime_pct,
                     1 if summary.balanced_full else 0,
+                    int(summary.modbus_writes),
+                    int(summary.bms_glitches),
+                    int(summary.p1_stale_seconds),
                 ),
             )
 
-    def get_daily_summary(self, day: str) -> DailySummary | None:
-        with self._lock:
-            row = self._conn.execute("SELECT * FROM daily_summary WHERE day = ?", (day,)).fetchone()
-        if row is None:
-            return None
+    @staticmethod
+    def _row_to_daily_summary(row: sqlite3.Row) -> DailySummary:
         return DailySummary(
             day=row["day"],
             base_load_w=float(row["base_load_w"]),
@@ -500,4 +719,24 @@ class Storage:
             mode_switches=int(row["mode_switches"] or 0),
             modbus_uptime_pct=float(row["modbus_uptime_pct"] or 0.0),
             balanced_full=bool(row["balanced_full"]),
+            modbus_writes=int(row["modbus_writes"] or 0),
+            bms_glitches=int(row["bms_glitches"] or 0),
+            p1_stale_seconds=int(row["p1_stale_seconds"] or 0),
         )
+
+    def get_daily_summary(self, day: str) -> DailySummary | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM daily_summary WHERE day = ?", (day,)).fetchone()
+        if row is None:
+            return None
+        return self._row_to_daily_summary(row)
+
+    def get_recent_daily_summaries(self, days: int = 7) -> list[DailySummary]:
+        """Return up to the `days` most recent daily summary rows in chronological ascending order."""
+        limit = max(1, int(days))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM daily_summary ORDER BY day DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [self._row_to_daily_summary(r) for r in reversed(rows)]

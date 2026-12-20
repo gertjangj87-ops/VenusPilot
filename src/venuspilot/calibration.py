@@ -563,6 +563,9 @@ def build_daily_summary(
     pv_error_kwh: float,
     modbus_uptime_pct: float = 100.0,
     balanced_full: bool = False,
+    modbus_writes: int = 0,
+    bms_glitches: int = 0,
+    p1_stale_seconds: int = 0,
     tz_name: str = "Europe/Amsterdam",
 ) -> DailySummary:
     """Build and persist one mirror row in `daily_summary` for local calendar day `day_str`.
@@ -612,6 +615,9 @@ def build_daily_summary(
         mode_switches=mode_switches,
         modbus_uptime_pct=round(_clamp(safe_uptime, 0.0, 100.0), 1),
         balanced_full=balanced_full,
+        modbus_writes=max(0, int(modbus_writes)),
+        bms_glitches=max(0, int(bms_glitches)),
+        p1_stale_seconds=max(0, int(p1_stale_seconds)),
     )
     storage.upsert_daily_summary(summary)
     return summary

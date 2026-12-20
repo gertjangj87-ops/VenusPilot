@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from venuspilot.config import load_settings
+from venuspilot.config import Settings, load_settings
 from venuspilot.fetcher import fetch_epex_prices, fetch_homey_insights_7d, fetch_pv_forecast
 from venuspilot.modbus import (
     FORCE_MODE_CHARGE,
@@ -30,6 +30,7 @@ from venuspilot.modbus import (
 )
 from venuspilot.models import CalibrationSnapshot
 from venuspilot.planner import build_plan
+from venuspilot.storage import Storage
 
 
 async def _cmd_probe_modbus(
@@ -291,6 +292,101 @@ async def _cmd_probe_homey(*, config_path: str | None) -> int:
     return exit_code
 
 
+def render_report(
+    storage: Storage,
+    settings: Settings,
+    *,
+    days: int = 7,
+    now_utc: datetime | None = None,
+) -> str:
+    """Render a clean ASCII operational & savings report over the last `days` in `daily_summary`."""
+    ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    deg = settings.battery.degradation_eur_per_kwh
+    rows = storage.get_recent_daily_summaries(days=days)
+    cal = storage.load_calibration(settings.calibration)
+
+    lines: list[str] = []
+    lines.append(f"=== VenusPilot Rapport (laatste {days} dagen; afschrijving € {deg:.2f}/kWh ontladen) ===")
+    if not rows:
+        lines.append("  Nog geen afgeronde dagtotalen in daily_summary (draait dagelijks om 03:15).")
+    else:
+        header = (
+            f"{'Dag':<10} | {'Bruto (€)':>9} | {'Netto (€)':>9} | {'Chg kWh':>7} | {'Dis kWh':>7} | "
+            f"{'Sw':>3} | {'MB-wr':>5} | {'Glitch':>6} | {'P1-st(s)':>8}"
+        )
+        sep = "-" * len(header)
+        lines.append(header)
+        lines.append(sep)
+
+        tot_bruto = 0.0
+        tot_netto = 0.0
+        tot_chg = 0.0
+        tot_dis = 0.0
+        tot_sw = 0
+        tot_wr = 0
+        tot_gl = 0
+        tot_p1 = 0
+
+        for r in rows:
+            bruto = r.savings_eur
+            netto = bruto - r.discharged_kwh * deg
+            tot_bruto += bruto
+            tot_netto += netto
+            tot_chg += r.charged_kwh
+            tot_dis += r.discharged_kwh
+            tot_sw += r.mode_switches
+            tot_wr += r.modbus_writes
+            tot_gl += r.bms_glitches
+            tot_p1 += r.p1_stale_seconds
+            lines.append(
+                f"{r.day:<10} | {bruto:>+9.2f} | {netto:>+9.2f} | {r.charged_kwh:>7.2f} | {r.discharged_kwh:>7.2f} | "
+                f"{r.mode_switches:>3d} | {r.modbus_writes:>5d} | {r.bms_glitches:>6d} | {r.p1_stale_seconds:>8d}"
+            )
+
+        n = len(rows)
+        lines.append(sep)
+        lines.append(
+            f"{'Totaal':<10} | {tot_bruto:>+9.2f} | {tot_netto:>+9.2f} | {tot_chg:>7.2f} | {tot_dis:>7.2f} | "
+            f"{tot_sw:>3d} | {tot_wr:>5d} | {tot_gl:>6d} | {tot_p1:>8d}"
+        )
+        lines.append(
+            f"{'Gem/dag':<10} | {tot_bruto / n:>+9.2f} | {tot_netto / n:>+9.2f} | {tot_chg / n:>7.2f} | {tot_dis / n:>7.2f} | "
+            f"{tot_sw / n:>3.1f} | {tot_wr / n:>5.1f} | {tot_gl / n:>6.1f} | {tot_p1 / n:>8.1f}"
+        )
+        lines.append(
+            "  Legenda: Bruto (€) = energierekeningbesparing voor slijtage | "
+            f"Netto (€) = Bruto minus € {deg:.2f}/kWh ontladen | MB-wr = echte Modbus register-writes"
+        )
+
+    prof_str = ", ".join(
+        f"{blk.name}={cal.load_profile_w.get(blk.name, blk.default_w):.0f}W"
+        for blk in settings.calibration.load_profile_blocks
+    )
+    if cal.last_full_balance_at is not None:
+        days_bal = max(0.0, (ts_now - cal.last_full_balance_at).total_seconds() / 86400.0)
+        bal_str = f"{days_bal:.1f} dagen geleden ({cal.last_full_balance_at.strftime('%Y-%m-%d %H:%MZ')})"
+    else:
+        bal_str = "nooit geregistreerd"
+
+    lines.append("")
+    lines.append("Actuele kalibratie & status:")
+    lines.append(f"  5-dagdelen profiel : {prof_str}")
+    lines.append(f"  pv_factor          : {cal.pv_factor:.3f}")
+    lines.append(f"  measured_rte       : {cal.measured_rte * 100.0:.1f}%")
+    lines.append(f"  Laatste 100%-balans: {bal_str}")
+    return "\n".join(lines)
+
+
+def _cmd_report(*, config_path: str | None, days: int) -> int:
+    settings = load_settings(config_path)
+    storage = Storage(settings.storage.db_path)
+    try:
+        print(render_report(storage, settings, days=days))
+        return 0
+    finally:
+        storage.close()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="venuspilot-cli", description="VenusPilot diagnostics CLI")
     parser.add_argument("--config", default=None, help="Pad naar config.yaml")
@@ -317,6 +413,12 @@ def main() -> None:
         help="Read-only check op Homey Local API Bearer token, AVD-device en Insights",
     )
 
+    p_report = sub.add_parser(
+        "report",
+        help="Toon bruto/netto besparing, Modbus-writes, BMS-glitches, P1-stale en kalibratie",
+    )
+    p_report.add_argument("--days", type=int, default=7, help="Aantal recente dagen (default: 7)")
+
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
 
@@ -334,6 +436,9 @@ def main() -> None:
         raise SystemExit(rc)
     if args.command == "probe-homey":
         rc = asyncio.run(_cmd_probe_homey(config_path=args.config))
+        raise SystemExit(rc)
+    if args.command == "report":
+        rc = _cmd_report(config_path=args.config, days=max(1, args.days))
         raise SystemExit(rc)
 
 
