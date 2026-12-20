@@ -30,13 +30,13 @@ def _seed_day_telemetry(
 
         if 1 <= hr < 5:
             spot = 0.04
-            planned = BatteryMode.LADEN
+            planned = BatteryMode.CHARGE
         elif 17 <= hr < 21:
             spot = 0.35
-            planned = BatteryMode.ONTLADEN
+            planned = BatteryMode.DISCHARGE
         else:
             spot = 0.16
-            planned = BatteryMode.NEUTRAAL
+            planned = BatteryMode.HOLD
 
         pv_raw = 800.0 if 10 <= hr < 15 else 0.0
         pv_actual = 720.0 if 10 <= hr < 15 else 0.0  # true_pv_factor = 0.90 vs default 0.85
@@ -45,10 +45,10 @@ def _seed_day_telemetry(
         batt_w = 0.0
         soc_start = soc
         if with_live_battery:
-            if planned == BatteryMode.LADEN and soc < 95.0:
+            if planned == BatteryMode.CHARGE and soc < 95.0:
                 batt_w = 800.0
                 soc = min(100.0, soc + 3.0)
-            elif planned == BatteryMode.ONTLADEN and soc > 14.0:
+            elif planned == BatteryMode.DISCHARGE and soc > 14.0:
                 batt_w = -min(house_w, 800.0)
                 soc = max(12.0, soc - 3.0)
         grid_w = house_w - pv_actual + batt_w
@@ -78,7 +78,7 @@ def test_regret_empty_db_returns_none_and_renders_hint() -> None:
         )
         assert rep is None
         text = render_regret_report(rep, days=7)
-        assert "Onvoldoende complete dagen" in text
+        assert "Insufficient complete days" in text
     finally:
         st.close()
 
@@ -102,7 +102,7 @@ def test_regret_shadow_mode_compares_dumb_planned_and_oracle_and_skips_partial_d
                 pv_forecast_raw_w=0.0,
                 price_buy_eur=0.25,
                 price_sell_eur=0.10,
-                planned_mode="NEUTRAAL",
+                planned_mode="HOLD",
             )
 
         now_utc = datetime(2027, 1, 14, 10, 0, tzinfo=tz).astimezone(timezone.utc)
@@ -121,8 +121,8 @@ def test_regret_shadow_mode_compares_dumb_planned_and_oracle_and_skips_partial_d
         # PV bias diagnostic: actual 720 W vs predicted 800 * 0.85 = 680 W -> bias +40 W, MAE 40 W
         assert rep.pv_mae_w == pytest.approx(40.0, abs=0.5)
         assert rep.pv_bias_w == pytest.approx(40.0, abs=0.5)
-        assert rep.block_load_actual_w["avondpiek"] == pytest.approx(700.0, abs=1.0)
-        assert rep.block_load_actual_w["nacht"] == pytest.approx(400.0, abs=1.0)
+        assert rep.block_load_actual_w["evening_peak"] == pytest.approx(700.0, abs=1.0)
+        assert rep.block_load_actual_w["night"] == pytest.approx(400.0, abs=1.0)
 
         # Lower degradation override (0.03 vs 0.06) increases oracle net savings cleanly
         rep_low_deg = run_regret_analysis(
@@ -132,10 +132,10 @@ def test_regret_shadow_mode_compares_dumb_planned_and_oracle_and_skips_partial_d
         assert rep_low_deg.oracle.net_savings_eur > rep.oracle.net_savings_eur
 
         rendered = render_regret_report(rep, days=7)
-        assert "1. Alleen AstraMeter" in rendered
-        assert "2. VenusPilot (geplande standen)" in rendered
-        assert "4. Perfect-foresight LP-orakel" in rendered
-        assert "3. VenusPilot (live gemeten)" not in rendered
+        assert "1. AstraMeter only" in rendered
+        assert "2. VenusPilot (planned modes)" in rendered
+        assert "4. Perfect-foresight LP oracle" in rendered
+        assert "3. VenusPilot (live metered)" not in rendered
     finally:
         st.close()
 
@@ -159,7 +159,7 @@ def test_regret_live_mode_includes_actual_metered_battery_row() -> None:
         assert rep.live_actual.discharged_kwh > 0.0
         assert rep.regret_live_net_eur is not None
         rendered = render_regret_report(rep, days=7)
-        assert "3. VenusPilot (live gemeten)" in rendered
-        assert "Live gemeten regret" in rendered
+        assert "3. VenusPilot (live metered)" in rendered
+        assert "Live metered regret" in rendered
     finally:
         st.close()

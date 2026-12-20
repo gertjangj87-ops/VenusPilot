@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="nl">
+<html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>VenusPilot — 36u Schema</title>
+  <title>VenusPilot — 36h Schedule</title>
   <style>
     :root {
       --bg: #0f1419;
@@ -11,9 +11,9 @@
       --border: #26323f;
       --text: #e6edf3;
       --muted: #8b9bb0;
-      --laden: #3b82f6;
-      --ontladen: #10b981;
-      --neutraal: #475569;
+      --charge: #3b82f6;
+      --discharge: #10b981;
+      --hold: #475569;
       --ev: #f59e0b;
       --price: #38bdf8;
       --soc: #f8fafc;
@@ -42,13 +42,13 @@
       font-weight: 600;
       padding: 2px 8px;
       border-radius: 999px;
-      background: var(--neutraal);
+      background: var(--hold);
       color: #fff;
     }
-    .badge.LADEN { background: var(--laden); }
-    .badge.ONTLADEN { background: var(--ontladen); }
-    .badge.NEUTRAAL { background: var(--neutraal); }
-    .badge.EV-PAUZE { background: var(--ev); color: #111; }
+    .badge.CHARGE { background: var(--charge); }
+    .badge.DISCHARGE { background: var(--discharge); }
+    .badge.HOLD { background: var(--hold); }
+    .badge.EV_PAUSE { background: var(--ev); color: #111; }
     .badge.shadow { background: #7c3aed; }
     .badge.ev-flag { background: var(--ev); color: #111; }
     .badge.override-flag { background: var(--override); color: #111; }
@@ -120,64 +120,66 @@
   <div class="header">
     <div class="title">
       <span>VenusPilot</span>
-      <span id="mode-badge" class="badge NEUTRAAL">—</span>
+      <span id="mode-badge" class="badge HOLD">—</span>
       <span id="shadow-badge" class="badge shadow" style="display:none">SHADOW MODE</span>
-      <span id="ev-badge" class="badge ev-flag" style="display:none">EV-PAUZE</span>
+      <span id="ev-badge" class="badge ev-flag" style="display:none">EV_PAUSE</span>
       <span id="override-badge" class="badge override-flag" style="display:none">OVERRIDE</span>
       <span id="breaker-badge" class="badge breaker-flag" style="display:none">Modbus Circuit Breaker OPEN</span>
     </div>
-    <div id="updated-at" style="color:var(--muted);font-size:11px">Laden...</div>
+    <div id="updated-at" style="color:var(--muted);font-size:11px">Loading...</div>
   </div>
 
   <div class="stats">
     <div class="stat"><div class="stat-label">SoC</div><div id="st-soc" class="stat-val">—</div></div>
-    <div class="stat"><div class="stat-label">Accu</div><div id="st-pwr" class="stat-val">—</div></div>
-    <div class="stat"><div class="stat-label">Besparing vandaag</div><div id="st-sav" class="stat-val">—</div></div>
+    <div class="stat"><div class="stat-label">Battery</div><div id="st-pwr" class="stat-val">—</div></div>
+    <div class="stat"><div class="stat-label">Savings today</div><div id="st-sav" class="stat-val">—</div></div>
     <div class="stat"><div class="stat-label">Base / PV / RTE</div><div id="st-cal" class="stat-val" style="font-size:12px">—</div></div>
   </div>
 
   <div class="status-strip">
-    <div>Profiel: <strong id="st-profile">—</strong></div>
-    <div>100%-balans: <strong id="st-balance">—</strong></div>
+    <div>Profile: <strong id="st-profile">—</strong></div>
+    <div>100% balance: <strong id="st-balance">—</strong></div>
   </div>
 
   <div class="chart-card">
     <svg id="chart" viewBox="0 0 800 220" preserveAspectRatio="xMidYMid meet"></svg>
     <div class="legend">
-      <span class="legend-item"><span class="dot" style="background:var(--laden)"></span>LADEN</span>
-      <span class="legend-item"><span class="dot" style="background:var(--ontladen)"></span>ONTLADEN</span>
-      <span class="legend-item"><span class="dot" style="background:var(--neutraal)"></span>NEUTRAAL</span>
-      <span class="legend-item"><span class="dot" style="background:var(--ev)"></span>EV-PAUZE</span>
-      <span class="legend-item"><span class="dot" style="background:var(--price);height:3px"></span>Inkoop (€/kWh)</span>
-      <span class="legend-item"><span class="dot" style="background:var(--soc);height:2px"></span>Verwachte SoC (%)</span>
+      <span class="legend-item"><span class="dot" style="background:var(--charge)"></span>CHARGE</span>
+      <span class="legend-item"><span class="dot" style="background:var(--discharge)"></span>DISCHARGE</span>
+      <span class="legend-item"><span class="dot" style="background:var(--hold)"></span>HOLD</span>
+      <span class="legend-item"><span class="dot" style="background:var(--ev)"></span>EV_PAUSE</span>
+      <span class="legend-item"><span class="dot" style="background:var(--price);height:3px"></span>Buy (€/kWh)</span>
+      <span class="legend-item"><span class="dot" style="background:var(--soc);height:2px"></span>Expected SoC (%)</span>
     </div>
     <div id="detail" class="detail">
-      <span class="detail-sub">Tik of beweeg over een kwartierblok voor prijs en reden.</span>
+      <span class="detail-sub">Hover or tap a 15-minute bar to inspect price and reason.</span>
     </div>
   </div>
 
   <script>
     const COLORS = {
-      "LADEN": "#3b82f6",
-      "ONTLADEN": "#10b981",
-      "NEUTRAAL": "#475569",
-      "EV-PAUZE": "#f59e0b"
+      "CHARGE": "#3b82f6",
+      "DISCHARGE": "#10b981",
+      "HOLD": "#475569",
+      "EV_PAUSE": "#f59e0b"
     };
 
     function fmtTime(iso, tz) {
-      return new Intl.DateTimeFormat("nl-NL", {
+      return new Intl.DateTimeFormat("en-GB", {
         timeZone: tz || "Europe/Amsterdam",
         hour: "2-digit",
-        minute: "2-digit"
+        minute: "2-digit",
+        hour12: false
       }).format(new Date(iso));
     }
 
     function fmtDayTime(iso, tz) {
-      return new Intl.DateTimeFormat("nl-NL", {
+      return new Intl.DateTimeFormat("en-GB", {
         timeZone: tz || "Europe/Amsterdam",
         weekday: "short",
         hour: "2-digit",
-        minute: "2-digit"
+        minute: "2-digit",
+        hour12: false
       }).format(new Date(iso));
     }
 
@@ -200,10 +202,10 @@
       right.style.textAlign = "right";
       const rightMain = document.createElement("div");
       rightMain.className = "detail-main";
-      rightMain.textContent = `Inkoop € ${slot.price_buy_eur.toFixed(3)} · Terugl. € ${slot.price_sell_eur.toFixed(3)}`;
+      rightMain.textContent = `Buy € ${slot.price_buy_eur.toFixed(3)} · Export € ${slot.price_sell_eur.toFixed(3)}`;
       const rightSub = document.createElement("div");
       rightSub.className = "detail-sub";
-      rightSub.textContent = `SoC → ${slot.expected_soc_pct.toFixed(0)}% · PV ${pv} W · Last ${loadW} W`;
+      rightSub.textContent = `SoC → ${slot.expected_soc_pct.toFixed(0)}% · PV ${pv} W · Load ${loadW} W`;
       right.append(rightMain, rightSub);
 
       el.replaceChildren(left, right);
@@ -236,7 +238,7 @@
         emptyText.setAttribute("fill", "#8b9bb0");
         emptyText.setAttribute("text-anchor", "middle");
         emptyText.setAttribute("font-size", "14");
-        emptyText.textContent = "Nog geen schema beschikbaar";
+        emptyText.textContent = "No schedule available yet";
         svg.appendChild(emptyText);
         return;
       }
@@ -354,7 +356,7 @@
 
         const badge = document.getElementById("mode-badge");
         badge.textContent = sched.active_mode || "—";
-        badge.className = `badge ${sched.active_mode || "NEUTRAAL"}`;
+        badge.className = `badge ${sched.active_mode || "HOLD"}`;
 
         document.getElementById("shadow-badge").style.display = sched.dry_run ? "inline-block" : "none";
         document.getElementById("ev-badge").style.display = sched.ev_charging ? "inline-block" : "none";
@@ -372,15 +374,15 @@
 
         document.getElementById("st-profile").textContent = fmtLoadProfile(sched.load_profile_w || cal.load_profile_w);
         document.getElementById("st-balance").textContent =
-          sched.days_since_balance != null ? `${sched.days_since_balance.toFixed(1)} d geleden` : "nooit";
+          sched.days_since_balance != null ? `${sched.days_since_balance.toFixed(1)}d ago` : "never";
 
         document.getElementById("updated-at").textContent = sched.generated_at
-          ? `Plan ${fmtTime(sched.generated_at, tz)} (${sched.horizon_quarters || 0} blokken)`
-          : "Wacht op eerste plan";
+          ? `Plan ${fmtTime(sched.generated_at, tz)} (${sched.horizon_quarters || 0} slots)`
+          : "Waiting for first plan";
 
         renderChart(sched.slots || [], tz);
       } catch (err) {
-        document.getElementById("updated-at").textContent = "Verbindingsfout";
+        document.getElementById("updated-at").textContent = "Connection error";
       }
     }
 

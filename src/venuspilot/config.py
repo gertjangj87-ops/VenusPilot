@@ -27,7 +27,7 @@ class PvPlaneConfig(BaseModel):
     Open-Meteo azimuth convention: 0 = South, -90 = East, +90 = West, ±180 = North.
     """
 
-    name: str = "hoofddak"
+    name: str = "main_roof"
     kwp: float = Field(default=4.0, ge=0.0)
     tilt: float = Field(default=35.0, ge=0.0, le=90.0)
     azimuth: float = Field(default=0.0, ge=-180.0, le=180.0)
@@ -89,11 +89,11 @@ class BatteryConfig(BaseModel):
 
 
 class TariffConfig(BaseModel):
-    """2027 Zonneplan dynamic tariff formula (no net metering / saldering).
+    """2027 Zonneplan dynamic tariff formula (no net metering).
 
     - Buy (all-in):  (1 + vat_rate) * epex_bare + buy_markup_eur_kwh + energy_tax_eur_kwh
                      Default = 1.21 * epex_bare + 0.1265
-    - Sell (export): epex_bare + sell_bonus_eur_kwh  (no VAT, no EB, allows negative!)
+    - Sell (export): epex_bare + sell_bonus_eur_kwh  (no VAT, no energy tax, allows negative)
                      Default = epex_bare + 0.0200
     """
 
@@ -159,11 +159,11 @@ class LoadProfileBlockConfig(BaseModel):
 def default_load_profile_blocks() -> list[LoadProfileBlockConfig]:
     """Default 5 configurable daily load-profile blocks (Europe/Amsterdam local time)."""
     return [
-        LoadProfileBlockConfig(name="nacht", start_hour=0, end_hour=7, default_w=400.0, min_w=200.0, max_w=700.0),
-        LoadProfileBlockConfig(name="ochtend", start_hour=7, end_hour=12, default_w=450.0, min_w=200.0, max_w=1200.0),
-        LoadProfileBlockConfig(name="middag", start_hour=12, end_hour=17, default_w=450.0, min_w=200.0, max_w=1500.0),
-        LoadProfileBlockConfig(name="avondpiek", start_hour=17, end_hour=21, default_w=600.0, min_w=200.0, max_w=1500.0),
-        LoadProfileBlockConfig(name="late_avond", start_hour=21, end_hour=24, default_w=450.0, min_w=200.0, max_w=1200.0),
+        LoadProfileBlockConfig(name="night", start_hour=0, end_hour=7, default_w=400.0, min_w=200.0, max_w=700.0),
+        LoadProfileBlockConfig(name="morning", start_hour=7, end_hour=12, default_w=450.0, min_w=200.0, max_w=1200.0),
+        LoadProfileBlockConfig(name="afternoon", start_hour=12, end_hour=17, default_w=450.0, min_w=200.0, max_w=1500.0),
+        LoadProfileBlockConfig(name="evening_peak", start_hour=17, end_hour=21, default_w=600.0, min_w=200.0, max_w=1500.0),
+        LoadProfileBlockConfig(name="late_evening", start_hour=21, end_hour=24, default_w=450.0, min_w=200.0, max_w=1200.0),
     ]
 
 
@@ -173,7 +173,7 @@ class CalibrationConfig(BaseModel):
     load_profile_min_days: int = Field(default=3, ge=1)
     load_profile_blocks: list[LoadProfileBlockConfig] = Field(default_factory=default_load_profile_blocks)
 
-    # Legacy alias fields kept for backwards compatibility (mirror `nacht` block when untouched)
+    # Legacy alias fields kept for backwards compatibility (mirror `night` block when untouched)
     base_load_default_w: float = Field(default=400.0, gt=0.0)
     base_load_min_w: float = Field(default=200.0, gt=0.0)
     base_load_max_w: float = Field(default=700.0, gt=0.0)
@@ -239,9 +239,9 @@ class CalibrationConfig(BaseModel):
 
     @property
     def night_block(self) -> LoadProfileBlockConfig:
-        """Return the `nacht` block (or whichever block starts at hour 0)."""
+        """Return the `night` block (or whichever block starts at hour 0)."""
         for blk in self.load_profile_blocks:
-            if blk.name == "nacht":
+            if blk.name in {"night", "nacht"}:
                 return blk
         return self.load_profile_blocks[0]
 

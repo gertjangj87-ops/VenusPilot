@@ -2,9 +2,9 @@
 
 Compares what VenusPilot achieved (both simulated planned modes — useful already in
 Shadow Mode — and actual metered `batt_ac_avg_w` when running live) against:
-  1. Dumb 24/7 self-consumption (AstraMeter only, always ONTLADEN)
+  1. Dumb 24/7 self-consumption (AstraMeter only, always DISCHARGE)
   2. Perfect-foresight LP oracle (`_solve_lp` with exact actual house load, actual PV,
-     and actual EPEX prices over the full period, respecting EV-PAUZE discharge blocks)
+     and actual EPEX prices over the full period, respecting EV_PAUSE discharge blocks)
 
 Read-only diagnostic tool with zero impact on the 24/7 live controller.
 """
@@ -80,12 +80,12 @@ class RegretReport:
 
 def _parse_mode(raw: str | None) -> BatteryMode:
     if not raw:
-        return BatteryMode.ONTLADEN
+        return BatteryMode.DISCHARGE
     cleaned = raw.removeprefix("SHADOW:").strip().upper()
     try:
         return BatteryMode(cleaned)
     except ValueError:
-        return BatteryMode.ONTLADEN
+        return BatteryMode.DISCHARGE
 
 
 def _extract_quarter_points(
@@ -200,17 +200,17 @@ def _simulate_modes(
         dis = 0.0
         room_ac_in = max(0.0, (e_max - e) / rte)
 
-        if mode == BatteryMode.LADEN:
+        if mode == BatteryMode.CHARGE:
             total_in = min(max_chg_kwh, room_ac_in)
             c_pv = min(pv_surplus, total_in)
             c_grid = max(0.0, total_in - c_pv)
-        elif mode == BatteryMode.ONTLADEN:
+        elif mode == BatteryMode.DISCHARGE:
             if pv_surplus > 0.0:
                 c_pv = min(pv_surplus, max_chg_kwh, room_ac_in)
             elif net_load > 0.0:
                 dis = min(net_load, max_dis_kwh, e)
         else:
-            # NEUTRAAL or EV-PAUZE: blocks discharging, still absorbs PV surplus
+            # HOLD or EV_PAUSE: blocks discharging, still absorbs PV surplus
             if pv_surplus > 0.0:
                 c_pv = min(pv_surplus, max_chg_kwh, room_ac_in)
 
@@ -323,7 +323,7 @@ def run_regret_analysis(
     # 1. Dumb 24/7 self-consumption (AstraMeter only)
     dumb_totals = _simulate_modes(
         points,
-        modes=[BatteryMode.ONTLADEN] * len(points),
+        modes=[BatteryMode.DISCHARGE] * len(points),
         battery_cfg=batt,
         rte=rte,
         degradation=deg,
@@ -331,7 +331,7 @@ def run_regret_analysis(
         terminal_value=terminal_value,
     )
 
-    # 2. VenusPilot logged planned modes replayed on exact actual load & PV (works in Shadow Mode too!)
+    # 2. VenusPilot logged planned modes replayed on exact actual load & PV (works in Shadow Mode too)
     planned_totals = _simulate_modes(
         points,
         modes=[p.planned_mode for p in points],
@@ -462,22 +462,22 @@ def run_regret_analysis(
 
 
 def render_regret_report(report: RegretReport | None, *, days: int = 14) -> str:
-    """Format a RegretReport as a crisp Dutch ASCII diagnostic table."""
+    """Format a RegretReport as a crisp English ASCII diagnostic table."""
     if report is None:
         return (
-            f"=== VenusPilot Regret-analyse (laatste {days} dagen) ===\n"
-            "  Onvoldoende complete dagen in telemetry_15m (min. 1 dag met >= 72 geldige kwartieren\n"
-            "  met grid_avg_w, prijzen en PV-data vereist). Draai eerst enkele dagen Shadow Mode of live."
+            f"=== VenusPilot Regret Analysis (last {days} days) ===\n"
+            "  Insufficient complete days in telemetry_15m (requires at least 1 day with >= 72 valid\n"
+            "  quarters containing grid_avg_w, prices, and PV data). Run Shadow Mode or live first."
         )
 
     lines: list[str] = [
-        f"=== VenusPilot Offline Regret-analyse ({report.days_analyzed} volledige dagen / "
-        f"{report.quarters_analyzed} kwartieren; overgeslagen: {report.days_skipped} d) ===",
-        f"  Parameters: afschrijving € {report.degradation_eur_per_kwh:.2f}/kWh | "
-        f"RTE {report.rte_used * 100.0:.1f}% | start-SoC {report.start_soc_pct:.0f}% | "
+        f"=== VenusPilot Offline Regret Analysis ({report.days_analyzed} complete days / "
+        f"{report.quarters_analyzed} quarters; skipped: {report.days_skipped} d) ===",
+        f"  Parameters: degradation € {report.degradation_eur_per_kwh:.2f}/kWh | "
+        f"RTE {report.rte_used * 100.0:.1f}% | start SoC {report.start_soc_pct:.0f}% | "
         f"v_end € {report.terminal_value_eur_kwh:.3f}/kWh",
         "",
-        f"{'Strategie':<34} | {'Bruto (€)':>9} | {'Netto (€)':>9} | {'Chg kWh':>7} | {'Dis kWh':>7} | {'Eind-SoC':>8}",
+        f"{'Strategy':<34} | {'Gross (€)':>9} | {'Net (€)':>9} | {'Chg kWh':>7} | {'Dis kWh':>7} | {'End SoC':>8}",
         "-" * 88,
     ]
 
@@ -487,53 +487,53 @@ def render_regret_report(report: RegretReport | None, *, days: int = 14) -> str:
             f"{st.charged_kwh:>7.1f} | {st.discharged_kwh:>7.1f} | {st.end_soc_pct:>7.1f}%"
         )
 
-    lines.append(_row("1. Alleen AstraMeter (dom 24/7)", report.dumb))
-    lines.append(_row("2. VenusPilot (geplande standen)", report.planned))
+    lines.append(_row("1. AstraMeter only (dumb 24/7)", report.dumb))
+    lines.append(_row("2. VenusPilot (planned modes)", report.planned))
     if report.live_actual is not None:
-        lines.append(_row("3. VenusPilot (live gemeten)", report.live_actual))
-    lines.append(_row("4. Perfect-foresight LP-orakel", report.oracle))
+        lines.append(_row("3. VenusPilot (live metered)", report.live_actual))
+    lines.append(_row("4. Perfect-foresight LP oracle", report.oracle))
     lines.append("-" * 88)
 
     per_day_regret = report.regret_planned_net_eur / max(1, report.days_analyzed)
     vp_vs_dumb = report.planned.net_savings_eur - report.dumb.net_savings_eur
-    cap_str = f" ({report.oracle_capture_pct:.1f}% van orakel)" if report.oracle_capture_pct is not None else ""
+    cap_str = f" ({report.oracle_capture_pct:.1f}% of oracle)" if report.oracle_capture_pct is not None else ""
     lines.append(
-        f"  Netto meerwaarde vs. dom   : € {vp_vs_dumb:+.2f} over {report.days_analyzed}d "
-        f"(€ {vp_vs_dumb / max(1, report.days_analyzed):+.2f}/dag)"
+        f"  Net gain vs. dumb 24/7     : € {vp_vs_dumb:+.2f} over {report.days_analyzed}d "
+        f"(€ {vp_vs_dumb / max(1, report.days_analyzed):+.2f}/day)"
     )
     lines.append(
-        f"  Netto regret vs. orakel    : € {report.regret_planned_net_eur:.2f} over {report.days_analyzed}d "
-        f"(€ {per_day_regret:.2f}/dag){cap_str}"
+        f"  Net regret vs. oracle      : € {report.regret_planned_net_eur:.2f} over {report.days_analyzed}d "
+        f"(€ {per_day_regret:.2f}/day){cap_str}"
     )
     if report.regret_live_net_eur is not None:
         lines.append(
-            f"  Live gemeten regret        : € {report.regret_live_net_eur:.2f} over {report.days_analyzed}d "
-            f"(€ {report.regret_live_net_eur / max(1, report.days_analyzed):.2f}/dag)"
+            f"  Live metered regret        : € {report.regret_live_net_eur:.2f} over {report.days_analyzed}d "
+            f"(€ {report.regret_live_net_eur / max(1, report.days_analyzed):.2f}/day)"
         )
 
     lines.append("")
-    lines.append("Diagnose (oorzaken van eventuele regret):")
+    lines.append("Diagnostics (sources of remaining regret):")
     if report.pv_mae_w is not None and report.pv_bias_w is not None:
         lines.append(
-            f"  PV-voorspelling (daglicht) : MAE {report.pv_mae_w:.0f} W | bias {report.pv_bias_w:+.0f} W "
-            "(+ = meer echte zon dan voorspeld)"
+            f"  PV forecast (daylight)     : MAE {report.pv_mae_w:.0f} W | bias {report.pv_bias_w:+.0f} W "
+            "(+ = more actual sun than predicted)"
         )
     else:
-        lines.append("  PV-voorspelling (daglicht) : onvoldoende gepaarde daglichtkwartieren")
+        lines.append("  PV forecast (daylight)     : insufficient paired daylight quarters")
 
     if report.block_load_actual_w:
         parts = [
-            f"{name}: echt {actual:.0f}W vs profiel {report.block_load_profile_w.get(name, 0.0):.0f}W"
+            f"{name}: actual {actual:.0f}W vs profile {report.block_load_profile_w.get(name, 0.0):.0f}W"
             for name, actual in report.block_load_actual_w.items()
         ]
-        lines.append("  Huisverbruik per dagdeel   : " + " | ".join(parts))
+        lines.append("  House load per block       : " + " | ".join(parts))
 
     if math.isfinite(per_day_regret) and per_day_regret <= 0.10:
         lines.append(
-            "  Conclusie                  : Regret <= € 0,10/dag — het 5-dagdelen LP zit al dicht bij het plafond."
+            "  Summary                    : Regret <= € 0.10/day — the 5-block LP is already close to its ceiling."
         )
     else:
         lines.append(
-            "  Conclusie                  : Regret > € 0,10/dag — check bovenstaande PV-bias en dagdeel-afwijkingen."
+            "  Summary                    : Regret > € 0.10/day — inspect PV bias and block-load deviations above."
         )
     return "\n".join(lines)

@@ -128,11 +128,11 @@ async def test_shadow_mode_never_writes_modbus_registers(caplog) -> None:
 
     with caplog.at_level("INFO", logger="venuspilot.modbus"):
         ok, did_write = await driver.apply_mode(
-            ModeCommand(mode=BatteryMode.LADEN, charge_power_w=800, target_soc_pct=85, reason="Goedkoop netladen")
+            ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=800, target_soc_pct=85, reason="Cheap grid charge")
         )
         # Same mode/power/target with different reason MUST NOT re-log (write-on-change!)
         ok2, did_write2 = await driver.apply_mode(
-            ModeCommand(mode=BatteryMode.LADEN, charge_power_w=800, target_soc_pct=85, reason="Andere reden")
+            ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=800, target_soc_pct=85, reason="Another reason")
         )
     assert ok is True and ok2 is True
     assert did_write is False and did_write2 is False
@@ -140,18 +140,18 @@ async def test_shadow_mode_never_writes_modbus_registers(caplog) -> None:
     shadow_logs = [r.message for r in caplog.records if "[SHADOW MODE]" in r.message]
     assert len(shadow_logs) == 1
     assert "42011=85" in shadow_logs[0]
-    assert "Goedkoop netladen" in shadow_logs[0]
+    assert "Cheap grid charge" in shadow_logs[0]
 
 
 @pytest.mark.asyncio
-async def test_laden_write_order_includes_42011_and_write_on_change() -> None:
+async def test_charge_write_order_includes_42011_and_write_on_change() -> None:
     fake = _FakeModbusClient()
     driver = MarstekModbusDriver(
         ModbusConfig(dry_run=False, readback_delay_s=0.0, enable_rs485_before_force_mode=True),
         BatteryConfig(),
         client=fake,
     )
-    cmd = ModeCommand(mode=BatteryMode.LADEN, charge_power_w=780, target_soc_pct=82)
+    cmd = ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=780, target_soc_pct=82)
     ok, did_write = await driver.apply_mode(cmd)
     assert ok is True
     assert did_write is True
@@ -181,7 +181,7 @@ async def test_readback_accepts_42010_auto_reset_when_target_soc_reached() -> No
         client=fake,
     )
     ok, did_write = await driver.apply_mode(
-        ModeCommand(mode=BatteryMode.LADEN, charge_power_w=800, target_soc_pct=85)
+        ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=800, target_soc_pct=85)
     )
     assert ok is True
     assert did_write is True
@@ -189,14 +189,14 @@ async def test_readback_accepts_42010_auto_reset_when_target_soc_reached() -> No
 
 
 @pytest.mark.asyncio
-async def test_neutraal_strategies() -> None:
+async def test_hold_strategies() -> None:
     fake = _FakeModbusClient()
     driver_self = MarstekModbusDriver(
         ModbusConfig(dry_run=False, readback_delay_s=0.0, neutral_strategy=NeutralStrategy.MAX_DISCHARGE_ZERO),
         BatteryConfig(),
         client=fake,
     )
-    ok, _ = await driver_self.apply_mode(ModeCommand(mode=BatteryMode.NEUTRAAL))
+    ok, _ = await driver_self.apply_mode(ModeCommand(mode=BatteryMode.HOLD))
     assert ok is True
     assert fake.regs[REG_USER_WORK_MODE] == WORK_MODE_SELF_CONSUMPTION
     assert fake.regs[REG_MAX_DISCHARGE_W] == 0
@@ -208,7 +208,7 @@ async def test_neutraal_strategies() -> None:
         BatteryConfig(),
         client=fake2,
     )
-    ok2, _ = await driver_fb.apply_mode(ModeCommand(mode=BatteryMode.EV_PAUZE))
+    ok2, _ = await driver_fb.apply_mode(ModeCommand(mode=BatteryMode.EV_PAUSE))
     assert ok2 is True
     assert fake2.regs[REG_RS485_CONTROL] == RS485_ENABLE
     assert fake2.regs[REG_FORCE_MODE] == FORCE_MODE_STOP
@@ -244,11 +244,11 @@ def test_balance_monitor_taper_and_timeout() -> None:
     assert mon.status(t0 - timedelta(days=8), now_utc=t0) == (True, False)
     assert mon.status(t0 - timedelta(days=15), now_utc=t0) == (True, True)
 
-    # Item 5: 15 min in NEUTRAAL peak pause (is_actively_charging_context=False) at 99% / 0 W MUST NOT complete!
+    # Item 5: 15 min in HOLD peak pause (is_actively_charging_context=False) at 99% / 0 W MUST NOT complete!
     assert mon.observe(soc_pct=99.0, ac_power_w=0, is_actively_charging_context=False, now_mono=1000.0) is False
     assert mon.observe(soc_pct=99.0, ac_power_w=0, is_actively_charging_context=False, now_mono=1900.0) is False
 
-    # 10 min in LADEN (is_actively_charging_context=True) at 99% / 30 W DOES complete!
+    # 10 min in CHARGE (is_actively_charging_context=True) at 99% / 30 W DOES complete!
     assert mon.observe(soc_pct=99.0, ac_power_w=30, is_actively_charging_context=True, now_mono=2000.0) is False
     assert mon.observe(soc_pct=99.0, ac_power_w=30, is_actively_charging_context=True, now_mono=2600.0) is True
 
@@ -256,27 +256,27 @@ def test_balance_monitor_taper_and_timeout() -> None:
     assert mon.observe(soc_pct=98.0, ac_power_w=120, is_actively_charging_context=True, now_mono=3000.0) is False
     assert mon.observe(soc_pct=98.0, ac_power_w=120, is_actively_charging_context=True, now_mono=3000.0 + 7200.0) is True
 
-    # Firmware auto-reset during LADEN at SoC >= 99% also advances completion
+    # Firmware auto-reset during CHARGE at SoC >= 99% also advances completion
     assert mon.observe(soc_pct=99.5, ac_power_w=0, is_actively_charging_context=False, firmware_reset_done=True, now_mono=11000.0) is False
     assert mon.observe(soc_pct=99.5, ac_power_w=0, is_actively_charging_context=False, firmware_reset_done=True, now_mono=11600.0) is True
 
 
 @pytest.mark.asyncio
-async def test_leaving_laden_writes_42010_zero_before_42000_disable() -> None:
-    """Item 8: Leaving LADEN -> ONTLADEN or NEUTRAAL always writes 42010=0 BEFORE 42000=0x55BB."""
+async def test_leaving_charge_writes_42010_zero_before_42000_disable() -> None:
+    """Item 8: Leaving CHARGE -> DISCHARGE or HOLD always writes 42010=0 BEFORE 42000=0x55BB."""
     fake = _FakeModbusClient()
     driver = MarstekModbusDriver(
         ModbusConfig(dry_run=False, readback_delay_s=0.0),
         BatteryConfig(),
         client=fake,
     )
-    # Enter LADEN first
-    ok, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.LADEN, charge_power_w=800, target_soc_pct=90))
+    # Enter CHARGE first
+    ok, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=800, target_soc_pct=90))
     assert ok is True
 
-    # Leave LADEN -> ONTLADEN
+    # Leave CHARGE -> DISCHARGE
     fake.writes.clear()
-    ok2, did_write = await driver.apply_mode(ModeCommand(mode=BatteryMode.ONTLADEN))
+    ok2, did_write = await driver.apply_mode(ModeCommand(mode=BatteryMode.DISCHARGE))
     assert ok2 is True and did_write is True
     addrs = [a for a, _ in fake.writes]
     assert REG_FORCE_MODE in addrs and REG_RS485_CONTROL in addrs
@@ -284,10 +284,10 @@ async def test_leaving_laden_writes_42010_zero_before_42000_disable() -> None:
     assert dict(fake.writes)[REG_FORCE_MODE] == FORCE_MODE_STOP
     assert dict(fake.writes)[REG_RS485_CONTROL] == RS485_DISABLE
 
-    # Re-enter LADEN, then leave LADEN -> NEUTRAAL
-    await driver.apply_mode(ModeCommand(mode=BatteryMode.LADEN, charge_power_w=800, target_soc_pct=90))
+    # Re-enter CHARGE, then leave CHARGE -> HOLD
+    await driver.apply_mode(ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=800, target_soc_pct=90))
     fake.writes.clear()
-    ok3, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.NEUTRAAL))
+    ok3, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.HOLD))
     assert ok3 is True
     addrs_n = [a for a, _ in fake.writes]
     assert addrs_n.index(REG_FORCE_MODE) < addrs_n.index(REG_RS485_CONTROL)
@@ -296,34 +296,34 @@ async def test_leaving_laden_writes_42010_zero_before_42000_disable() -> None:
 
 @pytest.mark.asyncio
 async def test_per_register_write_on_change_and_reconnect_reset() -> None:
-    """Item 9: ONTLADEN <-> NEUTRAAL writes ONLY 44003; reconnect clears cache and writes full sequence."""
+    """Item 9: DISCHARGE <-> HOLD writes ONLY 44003; reconnect clears cache and writes full sequence."""
     fake = _FakeModbusClient()
     driver = MarstekModbusDriver(
         ModbusConfig(dry_run=False, readback_delay_s=0.0),
         BatteryConfig(),
         client=fake,
     )
-    # Cold start: writes full ONTLADEN sequence
-    ok, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.ONTLADEN))
+    # Cold start: writes full DISCHARGE sequence
+    ok, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.DISCHARGE))
     assert ok is True
     assert len(fake.writes) == 5
 
-    # Switch ONTLADEN -> NEUTRAAL: MUST write ONLY 44003=0
+    # Switch DISCHARGE -> HOLD: MUST write ONLY 44003=0
     fake.writes.clear()
-    ok2, did_write2 = await driver.apply_mode(ModeCommand(mode=BatteryMode.NEUTRAAL))
+    ok2, did_write2 = await driver.apply_mode(ModeCommand(mode=BatteryMode.HOLD))
     assert ok2 is True and did_write2 is True
     assert fake.writes == [(REG_MAX_DISCHARGE_W, 0)]
 
-    # Switch NEUTRAAL -> ONTLADEN: MUST write ONLY 44003=800
+    # Switch HOLD -> DISCHARGE: MUST write ONLY 44003=800
     fake.writes.clear()
-    ok3, did_write3 = await driver.apply_mode(ModeCommand(mode=BatteryMode.ONTLADEN))
+    ok3, did_write3 = await driver.apply_mode(ModeCommand(mode=BatteryMode.DISCHARGE))
     assert ok3 is True and did_write3 is True
     assert fake.writes == [(REG_MAX_DISCHARGE_W, 800)]
 
     # Simulate Modbus disconnect/reconnect -> cache cleared -> full sequence written again!
     fake.connected = False
     fake.writes.clear()
-    ok4, did_write4 = await driver.apply_mode(ModeCommand(mode=BatteryMode.NEUTRAAL))
+    ok4, did_write4 = await driver.apply_mode(ModeCommand(mode=BatteryMode.HOLD))
     assert ok4 is True and did_write4 is True
     assert len(fake.writes) == 5
     assert fake.writes[0] == (REG_FORCE_MODE, FORCE_MODE_STOP)
@@ -341,15 +341,15 @@ def test_balance_monitor_pauses_cumulative_timeout_and_tolerates_single_oscillat
         )
     )
 
-    # Accumulate 70 min at SoC 98.5% in LADEN
+    # Accumulate 70 min at SoC 98.5% in CHARGE
     assert mon.observe(soc_pct=98.5, ac_power_w=120, is_actively_charging_context=True, now_mono=1000.0) is False
     assert mon.observe(soc_pct=98.5, ac_power_w=120, is_actively_charging_context=True, now_mono=1000.0 + 70 * 60.0) is False
 
-    # 30-min peak pause in NEUTRAAL at SoC 98.5% / 0 W -> pauses without completing OR wiping 70m!
+    # 30-min peak pause in HOLD at SoC 98.5% / 0 W -> pauses without completing OR wiping 70m!
     assert mon.observe(soc_pct=98.5, ac_power_w=0, is_actively_charging_context=False, now_mono=1000.0 + 85 * 60.0) is False
     assert mon.observe(soc_pct=98.5, ac_power_w=0, is_actively_charging_context=False, now_mono=1000.0 + 100 * 60.0) is False
 
-    # Resume LADEN -> needs only 50 more minutes (70 + 50 = 120 min), not a full 120 min!
+    # Resume CHARGE -> needs only 50 more minutes (70 + 50 = 120 min), not a full 120 min!
     assert mon.observe(soc_pct=98.5, ac_power_w=120, is_actively_charging_context=True, now_mono=1000.0 + 105 * 60.0) is False
     assert mon.observe(soc_pct=98.5, ac_power_w=120, is_actively_charging_context=True, now_mono=1000.0 + 155 * 60.0) is True
 
@@ -367,8 +367,8 @@ def test_balance_monitor_pauses_cumulative_timeout_and_tolerates_single_oscillat
 
 
 @pytest.mark.asyncio
-async def test_poll_seeds_cold_start_cache_detects_drift_and_retries_laden_after_auto_reset() -> None:
-    """Audit 3.1, 3.3, 3.4: Cold-start poll avoids 42010=0 write; drift triggers recovery; LADEN not skipped after 42010->0."""
+async def test_poll_seeds_cold_start_cache_detects_drift_and_retries_charge_after_auto_reset() -> None:
+    """Audit 3.1, 3.3, 3.4: Cold-start poll avoids 42010=0 write; drift triggers recovery; CHARGE not skipped after 42010->0."""
     fake = _FakeModbusClient(auto_reset_force_at_target=True)
     driver = MarstekModbusDriver(
         ModbusConfig(dry_run=False, readback_delay_s=0.0, inter_request_delay_ms=0),
@@ -378,8 +378,8 @@ async def test_poll_seeds_cold_start_cache_detects_drift_and_retries_laden_after
 
     # 1. Audit 3.3: Cold-start poll seeds cache (42010=0, 42000=0x55BB, 43000=1, 44002=800, 44003=800)
     await driver.poll()
-    # Applying NEUTRAAL now writes ONLY 44003=0 (does NOT write 42010=0 while 42000==0x55BB!)
-    ok, did_write = await driver.apply_mode(ModeCommand(mode=BatteryMode.NEUTRAAL))
+    # Applying HOLD now writes ONLY 44003=0 (does NOT write 42010=0 while 42000==0x55BB!)
+    ok, did_write = await driver.apply_mode(ModeCommand(mode=BatteryMode.HOLD))
     assert ok is True and did_write is True
     assert fake.writes == [(REG_MAX_DISCHARGE_W, 0)]
 
@@ -388,20 +388,20 @@ async def test_poll_seeds_cold_start_cache_detects_drift_and_retries_laden_after
     await driver.poll()
     assert driver.consume_drift() is True
     assert driver.last_verified_registers == {}
-    # Recovery apply_mode re-writes full NEUTRAAL sequence
+    # Recovery apply_mode re-writes full HOLD sequence
     fake.writes.clear()
-    ok2, did_write2 = await driver.apply_mode(ModeCommand(mode=BatteryMode.NEUTRAAL))
+    ok2, did_write2 = await driver.apply_mode(ModeCommand(mode=BatteryMode.HOLD))
     assert ok2 is True and did_write2 is True
     assert fake.regs[REG_MAX_DISCHARGE_W] == 0
 
-    # 3. Audit 3.1 exemption + 3.4 LADEN-skip fix:
-    # Ramp SoC smoothly (avoiding >15% BMS glitch filter) up to 85%, then enter LADEN (target=85)
+    # 3. Audit 3.1 exemption + 3.4 CHARGE-skip fix:
+    # Ramp SoC smoothly (avoiding >15% BMS glitch filter) up to 85%, then enter CHARGE (target=85)
     # -> firmware auto-resets 42010 -> 0
     for soc_step in (62, 74, 85):
         fake.regs[REG_BATT_SOC] = soc_step
         await driver.poll()
-    cmd_laden = ModeCommand(mode=BatteryMode.LADEN, charge_power_w=800, target_soc_pct=85)
-    ok3, _ = await driver.apply_mode(cmd_laden)
+    cmd_charge = ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=800, target_soc_pct=85)
+    ok3, _ = await driver.apply_mode(cmd_charge)
     assert ok3 is True
     assert fake.regs[REG_FORCE_MODE] == FORCE_MODE_STOP
 
@@ -409,10 +409,10 @@ async def test_poll_seeds_cold_start_cache_detects_drift_and_retries_laden_after
     await driver.poll()
     assert driver.consume_drift() is False
 
-    # Later SoC drops smoothly to 70% and planner emits the EXACT SAME LADEN command -> MUST NOT skip!
+    # Later SoC drops smoothly to 70% and planner emits the EXACT SAME CHARGE command -> MUST NOT skip!
     fake.regs[REG_BATT_SOC] = 72
     fake.writes.clear()
-    ok4, did_write4 = await driver.apply_mode(cmd_laden)
+    ok4, did_write4 = await driver.apply_mode(cmd_charge)
     assert ok4 is True and did_write4 is True
     assert (REG_FORCE_MODE, FORCE_MODE_CHARGE) in fake.writes
     assert fake.regs[REG_FORCE_MODE] == FORCE_MODE_CHARGE
@@ -463,7 +463,7 @@ async def test_modbus_defaults_keepalive_and_apply_mode_closes_socket_on_error()
     driver = MarstekModbusDriver(cfg, BatteryConfig(), client=fake)
 
     with pytest.raises(TimeoutError):
-        await driver.apply_mode(ModeCommand(mode=BatteryMode.NEUTRAAL))
+        await driver.apply_mode(ModeCommand(mode=BatteryMode.HOLD))
 
     # Socket MUST have received SO_KEEPALIVE + idle/intvl/cnt AND been closed on error!
     assert (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) in sockopts
@@ -483,10 +483,10 @@ async def test_modbus_applying_mode_guard_and_drift_circuit_breaker() -> None:
         BatteryConfig(),
         client=fake,
     )
-    # Seed initial state as ONTLADEN cleanly first
+    # Seed initial state as DISCHARGE cleanly first
     fake.ignore_writes_to.clear()
     await driver.poll(now_mono=100.0)
-    ok, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.ONTLADEN), now_mono=100.0)
+    ok, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.DISCHARGE), now_mono=100.0)
     assert ok is True
 
     # 1. `_applying_mode` suppresses false drift during 3s read-back window
@@ -499,11 +499,11 @@ async def test_modbus_applying_mode_guard_and_drift_circuit_breaker() -> None:
     # 2. Now firmware refuses writes to 44003 (stuck at 800) -> 3 consecutive apply_mode failures open circuit breaker!
     fake.regs[REG_MAX_DISCHARGE_W] = 800
     fake.ignore_writes_to.add(REG_MAX_DISCHARGE_W)
-    cmd_neutral = ModeCommand(mode=BatteryMode.NEUTRAAL)
-    # Force `_last_applied` to NEUTRAAL via first failed attempt then two more on same cmd
-    driver._last_applied = cmd_neutral
+    cmd_hold = ModeCommand(mode=BatteryMode.HOLD)
+    # Force `_last_applied` to HOLD via first failed attempt then two more on same cmd
+    driver._last_applied = cmd_hold
     for i, t_mono in enumerate((200.0, 240.0, 600.0), start=1):
-        ok_f, _ = await driver.apply_mode(cmd_neutral, now_mono=t_mono)
+        ok_f, _ = await driver.apply_mode(cmd_hold, now_mono=t_mono)
         assert ok_f is False
         assert driver.drift_circuit_open is (i >= 3)
 
@@ -529,7 +529,7 @@ async def test_modbus_applying_mode_guard_and_drift_circuit_breaker() -> None:
 
     # Reset trigger (a): new ModeCommand resets circuit breaker!
     driver._drift_circuit_open = True
-    ok_new, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.ONTLADEN), now_mono=4300.0)
+    ok_new, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.DISCHARGE), now_mono=4300.0)
     assert ok_new is True
     assert driver.drift_circuit_open is False
 
@@ -593,7 +593,7 @@ async def test_balance_monitor_97pct_dip_3poll_hysteresis_persistence_and_98pct_
     fake.regs[REG_FORCE_MODE] = FORCE_MODE_STOP
     fake.ignore_writes_to.add(REG_FORCE_MODE)  # Firmware immediately resets 42010 -> 0 at 98%
     driver = MarstekModbusDriver(cfg, BatteryConfig(), client=fake)
-    ok, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.LADEN, charge_power_w=800, target_soc_pct=100))
+    ok, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=800, target_soc_pct=100))
     assert ok is True
     await driver.poll()
     assert driver.consume_drift() is False
@@ -651,18 +651,18 @@ async def test_modbus_charge_power_is_none_default_vs_explicit_value() -> None:
         client=fake,
     )
     ok_explicit, _ = await driver.apply_mode(
-        ModeCommand(mode=BatteryMode.LADEN, charge_power_w=400, target_soc_pct=85)
+        ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=400, target_soc_pct=85)
     )
     assert ok_explicit is True
     assert fake.regs[REG_FORCE_CHARGE_W] == 400
 
     ok_zero, _ = await driver.apply_mode(
-        ModeCommand(mode=BatteryMode.LADEN, charge_power_w=0, target_soc_pct=85)
+        ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=0, target_soc_pct=85)
     )
     assert ok_zero is True
     assert fake.regs[REG_FORCE_CHARGE_W] == 0
 
-    ok_default, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.LADEN, target_soc_pct=85))
+    ok_default, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.CHARGE, target_soc_pct=85))
     assert ok_default is True
     assert fake.regs[REG_FORCE_CHARGE_W] == 800
 
@@ -676,15 +676,15 @@ async def test_circuit_breaker_uses_last_attempted_blocks_4th_same_cmd_and_reset
         BatteryConfig(),
         client=fake,
     )
-    # Start cleanly in ONTLADEN (`_last_applied == ONTLADEN`)
-    ok_init, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.ONTLADEN), now_mono=100.0)
+    # Start cleanly in DISCHARGE (`_last_applied == DISCHARGE`)
+    ok_init, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.DISCHARGE), now_mono=100.0)
     assert ok_init is True
 
-    # Firmware now refuses writes to 44003 -> switching to NEUTRAAL fails 3 consecutive times (`_last_applied` stays ONTLADEN!)
+    # Firmware now refuses writes to 44003 -> switching to HOLD fails 3 consecutive times (`_last_applied` stays DISCHARGE!)
     fake.ignore_writes_to.add(REG_MAX_DISCHARGE_W)
-    cmd_neutral = ModeCommand(mode=BatteryMode.NEUTRAAL)
+    cmd_hold = ModeCommand(mode=BatteryMode.HOLD)
     for idx, t in enumerate((200.0, 260.0, 600.0), start=1):
-        ok, did_write = await driver.apply_mode(cmd_neutral, now_mono=t)
+        ok, did_write = await driver.apply_mode(cmd_hold, now_mono=t)
         assert ok is False and did_write is True
         if idx < 3:
             assert driver.drift_circuit_open is False
@@ -692,26 +692,26 @@ async def test_circuit_breaker_uses_last_attempted_blocks_4th_same_cmd_and_reset
 
     # 4th call with the SAME failing command within 60m -> MUST NOT reset breaker and MUST do ZERO writes!
     fake.writes.clear()
-    ok4, did_write4 = await driver.apply_mode(cmd_neutral, now_mono=900.0)
+    ok4, did_write4 = await driver.apply_mode(cmd_hold, now_mono=900.0)
     assert ok4 is False
     assert did_write4 is False
     assert fake.writes == []
     assert driver.drift_circuit_open is True
 
-    # A DIFFERENT command (LADEN) DOES reset the circuit breaker and writes normally
-    ok_laden, did_write_laden = await driver.apply_mode(
-        ModeCommand(mode=BatteryMode.LADEN, charge_power_w=800, target_soc_pct=90),
+    # A DIFFERENT command (CHARGE) DOES reset the circuit breaker and writes normally
+    ok_charge, did_write_charge = await driver.apply_mode(
+        ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=800, target_soc_pct=90),
         now_mono=910.0,
     )
-    assert ok_laden is True and did_write_laden is True
+    assert ok_charge is True and did_write_charge is True
     assert driver.drift_circuit_open is False
 
-    # Trip breaker on NEUTRAAL again, then verify `force=True` DOES reset breaker and writes!
+    # Trip breaker on HOLD again, then verify `force=True` DOES reset breaker and writes!
     for t in (1000.0, 1060.0, 1400.0):
-        await driver.apply_mode(cmd_neutral, now_mono=t)
+        await driver.apply_mode(cmd_hold, now_mono=t)
     assert driver.drift_circuit_open is True
     fake.ignore_writes_to.clear()
-    ok_forced, did_write_forced = await driver.apply_mode(cmd_neutral, force=True, now_mono=1500.0)
+    ok_forced, did_write_forced = await driver.apply_mode(cmd_hold, force=True, now_mono=1500.0)
     assert ok_forced is True and did_write_forced is True
     assert driver.drift_circuit_open is False
 
@@ -727,7 +727,7 @@ async def test_commit2_modbus_soc_65535_guard_is_settled_full_drift_reset_sentin
     assert filt.filter(55.0) == 55.0
     assert filt.is_settled is True
 
-    # 2. soc_raw=65535 (0xFFFF) during LADEN read-back with force_mode=0 MUST NOT pass as target_reached!
+    # 2. soc_raw=65535 (0xFFFF) during CHARGE read-back with force_mode=0 MUST NOT pass as target_reached!
     fake = _FakeModbusClient()
     fake.regs[REG_BATT_SOC] = 65535
     fake.ignore_writes_to.add(REG_FORCE_MODE)  # force_mode remains 0!
@@ -736,13 +736,13 @@ async def test_commit2_modbus_soc_65535_guard_is_settled_full_drift_reset_sentin
         BatteryConfig(),
         client=fake,
     )
-    cmd_laden = ModeCommand(mode=BatteryMode.LADEN, charge_power_w=800, target_soc_pct=85)
+    cmd_charge = ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=800, target_soc_pct=85)
     # Without fallback last_valid_soc -> fails directly
-    ok_no_fb, _ = await driver.apply_mode(cmd_laden, now_mono=10.0)
+    ok_no_fb, _ = await driver.apply_mode(cmd_charge, now_mono=10.0)
     assert ok_no_fb is False
     # With fallback last_valid_soc=50.0 -> still fails (50% < 85%) instead of using 65535%!
     driver.soc_filter.filter(50.0)
-    ok_with_fb, _ = await driver.apply_mode(cmd_laden, force=True, now_mono=20.0)
+    ok_with_fb, _ = await driver.apply_mode(cmd_charge, force=True, now_mono=20.0)
     assert ok_with_fb is False
 
     # 3. Successful apply_mode() resets BOTH `_drift_streak` and `_drift_next_retry_mono`!
@@ -750,7 +750,7 @@ async def test_commit2_modbus_soc_65535_guard_is_settled_full_drift_reset_sentin
     fake.regs[REG_BATT_SOC] = 50
     driver._drift_streak = 3
     driver._drift_next_retry_mono = 99999.0
-    ok_clean, _ = await driver.apply_mode(cmd_laden, force=True, now_mono=30.0)
+    ok_clean, _ = await driver.apply_mode(cmd_charge, force=True, now_mono=30.0)
     assert ok_clean is True
     assert driver._drift_streak == 0
     assert driver._drift_next_retry_mono is None

@@ -121,7 +121,7 @@ async def test_fetch_pv_forecast_open_meteo_gti() -> None:
         respx.get(OPEN_METEO_URL).mock(return_value=httpx.Response(200, json=payload))
         forecast = await fetch_pv_forecast(
             LocationConfig(),
-            [PvPlaneConfig(name="zuid", kwp=4.0, tilt=35.0, azimuth=0.0)],
+            [PvPlaneConfig(name="south", kwp=4.0, tilt=35.0, azimuth=0.0)],
         )
 
     # 11:45Z Open-Meteo -> 11:30Z EPEX slot; 12:00Z Open-Meteo -> 11:45Z EPEX slot!

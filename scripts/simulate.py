@@ -6,9 +6,9 @@ Exercises the REAL VenusPilot domain modules (`build_plan`, `TariffConfig`,
 over synthetic 15-minute weather, household load, EV, and Dutch EPEX series.
 
 Compares three strategies over identical 30-day periods:
-  1. Geen accu (baseline bill)
-  2. Alleen AstraMeter (dumb 24/7 self-consumption, always ONTLADEN)
-  3. VenusPilot + AstraMeter (15m LP 4-mode control, EV-PAUZE, 14d balancing, calibration)
+  1. No battery (baseline bill)
+  2. AstraMeter only (dumb 24/7 self-consumption, always DISCHARGE)
+  3. VenusPilot + AstraMeter (15m LP 4-mode control, EV_PAUSE, 14d balancing, calibration)
 
 Usage:
     .venv/bin/python scripts/simulate.py --days 30 --out docs/simulation_report.md
@@ -288,20 +288,20 @@ class PhysicalBatteryState:
         chg_ac_kwh = 0.0
         dis_ac_kwh = 0.0
 
-        if mode == BatteryMode.LADEN:
+        if mode == BatteryMode.CHARGE:
             target_e = self.battery_cfg.soc_to_usable_kwh(target_soc_pct)
             headroom_ac_out = max(0.0, target_e - self.energy_ac_kwh)
             max_ac_in_for_target = headroom_ac_out / self.true_rte
             req_in_kwh = (min(target_charge_w, self.battery_cfg.max_charge_w) / 1000.0) * QUARTER_H
             chg_ac_kwh = min(req_in_kwh, max_chg_kwh, max_ac_in_for_target)
             self.energy_ac_kwh = min(e_max, self.energy_ac_kwh + chg_ac_kwh * self.true_rte)
-        elif mode in {BatteryMode.NEUTRAAL, BatteryMode.EV_PAUZE}:
+        elif mode in {BatteryMode.HOLD, BatteryMode.EV_PAUSE}:
             # Discharge blocked (44003=0), but excess PV is still absorbed automatically!
             if pv_surplus_kwh > 0.0:
                 headroom_ac_out = max(0.0, e_max - self.energy_ac_kwh)
                 chg_ac_kwh = min(pv_surplus_kwh, max_chg_kwh, headroom_ac_out / self.true_rte)
                 self.energy_ac_kwh = min(e_max, self.energy_ac_kwh + chg_ac_kwh * self.true_rte)
-        elif mode == BatteryMode.ONTLADEN:
+        elif mode == BatteryMode.DISCHARGE:
             # AstraMeter zero-on-the-meter self-consumption
             if net_demand_kwh > 0.0:
                 dis_ac_kwh = min(net_demand_kwh, max_dis_kwh, self.energy_ac_kwh)
@@ -388,7 +388,7 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
     n_sim = world.day_start_indices[days]
     init_e = batt_cfg.soc_to_usable_kwh(spec.init_soc_pct)
 
-    # Plant 1: Dumb 24/7 AstraMeter self-consumption (always ONTLADEN)
+    # Plant 1: Dumb 24/7 AstraMeter self-consumption (always DISCHARGE)
     plant_dumb = PhysicalBatteryState(batt_cfg, spec.true_rte, init_e)
     # Plant 2: VenusPilot + AstraMeter
     plant_vp = PhysicalBatteryState(batt_cfg, spec.true_rte, init_e)
@@ -462,7 +462,7 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
 
         # --- Baseline 2: Dumb 24/7 AstraMeter self-consumption ---
         g_dumb, _, _, d_dumb = plant_dumb.step(
-            mode=BatteryMode.ONTLADEN,
+            mode=BatteryMode.DISCHARGE,
             target_charge_w=0,
             target_soc_pct=100.0,
             house_plus_ev_w=total_load_w,
@@ -482,7 +482,7 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
                 spec.airco_heatwave_days is not None
                 and airco_adapt_day is None
                 and day_idx > spec.airco_heatwave_days[0]
-                and prof_now.get("middag", 0.0) >= 1000.0
+                and prof_now.get("afternoon", 0.0) >= 1000.0
             ):
                 airco_adapt_day = day_idx - spec.airco_heatwave_days[0]
             calibrate_pv_factor_for_day(
@@ -531,12 +531,12 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
         prev_tomorrow_avail = tomorrow_avail
         prev_planned_mode_before_jump = cur.mode
 
-        if hard_bal and cur.mode == BatteryMode.NEUTRAAL and "gepauzeerd" in cur.reason.lower():
+        if hard_bal and cur.mode == BatteryMode.HOLD and "paused" in cur.reason.lower():
             balance_peak_pauses += 1
 
-        # Sanity check: EV active should NEVER result in ONTLADEN
-        if ev_on and cur.mode == BatteryMode.ONTLADEN:
-            anomalies.append(f"{ts_local.isoformat()}: ONTLADEN tijdens EV-laden!")
+        # Sanity check: EV active should NEVER result in DISCHARGE
+        if ev_on and cur.mode == BatteryMode.DISCHARGE:
+            anomalies.append(f"{ts_local.isoformat()}: DISCHARGE during EV charging!")
 
         # Execute on physical battery
         soc_before = plant_vp.soc_pct
@@ -576,10 +576,10 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
         prev_mode = cur.mode
         prev_buy_price = slot.buy_eur_kwh
 
-        # Track real grid import during NEUTRAAL when battery had charge (>30% SoC),
+        # Track real grid import during HOLD when battery had charge (>30% SoC),
         # no EV active, real load exceeded PV, yet planner predicted net_load=0 (pv_pred >= base_load_w)
         if (
-            cur.mode == BatteryMode.NEUTRAAL
+            cur.mode == BatteryMode.HOLD
             and not ev_on
             and soc_before > 30.0
             and cur.pv_pred_w >= cur.base_load_w
@@ -588,8 +588,8 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
             missed_high_price_pv_mask_kwh += (min(g_vp, batt_cfg.max_discharge_w) / 1000.0) * QUARTER_H
 
         # Observe 100% balancing completion (ONLY in active charging context!) & fixed-anchor RTE
-        is_charging_ctx = cur.mode == BatteryMode.LADEN or (
-            cur.mode in {BatteryMode.NEUTRAAL, BatteryMode.ONTLADEN}
+        is_charging_ctx = cur.mode == BatteryMode.CHARGE or (
+            cur.mode in {BatteryMode.HOLD, BatteryMode.DISCHARGE}
             and (pv_w - total_load_w) > 100.0
         )
         just_balanced = False
@@ -683,7 +683,7 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
     if avg_chg_price is not None and avg_dis_price is not None:
         if avg_chg_price >= avg_dis_price:
             anomalies.append(
-                f"Gem. netlaadprijs (€{avg_chg_price:.3f}) >= gem. ontlaadprijs (€{avg_dis_price:.3f})!"
+                f"Avg grid charge price (€{avg_chg_price:.3f}) >= avg discharge price (€{avg_dis_price:.3f})!"
             )
 
     final_cal = storage.load_calibration(cal_cfg)
@@ -742,10 +742,10 @@ def default_scenarios() -> list[ScenarioSpec]:
     return [
         ScenarioSpec(
             key="winter",
-            title="1. Winter — Hoge EPEX-spread & weinig zon (januari)",
+            title="1. Winter — High EPEX spread & low solar (January)",
             description=(
-                "Korte, bewolkte winterdagen (weinig PV) met grote wind-gestuurde nacht/piek-verschillen "
-                "(€ 0,04–0,10 kaal 's nachts vs € 0,24–0,40 kaal in de avondpiek)."
+                "Short, cloudy winter days (low PV) with large wind-driven night/peak spreads "
+                "(€ 0.04–0.10 bare at night vs € 0.24–0.40 bare during the evening peak)."
             ),
             start_date_local=(2027, 1, 5),
             seed=101,
@@ -762,11 +762,11 @@ def default_scenarios() -> list[ScenarioSpec]:
             true_base_load_w=420.0,
         ),
         ScenarioSpec(
-            key="zomer",
-            title="2. Zomer — Veel PV & negatieve middagprijzen (juli)",
+            key="summer",
+            title="2. Summer — High PV & negative midday prices (July)",
             description=(
-                "Lange zonnige zomerdagen (4 kWp dak) met regelmatig negatieve middag-EPEX "
-                "(teruglevering onder € 0,00 zonder 0-clamp!) en dure avonduren."
+                "Long sunny summer days (4 kWp roof) with frequent negative midday EPEX prices "
+                "(export below € 0.00 with no zero-clamp) and expensive evening hours."
             ),
             start_date_local=(2027, 7, 1),
             seed=202,
@@ -785,11 +785,11 @@ def default_scenarios() -> list[ScenarioSpec]:
             true_base_load_w=340.0,
         ),
         ScenarioSpec(
-            key="lente_ev",
-            title="3. Lente met EV-laadsessies — Wisselvallig + 12 EV-sessies (april)",
+            key="spring_ev",
+            title="3. Spring with EV sessions — Variable weather + 12 EV sessions (April)",
             description=(
-                "Wisselvallig voorjaar met 12 EV-laadsessies van 7,4 kW (2–3 uur, vaak rond 18:00–20:00). "
-                "Test EV-PAUZE én of base_load_w-kalibratie EV-pieken netjes uitsluit."
+                "Variable spring weather with 12 EV charging sessions of 7.4 kW (2–3 hours, often around 18:00–20:00). "
+                "Verifies EV_PAUSE and confirms load calibration cleanly excludes EV peaks."
             ),
             start_date_local=(2027, 4, 1),
             seed=303,
@@ -810,11 +810,11 @@ def default_scenarios() -> list[ScenarioSpec]:
             ev_power_w=7400.0,
         ),
         ScenarioSpec(
-            key="vlak",
-            title="4. Vlakke prijzen — Lage volatiliteit / anti-pendel stresstest",
+            key="flat",
+            title="4. Flat prices — Low volatility / anti-chatter stress test",
             description=(
-                "30 dagen met zeer kleine EPEX-verschillen (~€ 0,04–0,06/kWh spread, ver onder RTE + € 0,06 + € 0,02 marge). "
-                "Mag NIET verlieslatend netladen, maar moet PV-overschot wel benutten en 14d-balancering netjes uitvoeren."
+                "30 days with very small EPEX spreads (~€ 0.04–0.06/kWh, well below RTE + € 0.06 + € 0.02 margin). "
+                "Must avoid unprofitable grid charging while still capturing PV surplus and running 14d balancing."
             ),
             start_date_local=(2027, 10, 1),
             seed=404,
@@ -831,11 +831,11 @@ def default_scenarios() -> list[ScenarioSpec]:
             true_base_load_w=390.0,
         ),
         ScenarioSpec(
-            key="extreem",
-            title="5. Extreem — Storm/negatieve prijzen + Dunkelflaute-pieken (november)",
+            key="extreme",
+            title="5. Extreme — Storm/negative prices + Dunkelflaute peaks (November)",
             description=(
-                "Eerste 15 dagen zware wind met diep negatieve prijzen (tot € -0,20 kaal); "
-                "laatste 15 dagen koude Dunkelflaute met avondpieken tot € 0,70+ all-in."
+                "First 15 days heavy wind with deeply negative prices (down to € -0.20 bare); "
+                "last 15 days cold Dunkelflaute with evening peaks above € 0.70 all-in."
             ),
             start_date_local=(2027, 11, 1),
             seed=505,
@@ -857,11 +857,11 @@ def default_scenarios() -> list[ScenarioSpec]:
         ),
         ScenarioSpec(
             key="hard_balance",
-            title="6. Hard-balance stresstest — Dag-14 noodtrigger + piekpauze (december)",
+            title="6. Hard-balance stress test — Day-14 trigger + peak pause (December)",
             description=(
-                "Start op dag 14 zonder 100%-balancering bij 12% SoC met donkere decemberdagen en forse ochtend- "
-                "en avondpieken. Test end-to-end dat `balancing_hard` pauzeert in `NEUTRAAL` op prijspieken "
-                "en daarna hervat tot 100%-afronding."
+                "Starts on day 14 without a 100% balance at 12% SoC during dark December days with sharp morning "
+                "and evening peaks. Tests end-to-end that `balancing_hard` pauses in `HOLD` during price peaks "
+                "and resumes charging afterwards until 100% completion."
             ),
             start_date_local=(2027, 12, 1),
             seed=606,
@@ -881,13 +881,12 @@ def default_scenarios() -> list[ScenarioSpec]:
             trace_day=1,
         ),
         ScenarioSpec(
-            key="zomer_airco",
-            title="7. Zomer hittegolf + airco — Deels bewolkte PV + middag-airco (+900 W, dagen 21–30)",
+            key="summer_ac",
+            title="7. Summer heatwave + AC — Partly cloudy PV + afternoon AC (+900 W, days 21–30)",
             description=(
-                "Zomer met bescheidener/deels bewolkte PV (`1,6 kW` piek, `cloud_mean=0,55`) en een 10-daagse "
-                "hittegolf (dagen 21–30) waarin een airco tussen 12:00 en 17:00 `+900 W` verbruikt en het "
-                "middag-PV-overschot daadwerkelijk opeet. Test dat `middag` na ~3–4 dagen opschuift en "
-                "VenusPilot tijdig goedkoop uit het net bijlaadt."
+                "Summer with modest/partly cloudy PV (`1.6 kW` peak, `cloud_mean=0.55`) and a 10-day heatwave "
+                "(days 21–30) where air conditioning adds `+900 W` between 12:00 and 17:00, absorbing afternoon PV "
+                "surplus. Verifies that `afternoon` adapts within ~3–4 days so VenusPilot grid-charges in cheap midday dips."
             ),
             start_date_local=(2027, 7, 1),
             seed=202,
@@ -919,31 +918,31 @@ def _fmt_pct(count: int, total: int) -> str:
 
 
 def render_markdown_report(results: list[ScenarioResult]) -> str:
-    """Render a comprehensive Dutch Markdown simulation report."""
+    """Render a comprehensive English Markdown simulation report."""
     lines: list[str] = []
     days = results[0].days if results else 30
 
-    lines.append(f"# VenusPilot — {days}-Daags Simulatieverslag ({len(results)} Scenario's)")
+    lines.append(f"# VenusPilot — {days}-Day Simulation Report ({len(results)} Scenarios)")
     lines.append("")
     lines.append(
         "> [!NOTE]\n"
-        f"> Gesloten-lus simulatie over **{days} dagen (~{days * 96:,} kwartieren, DST-afhankelijk) per scenario** "
-        "op de echte VenusPilot-logica (`build_plan`, 2027 Zonneplan-tarieven, `usable_capacity_kwh = 4.70`, "
+        f"> Closed-loop simulation over **{days} days (~{days * 96:,} quarters, DST-dependent) per scenario** "
+        "exercising the real VenusPilot logic (`build_plan`, 2027 Zonneplan tariffs, `usable_capacity_kwh = 4.70`, "
         "`min_arbitrage_margin_eur = 0.02`, `mode_hysteresis_eur = 0.015`, `min_charge_block_quarters = 2`, "
-        "`€ 0,06/kWh` afschrijving, `11 W` omvormer standby-verlies, 13:15 CET dag-vooruit publicatie, "
-        "volledige-dag `v_end`, 14-dagen-balancering met piekpauze en live SQLite-kalibratie)."
+        "`€ 0.06/kWh` wear cost, `11 W` inverter standby loss, 13:15 CET day-ahead publication, "
+        "full-day `v_end`, 14-day balancing with peak pause, and live SQLite calibration)."
     )
     lines.append("")
-    lines.append("## 1. Samenvatting — Vergelijking over 30 dagen")
+    lines.append("## 1. Summary — 30-Day Comparison")
     lines.append("")
     lines.append(
-        "Alle bedragen zijn gecorrigeerd voor het verschil in eind-SoC. **Netto besparing** = bruto "
-        "energierekening-besparing minus `€ 0,06/kWh` batterij-afschrijving over elke ontladen kWh."
+        "All figures are adjusted for terminal SoC differences. **Net savings** = gross "
+        "electricity bill savings minus `€ 0.06/kWh` battery degradation per discharged kWh."
     )
     lines.append("")
     lines.append(
-        "| Scenario | Bruto besp. Dom | Netto besp. Dom | Bruto besp. VenusPilot | Netto besp. VenusPilot | "
-        "Meerwaarde VP (netto) | Cycli/mnd | Wissels/dag | Netladen (kWh) | PV-laden (kWh) |"
+        "| Scenario | Gross Sav. Dumb | Net Sav. Dumb | Gross Sav. VenusPilot | Net Sav. VenusPilot | "
+        "VP Advantage (net) | Cycles/mo | Switches/day | Grid Chg (kWh) | PV Chg (kWh) |"
     )
     lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for r in results:
@@ -964,63 +963,63 @@ def render_markdown_report(results: list[ScenarioResult]) -> str:
     min_y = min(0.0, min(min(r.net_savings_vp_eur, r.net_savings_dumb_eur) for r in results) * 1.2)
     lines.append("```mermaid")
     lines.append("xychart-beta")
-    lines.append('    title "Netto 30-dagen besparing (EUR, na 0.06/kWh slijtage): VenusPilot vs Domme Zelfconsumptie"')
+    lines.append('    title "Net 30-day savings (EUR, after 0.06/kWh wear): VenusPilot vs Dumb Self-Consumption"')
     lines.append(f"    x-axis [{labels}]")
-    lines.append(f'    y-axis "Netto besparing (EUR)" {min_y:.1f} --> {max_y:.1f}')
+    lines.append(f'    y-axis "Net savings (EUR)" {min_y:.1f} --> {max_y:.1f}')
     lines.append(f"    bar [{vp_vals}]")
     lines.append(f"    line [{dumb_vals}]")
     lines.append("```")
-    lines.append("*(Balken = VenusPilot netto besparing; lijn = Domme 24/7 zelfconsumptie netto besparing.)*")
+    lines.append("*(Bars = VenusPilot net savings; line = Dumb 24/7 self-consumption net savings.)*")
     lines.append("")
 
-    lines.append("## 2. Schakelgedrag, Prijsspreiding & Kalibratie-convergentie")
+    lines.append("## 2. Switching Behavior, Price Spread & Calibration Convergence")
     lines.append("")
     lines.append(
-        "| Scenario | LADEN % | NEUTRAAL % | ONTLADEN % | EV-PAUZE % | Gem. netlaadprijs | Gem. ontlaadprijs | "
-        "Balans (100% / piekpauzes) | Kalibratie eind (`base` / `pv_f` / `RTE`) |"
+        "| Scenario | CHARGE % | HOLD % | DISCHARGE % | EV_PAUSE % | Avg Grid Chg Price | Avg Discharge Price | "
+        "Balance (100% / peak pauses) | End Calibration (`base` / `pv_f` / `RTE`) |"
     )
     lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |")
     for r in results:
         tot = max(1, sum(r.mode_counts.values()))
-        p_l = _fmt_pct(r.mode_counts.get("LADEN", 0), tot)
-        p_n = _fmt_pct(r.mode_counts.get("NEUTRAAL", 0), tot)
-        p_o = _fmt_pct(r.mode_counts.get("ONTLADEN", 0), tot)
-        p_e = _fmt_pct(r.mode_counts.get("EV-PAUZE", 0), tot)
+        p_c = _fmt_pct(r.mode_counts.get("CHARGE", 0), tot)
+        p_h = _fmt_pct(r.mode_counts.get("HOLD", 0), tot)
+        p_d = _fmt_pct(r.mode_counts.get("DISCHARGE", 0), tot)
+        p_e = _fmt_pct(r.mode_counts.get("EV_PAUSE", 0), tot)
         c_pr = f"€ {r.avg_charge_buy_price:.3f}" if r.avg_charge_buy_price is not None else "—"
         d_pr = f"€ {r.avg_discharge_buy_price:.3f}" if r.avg_discharge_buy_price is not None else "—"
         lines.append(
-            f"| **{r.spec.key}** | {p_l} | {p_n} | {p_o} | {p_e} | "
-            f"{c_pr} | {d_pr} | {r.balance_completions}× / {r.balance_peak_pauses}q | "
+            f"| **{r.spec.key}** | {p_c} | {p_h} | {p_d} | {p_e} | "
+            f"{c_pr} | {d_pr} | {r.balance_completions}x / {r.balance_peak_pauses}q | "
             f"`{r.final_base_load_w:.0f}W` / `{r.final_pv_factor:.3f}` / `{r.final_measured_rte*100:.1f}%` ({r.rte_updates} upd) |"
         )
     lines.append("")
     lines.append(
-        "*(Werkelijke simulatie-waarheid voor kalibratie-check: `true_pv_factor = 0.900` vs start `0.850`, "
-        "`true_rte = 81.0%` vs start `80.0%`, `nacht` basislast `340–430 W` afhankelijk van scenario.)*"
+        "*(Simulation ground truth for calibration checks: `true_pv_factor = 0.900` vs initial `0.850`, "
+        "`true_rte = 81.0%` vs initial `80.0%`, `night` base load `340–430 W` depending on scenario.)*"
     )
     lines.append("")
-    lines.append("### Geconvergeerd 5-Dagdelen Verbruiksprofiel (`load_profile_w`, mediaan van 7 daggemiddelden)")
+    lines.append("### Converged 5-Block Load Profile (`load_profile_w`, median of 7 daily means)")
     lines.append("")
-    lines.append("| Scenario | `nacht` (00–07) | `ochtend` (07–12) | `middag` (12–17) | `avondpiek` (17–21) | `late_avond` (21–24) |")
+    lines.append("| Scenario | `night` (00–07) | `morning` (07–12) | `afternoon` (12–17) | `evening_peak` (17–21) | `late_evening` (21–24) |")
     lines.append("| :--- | ---: | ---: | ---: | ---: | ---: |")
     for r in results:
         lp = r.final_load_profile_w
         lines.append(
-            f"| **{r.spec.key}** | {lp.get('nacht', 0):.0f} W | {lp.get('ochtend', 0):.0f} W | "
-            f"{lp.get('middag', 0):.0f} W | {lp.get('avondpiek', 0):.0f} W | {lp.get('late_avond', 0):.0f} W |"
+            f"| **{r.spec.key}** | {lp.get('night', 0):.0f} W | {lp.get('morning', 0):.0f} W | "
+            f"{lp.get('afternoon', 0):.0f} W | {lp.get('evening_peak', 0):.0f} W | {lp.get('late_evening', 0):.0f} W |"
         )
-    airco_res = next((r for r in results if r.spec.key == "zomer_airco"), None)
+    airco_res = next((r for r in results if r.spec.key == "summer_ac"), None)
     if airco_res is not None and airco_res.airco_adapt_day is not None:
         lines.append("")
         lines.append(
-            f"*(Hittegolf-check `zomer_airco`: `middag` klom na **{airco_res.airco_adapt_day} dagen** hittegolf "
-            f"boven `1.000 W` en eindigde op `{airco_res.final_load_profile_w.get('middag', 0):.0f} W`, terwijl "
-            f"`nacht` schoon op `{airco_res.final_load_profile_w.get('nacht', 0):.0f} W` en `pv_factor` op "
-            f"`{airco_res.final_pv_factor:.3f}` bleven.)*"
+            f"*(Heatwave check `summer_ac`: `afternoon` climbed above `1,000 W` after **{airco_res.airco_adapt_day} days** "
+            f"of heatwave and ended at `{airco_res.final_load_profile_w.get('afternoon', 0):.0f} W`, while "
+            f"`night` stayed clean at `{airco_res.final_load_profile_w.get('night', 0):.0f} W` and `pv_factor` at "
+            f"`{airco_res.final_pv_factor:.3f}`.)*"
         )
     lines.append("")
 
-    lines.append("## 3. Scenario-analyse & Voorbeelddag per scenario")
+    lines.append("## 3. Scenario Analysis & Representative Day Trace")
     lines.append("")
     for r in results:
         lines.append(f"### {r.spec.title}")
@@ -1028,49 +1027,48 @@ def render_markdown_report(results: list[ScenarioResult]) -> str:
         lines.append(r.spec.description)
         lines.append("")
         lines.append(
-            f"- **Financieel ({r.days}d):** Energierekening zonder accu `€ {r.bill_no_battery_eur:.2f}` → "
-            f"Domme zelfconsumptie netto `€ {r.net_savings_dumb_eur:.2f}` (`{r.discharged_kwh_dumb:.1f} kWh` ontladen) → "
-            f"**VenusPilot netto `€ {r.net_savings_vp_eur:.2f}`** (`{r.discharged_kwh_vp:.1f} kWh` ontladen, "
-            f"verschil **`{r.vp_advantage_over_dumb_net_eur:+.2f} €`**)."
+            f"- **Financials ({r.days}d):** No-battery bill `€ {r.bill_no_battery_eur:.2f}` → "
+            f"Dumb self-consumption net `€ {r.net_savings_dumb_eur:.2f}` (`{r.discharged_kwh_dumb:.1f} kWh` discharged) → "
+            f"**VenusPilot net `€ {r.net_savings_vp_eur:.2f}`** (`{r.discharged_kwh_vp:.1f} kWh` discharged, "
+            f"advantage **`{r.vp_advantage_over_dumb_net_eur:+.2f} €`**)."
         )
         if r.no_airco_baseline_advantage_eur is not None:
             inc_airco = r.vp_advantage_over_dumb_net_eur - r.no_airco_baseline_advantage_eur
             lines.append(
-                f"- **Eerlijke uitsplitsing meerwaarde:** van de totale **`{r.vp_advantage_over_dumb_net_eur:+.2f} €`** "
-                f"netto meerwaarde komt **`{r.no_airco_baseline_advantage_eur:+.2f} €`** al uit het maand-brede lagere "
-                f"PV-profiel (`{r.spec.pv_peak_kw:.1f} kW`, `cloud_mean={r.spec.cloud_mean:.2f}`, identieke run zónder airco) "
-                f"en **`{inc_airco:+.2f} €`** uit het incrementele 10-daagse airco-effect "
-                f"(`+{r.spec.airco_power_w:.0f} W` tussen 12:00–17:00)."
+                f"- **Transparent attribution:** out of the total **`{r.vp_advantage_over_dumb_net_eur:+.2f} €`** "
+                f"net advantage, **`{r.no_airco_baseline_advantage_eur:+.2f} €`** comes from the month-wide lower PV profile "
+                f"(`{r.spec.pv_peak_kw:.1f} kW`, `cloud_mean={r.spec.cloud_mean:.2f}`, identical run without AC) "
+                f"and **`{inc_airco:+.2f} €`** comes from the incremental 10-day AC heatwave effect "
+                f"(`+{r.spec.airco_power_w:.0f} W` between 12:00–17:00)."
             )
         if r.spec.ev_sessions_per_month > 0:
             lines.append(
-                f"- **EV-bescherming:** Domme zelfconsumptie pompte `{r.ev_discharge_kwh_dumb:.2f} kWh` "
-                f"uit de thuisaccu in de auto tijdens EV-sessies; VenusPilot blokkeerde dit volledig via "
-                f"`EV-PAUZE` (`{r.ev_discharge_kwh_vp:.2f} kWh` ontladen tijdens EV)."
+                f"- **EV protection:** Dumb self-consumption drained `{r.ev_discharge_kwh_dumb:.2f} kWh` "
+                f"from the home battery into the EV; VenusPilot blocked this completely via "
+                f"`EV_PAUSE` (`{r.ev_discharge_kwh_vp:.2f} kWh` discharged during EV)."
             )
         lines.append(
-            f"- **Schakelen & 13:15 horizon-sprong:** `{r.switches_per_day:.1f}` moduswissels/dag "
-            f"(`{r.mode_switches}` totaal, waarvan `{r.micro_price_switches}` bij een prijsverschil `< € 0,015/kWh`); "
-            f"van de `{r.horizon_jumps}` dagelijkse 13:15-sprongen leidde `{r.horizon_jump_mode_flips}` keer direct "
-            f"tot een moduswissel op dat kwartier."
+            f"- **Switching & 13:15 horizon jump:** `{r.switches_per_day:.1f}` mode switches/day "
+            f"(`{r.mode_switches}` total, of which `{r.micro_price_switches}` at price delta `< € 0.015/kWh`); "
+            f"out of `{r.horizon_jumps}` daily 13:15 jumps, `{r.horizon_jump_mode_flips}` immediately flipped the active mode."
         )
         if r.missed_high_price_pv_mask_kwh >= 1.0:
             lines.append(
-                f"- **PV-maskering op avond-/dagpieken:** `{r.missed_high_price_pv_mask_kwh:.1f} kWh` aan werkelijke "
-                f"netafname bleef ongedekt in `NEUTRAAL` (bij `SoC > 30%`) omdat de verwachte PV boven het "
-                f"5-dagdelenprofiel `load_profile_w` lag (waardoor de LP `net_load = 0` zag)."
+                f"- **PV masking on daytime/evening peaks:** `{r.missed_high_price_pv_mask_kwh:.1f} kWh` of actual "
+                f"grid import remained uncovered in `HOLD` (at `SoC > 30%`) because expected PV exceeded the "
+                f"5-block load profile `load_profile_w` (causing the LP to see `net_load = 0`)."
             )
         if r.anomalies:
-            lines.append(f"- **Geconstateerde aandachtspunten:** {'; '.join(r.anomalies)}")
+            lines.append(f"- **Detected anomalies:** {'; '.join(r.anomalies)}")
         else:
-            lines.append("- **Sanity checks:** Geen anomalieën (geen ontladen tijdens EV, laadprijs < ontlaadprijs).")
+            lines.append("- **Sanity checks:** Zero anomalies (no discharge during EV, avg charge price < discharge price).")
         lines.append("")
 
         # Compact 24-hour trace of representative day (every 2 hours to keep table crisp)
         lines.append("<details>")
-        lines.append(f"<summary>Voorbeelddag (dag {r.trace_day}, om de 2 uur) — klik om uit te klappen</summary>")
+        lines.append(f"<summary>Sample day trace (day {r.trace_day}, every 2 hours) — click to expand</summary>")
         lines.append("")
-        lines.append("| Tijd | Inkoop | Terugl. | PV (W) | Huis+EV (W) | Modus | Accu (W) | SoC | Reden |")
+        lines.append("| Time | Buy | Export | PV (W) | House+EV (W) | Mode | Battery (W) | SoC | Reason |")
         lines.append("| :---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | :--- |")
         for row in r.sample_day_trace[::2]:
             ev_tag = " *(EV)*" if row["ev"] else ""
@@ -1084,70 +1082,69 @@ def render_markdown_report(results: list[ScenarioResult]) -> str:
         lines.append("")
 
     # Overall verdict & honest engineering findings
-    lines.append("## 4. Conclusies & Gevonden Verbeterpunten")
+    lines.append("## 4. Conclusions & Key Findings")
     lines.append("")
     lines.append(
         "> [!IMPORTANT]\n"
-        f"> De {len(results) * days}-daagse simulatie ({len(results) * days * 96:,} kwartieren, incl. 11 W standby-verlies) "
-        "bevestigt dat de geharde VenusPilot-logica (volledige-dag `v_end`, `mode_hysteresis_eur = 0.015`, "
-        "`min_charge_block_quarters = 2` en dag-14 hard-balance met piekpauze) stabiel en winstgevend schakelt."
+        f"> The {len(results) * days}-day simulation (~{len(results) * days * 96:,} quarters, incl. 11 W standby loss) "
+        "confirms that the hardened VenusPilot logic (full-day `v_end`, `mode_hysteresis_eur = 0.015`, "
+        "`min_charge_block_quarters = 2`, and day-14 hard balance with peak pause) switches stably and profitably."
     )
     lines.append("")
 
     winter = next(r for r in results if r.spec.key == "winter")
-    zomer = next(r for r in results if r.spec.key == "zomer")
-    lente = next(r for r in results if r.spec.key == "lente_ev")
-    vlak = next(r for r in results if r.spec.key == "vlak")
-    extreem = next(r for r in results if r.spec.key == "extreem")
+    summer = next(r for r in results if r.spec.key == "summer")
+    spring = next(r for r in results if r.spec.key == "spring_ev")
+    flat = next(r for r in results if r.spec.key == "flat")
+    extreme = next(r for r in results if r.spec.key == "extreme")
     hard_bal_res = next((r for r in results if r.spec.key == "hard_balance"), None)
 
-    lines.append("### Wat overtuigend werkt")
+    lines.append("### What works reliably")
     lines.append("")
     lines.append(
-        f"1. **Grote meerwaarde in winter & extreme markten:** In de winter (gem. netladen `€ {winter.avg_charge_buy_price:.3f}` "
-        f"vs ontladen `€ {winter.avg_discharge_buy_price:.3f}`) en het extreme scenario (`€ {extreem.avg_charge_buy_price:.3f}` "
-        f"vs `€ {extreem.avg_discharge_buy_price:.3f}`) levert VenusPilot respectievelijk **`{winter.vp_advantage_over_dumb_net_eur:+.2f} €`** "
-        f"en **`{extreem.vp_advantage_over_dumb_net_eur:+.2f} €`** netto meerwaarde per maand op t.o.v. domme zelfconsumptie."
+        f"1. **Strong advantage in winter & volatile markets:** In winter (avg grid charge `€ {winter.avg_charge_buy_price:.3f}` "
+        f"vs discharge `€ {winter.avg_discharge_buy_price:.3f}`) and extreme markets (`€ {extreme.avg_charge_buy_price:.3f}` "
+        f"vs `€ {extreme.avg_discharge_buy_price:.3f}`), VenusPilot achieves **`{winter.vp_advantage_over_dumb_net_eur:+.2f} €`** "
+        f"and **`{extreme.vp_advantage_over_dumb_net_eur:+.2f} €`** net monthly advantage over dumb self-consumption."
     )
     lines.append(
-        f"2. **Anti-verlies bij vlakke prijzen (`min_arbitrage_margin_eur = 0.02`):** In het vlakke scenario werd in 30 dagen "
-        f"slechts `{vlak.grid_charged_kwh_vp:.1f} kWh` uit het net geladen (vrijwel uitsluitend de periodieke 100%-balancering), "
-        f"terwijl `{vlak.pv_charged_kwh_vp:.1f} kWh` PV-overschot wel werd opgeslagen."
+        f"2. **Loss prevention in flat markets (`min_arbitrage_margin_eur = 0.02`):** In the flat scenario, only "
+        f"`{flat.grid_charged_kwh_vp:.1f} kWh` was grid-charged over 30 days (almost exclusively periodic 100% balancing), "
+        f"while `{flat.pv_charged_kwh_vp:.1f} kWh` of PV surplus was still absorbed."
     )
     lines.append(
-        f"3. **EV-bescherming werkt 100%:** In het lente-EV scenario voorkomt `EV-PAUZE` dat `{lente.ev_discharge_kwh_dumb:.1f} kWh` "
-        f"uit de thuisaccu de auto in stroomt (`{lente.ev_discharge_kwh_vp:.1f} kWh` ontladen tijdens EV), en de gekalibreerde "
-        f"`base_load_w` blijft netjes schoon op `{lente.final_base_load_w:.0f} W` (waarheid: `370 W`)."
+        f"3. **EV protection works 100%:** In `spring_ev`, `EV_PAUSE` prevented `{spring.ev_discharge_kwh_dumb:.1f} kWh` "
+        f"from draining into the EV (`{spring.ev_discharge_kwh_vp:.1f} kWh` discharged during EV), while calibrated "
+        f"`base_load_w` stayed clean at `{spring.final_base_load_w:.0f} W` (ground truth: `370 W`)."
     )
     lines.append(
-        f"4. **Kalibratie-convergentie is strak en stabiel:** In alle scenario's convergeert `pv_factor` binnen 30 dagen van "
-        f"`0.850` naar `{zomer.final_pv_factor:.3f}`–`{lente.final_pv_factor:.3f}` (waarheid `0.900`), volgt `base_load_w` "
-        "nauwkeurig de echte basislast en beweegt `measured_rte` rustig richting de werkelijkheid (`81.0%`) zonder ruis."
+        f"4. **Tight calibration convergence:** Across all scenarios, `pv_factor` converges within 30 days from "
+        f"`0.850` to `{summer.final_pv_factor:.3f}`–`{spring.final_pv_factor:.3f}` (ground truth `0.900`), `base_load_w` "
+        "tracks true standby load accurately, and `measured_rte` moves smoothly toward ground truth (`81.0%`)."
     )
     if hard_bal_res is not None:
         lines.append(
-            f"5. **Dag-14 hard-balance + piekpauze end-to-end bewezen:** In scenario `hard_balance` werd de dag-14 "
-            f"noodtrigger actief, pauzeerde `{hard_bal_res.balance_peak_pauses}q` in `NEUTRAAL` tijdens prijspieken "
-            f"(met behoud van voortgang) en rondde `{hard_bal_res.balance_completions}×` succesvol af op 100%."
+            f"5. **Day-14 hard balance + peak pause verified end-to-end:** In `hard_balance`, the day-14 trigger "
+            f"paused `{hard_bal_res.balance_peak_pauses}q` in `HOLD` during price peaks (preserving charge progress) "
+            f"and completed 100% balancing `{hard_bal_res.balance_completions}x`."
         )
     lines.append(
-        f"6. **Forse reductie van schakelruis & EEPROM-slijtage:** Met `mode_hysteresis_eur = 0.015` en "
-        f"`min_charge_block_quarters = 2` daalden de moduswissels sterk (Winter `{winter.switches_per_day:.1f}/dag`, "
-        f"Vlak `{vlak.switches_per_day:.1f}/dag`, Zomer `{zomer.switches_per_day:.1f}/dag`)."
+        f"6. **Reduced switching & EEPROM wear:** With `mode_hysteresis_eur = 0.015` and "
+        f"`min_charge_block_quarters = 2`, daily mode switches stay low (Winter `{winter.switches_per_day:.1f}/day`, "
+        f"Flat `{flat.switches_per_day:.1f}/day`, Summer `{summer.switches_per_day:.1f}/day`)."
     )
     lines.append("")
-    lines.append("### Aandachtspunten voor de 48-uurs Shadow Mode")
+    lines.append("### Checklist for initial Shadow Mode")
     lines.append("")
     lines.append(
-        f"1. **Zomer & hittegolf (`zomer` `{zomer.vp_advantage_over_dumb_net_eur:+.2f} €`):**\n"
-        f"   - Dankzij het 5-dagdelenprofiel ziet de planner overdag en in de avondpiek het realistische verbruik "
-        f"(`avondpiek` ~`{winter.final_load_profile_w.get('avondpiek', 0):.0f} W` in winter, `middag` "
-        f"~`{zomer.final_load_profile_w.get('middag', 0):.0f} W` normaal vs airco-hittegolf), zonder `pv_factor` "
-        "te vervuilen."
+        f"1. **Summer & heatwave (`summer` `{summer.vp_advantage_over_dumb_net_eur:+.2f} €`):**\n"
+        f"   - The 5-block load profile captures realistic daytime and evening loads "
+        f"(`evening_peak` ~`{winter.final_load_profile_w.get('evening_peak', 0):.0f} W` in winter, `afternoon` "
+        f"~`{summer.final_load_profile_w.get('afternoon', 0):.0f} W` normal vs AC heatwave) without polluting `pv_factor`."
     )
     lines.append(
-        "2. **Fysieke hardware-verificatie:** Controleer tijdens Shadow Mode live met `probe-modbus --test-neutral --test-charge-order` "
-        "en `probe-homey` of `44003 = 0`, `33000–33003` schaal en het Homey `/webhook`-pad exact werken op jouw hardware."
+        "2. **Live hardware verification:** During Shadow Mode, verify with `probe-modbus --test-neutral --test-charge-order` "
+        "and `probe-homey` that `44003 = 0`, `33000–33003` scaling, and the Homey `/webhook` path behave as expected on your hardware."
     )
     lines.append("")
     return "\n".join(lines)

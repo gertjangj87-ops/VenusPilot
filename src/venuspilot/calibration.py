@@ -118,9 +118,9 @@ def calibrate_load_profile_w(
       3. Takes median (P50) across valid days once >= `load_profile_min_days` (3) exist,
          clamped to `[block.min_w, block.max_w]`.
       4. Fallback when a block has < 3 valid days: preserves `prev_profile[blk.name]` if that
-         block was previously calibrated; otherwise falls back to calibrated `nacht` (clamped
-         to block bounds), or `block.default_w` if `nacht` itself is not yet calibrated.
-      5. Atomically persists `load_profile_w` JSON, calibrated block names, and `base_load_w` = `nacht`.
+         block was previously calibrated; otherwise falls back to calibrated `night` (clamped
+         to block bounds), or `block.default_w` if `night` itself is not yet calibrated.
+      5. Atomically persists `load_profile_w` JSON, calibrated block names, and `base_load_w` = `night`.
     """
     tz = ZoneInfo(tz_name)
     ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -180,7 +180,7 @@ def calibrate_load_profile_w(
                     continue
             elif dt_local.hour >= 5:
                 # Fail-closed outside 00:00-05:00 local time when both pv_actual and pv_forecast are missing
-                # (keeps 00:00-05:00 = 20/28 = 71% >= 60% nacht coverage intact on cold-start Insights).
+                # (keeps 00:00-05:00 = 20/28 = 71% >= 60% night coverage intact on cold-start Insights).
                 continue
             p_house = grid_w - batt_w
 
@@ -230,7 +230,7 @@ def calibrate_load_profile_w(
         else:
             night_val = round(float(night_blk.default_w), 1)
         # Keep night_calibrated=False on legacy base_load_w fallback so uncalibrated daytime/evening
-        # blocks (e.g. avondpiek=600 W) retain their own defaults instead of collapsing to 400 W.
+        # blocks (e.g. evening_peak=600 W) retain their own defaults instead of collapsing to 400 W.
         night_calibrated = False
 
     profile: dict[str, float] = {}
@@ -245,7 +245,7 @@ def calibrate_load_profile_w(
             new_calibrated.add(blk.name)
             src = f"p50({len(means)}d)"
         elif blk.name in prev_calibrated:
-            # Prefer previously calibrated value for this exact block (e.g. EV-heavy week in avondpiek!)
+            # Prefer previously calibrated value for this exact block (e.g. EV-heavy week in evening_peak!)
             prev_blk_raw = _finite_float(prev_profile.get(blk.name))
             prev_blk = prev_blk_raw if prev_blk_raw is not None else float(blk.default_w)
             val = round(_clamp(prev_blk, blk.min_w, blk.max_w), 1)
@@ -299,7 +299,7 @@ def calibrate_base_load_w(
     now_utc: datetime | None = None,
     min_samples: int | None = None,  # noqa: ARG001 - kept for backwards signature compatibility
 ) -> float:
-    """Calibrate 5-block `load_profile_w` and return the `nacht` block value (`base_load_w`)."""
+    """Calibrate 5-block `load_profile_w` and return the `night` block value (`base_load_w`)."""
     profile = calibrate_load_profile_w(storage, cfg, tz_name=tz_name, now_utc=now_utc)
     return profile[cfg.night_block.name]
 

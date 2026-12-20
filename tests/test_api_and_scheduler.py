@@ -34,7 +34,7 @@ def _seed_engine(settings: Settings) -> VenusPilotEngine:
     )
     driver = MarstekModbusDriver(settings.modbus, settings.battery)
     engine = VenusPilotEngine(settings, storage=storage, modbus=driver)
-    # Seed peak-first prices so normal mode is ONTLADEN (and EV flips it to EV-PAUZE)
+    # Seed peak-first prices so normal mode is DISCHARGE (and EV flips it to EV_PAUSE)
     now_q = datetime.now(timezone.utc).replace(second=0, microsecond=0)
     now_q = now_q.replace(minute=(now_q.minute // 15) * 15)
     engine._price_slots = [
@@ -61,33 +61,33 @@ async def test_ev_debounce_blocks_immediately_and_delays_release() -> None:
 
     engine = _seed_engine(settings)
     try:
-        # Initial plan without EV -> ONTLADEN
+        # Initial plan without EV -> DISCHARGE
         await engine.replan_and_apply()
-        assert engine.active_mode == BatteryMode.ONTLADEN
+        assert engine.active_mode == BatteryMode.DISCHARGE
 
-        # charging=True -> immediate EV-PAUZE (<1s)
+        # charging=True -> immediate EV_PAUSE (<1s)
         res_on = await engine.handle_ev_event(charging=True, power_w=7400)
         assert res_on["ev_charging"] is True
-        assert engine.active_mode == BatteryMode.EV_PAUZE
+        assert engine.active_mode == BatteryMode.EV_PAUSE
 
-        # charging=False -> debounce pending, stays in EV-PAUZE initially
+        # charging=False -> debounce pending, stays in EV_PAUSE initially
         res_off = await engine.handle_ev_event(charging=False)
         assert res_off["debounce_pending"] is True
         assert engine.ev_charging is True
-        assert engine.active_mode == BatteryMode.EV_PAUZE
+        assert engine.active_mode == BatteryMode.EV_PAUSE
 
         # If charging=True arrives again before debounce completes, release is cancelled
         await asyncio.sleep(0.3)
         await engine.handle_ev_event(charging=True, power_w=7400)
         await asyncio.sleep(0.9)
         assert engine.ev_charging is True
-        assert engine.active_mode == BatteryMode.EV_PAUZE
+        assert engine.active_mode == BatteryMode.EV_PAUSE
 
-        # Now stop and let full debounce expire -> releases back to ONTLADEN
+        # Now stop and let full debounce expire -> releases back to DISCHARGE
         await engine.handle_ev_event(charging=False)
         await asyncio.sleep(1.25)
         assert engine.ev_charging is False
-        assert engine.active_mode == BatteryMode.ONTLADEN
+        assert engine.active_mode == BatteryMode.DISCHARGE
     finally:
         await engine.stop()
 
@@ -106,13 +106,13 @@ def test_api_endpoints_auth_and_schedule_widget() -> None:
     status_body = client.get("/api/status").json()
     assert status_body["dry_run"] is True
     assert set(status_body["calibration"]["load_profile_w"].keys()) == {
-        "nacht",
-        "ochtend",
-        "middag",
-        "avondpiek",
-        "late_avond",
+        "night",
+        "morning",
+        "afternoon",
+        "evening_peak",
+        "late_evening",
     }
-    assert status_body["calibration"]["base_load_w"] == status_body["calibration"]["load_profile_w"]["nacht"]
+    assert status_body["calibration"]["base_load_w"] == status_body["calibration"]["load_profile_w"]["night"]
     assert client.get("/api/schedule").status_code == 200
 
     widget = client.get("/schedule")
@@ -129,7 +129,7 @@ def test_api_endpoints_auth_and_schedule_widget() -> None:
     )
     assert resp.status_code == 200
     assert resp.json()["ev_charging"] is True
-    assert resp.json()["active_mode"] == "EV-PAUZE"
+    assert resp.json()["active_mode"] == "EV_PAUSE"
 
     engine.storage.close()
 
@@ -156,7 +156,7 @@ async def test_homey_local_api_pushes_7_avd_fields_and_dedupes_alerts() -> None:
         ok = await client.push_avd_state(
             soc_pct=65.4,
             power_w=-420,
-            mode_label="SHADOW: ONTLADEN",
+            mode_label="SHADOW: DISCHARGE",
             base_load_w=400.0,
             pv_factor=0.85,
             rte_pct=80.0,
@@ -191,7 +191,7 @@ async def test_homey_local_api_pushes_7_avd_fields_and_dedupes_alerts() -> None:
         ok_enc = await enc_client.push_avd_state(
             soc_pct=50.0,
             power_w=0,
-            mode_label="NEUTRAAL",
+            mode_label="HOLD",
             base_load_w=400.0,
             pv_factor=0.85,
             rte_pct=80.0,
@@ -233,18 +233,18 @@ async def test_horizon_jump_logs_before_and_after_snapshot(caplog, monkeypatch) 
         with caplog.at_level("INFO", logger="venuspilot.scheduler"):
             await engine.replan_and_apply()
 
-        jump_logs = [r.message for r in caplog.records if "HORIZON-SPRONG SNAPSHOT" in r.message]
+        jump_logs = [r.message for r in caplog.records if "HORIZON-JUMP SNAPSHOT" in r.message]
         assert len(jump_logs) == 1
-        assert "VOOR: horizon=16q" in jump_logs[0]
-        assert "NA:   horizon=112q" in jump_logs[0]
+        assert "BEFORE: horizon=16q" in jump_logs[0]
+        assert "AFTER:  horizon=112q" in jump_logs[0]
         assert "v_end=" in jump_logs[0]
     finally:
         await engine.stop()
 
 
 @pytest.mark.asyncio
-async def test_empty_epex_cache_falls_back_to_ontladen_and_alerts(monkeypatch) -> None:
-    """Item 4: Completely empty EPEX cache safely falls back to ONTLADEN + sends Homey alert."""
+async def test_empty_epex_cache_falls_back_to_discharge_and_alerts(monkeypatch) -> None:
+    """Item 4: Completely empty EPEX cache safely falls back to DISCHARGE + sends Homey alert."""
     settings = Settings()
     settings.modbus.dry_run = True
     settings.homey.base_url = "http://192.168.1.10"
@@ -257,7 +257,7 @@ async def test_empty_epex_cache_falls_back_to_ontladen_and_alerts(monkeypatch) -
         ).mock(return_value=httpx.Response(200, json={"ok": True}))
 
         engine = _seed_engine(settings)
-        engine.active_mode = BatteryMode.NEUTRAAL
+        engine.active_mode = BatteryMode.HOLD
         engine._price_slots = []  # Exhausted cache!
 
         async def _noop_refresh(*, force: bool = False) -> None:
@@ -267,7 +267,7 @@ async def test_empty_epex_cache_falls_back_to_ontladen_and_alerts(monkeypatch) -
         try:
             res = await engine.replan_and_apply()
             assert res is None
-            assert engine.active_mode == BatteryMode.ONTLADEN
+            assert engine.active_mode == BatteryMode.DISCHARGE
             assert alert_route.call_count == 1
         finally:
             await engine.stop()
@@ -275,7 +275,7 @@ async def test_empty_epex_cache_falls_back_to_ontladen_and_alerts(monkeypatch) -
 
 @pytest.mark.asyncio
 async def test_ev_pause_timeout_survives_restart_and_homey_poll_fallback(tmp_path, monkeypatch) -> None:
-    """Item 6: Persistent 12h EV-PAUZE timeout survives restart; optional Homey EV poll releases stopped charger."""
+    """Item 6: Persistent 12h EV_PAUSE timeout survives restart; optional Homey EV poll releases stopped charger."""
     db_file = tmp_path / "ev_test.db"
     settings = Settings()
     settings.storage.db_path = str(db_file)
@@ -329,7 +329,7 @@ async def test_ev_pause_timeout_survives_restart_and_homey_poll_fallback(tmp_pat
         finally:
             await engine.stop()
 
-    # Part B: Optional Homey EV polling fallback detects stopped charger (< 500 W) and releases EV-PAUZE
+    # Part B: Optional Homey EV polling fallback detects stopped charger (< 500 W) and releases EV_PAUSE
     settings2 = Settings()
     settings2.modbus.dry_run = True
     settings2.planner.ev_release_debounce_s = 0
@@ -398,7 +398,7 @@ async def test_homey_power_invert_sign_only_inverts_pushed_value() -> None:
         ok = await client.push_avd_state(
             soc_pct=60.0,
             power_w=-650,  # Internal: discharging 650 W
-            mode_label="ONTLADEN",
+            mode_label="DISCHARGE",
             base_load_w=400.0,
             pv_factor=0.85,
             rte_pct=80.0,
@@ -428,7 +428,7 @@ def test_webhook_secret_fail_closed_in_live_mode_and_real_health_check() -> None
 
     # Live mode with empty WEBHOOK_SECRET -> mutating endpoints MUST fail closed (503)
     assert client.post("/api/ev", json={"charging": True}).status_code == 503
-    assert client.post("/api/override", json={"mode": "ONTLADEN", "duration_minutes": 30}).status_code == 503
+    assert client.post("/api/override", json={"mode": "DISCHARGE", "duration_minutes": 30}).status_code == 503
 
     # Real /health: stale last_poll_at past startup grace -> HTTP 503!
     now = datetime.now(timezone.utc)
@@ -477,10 +477,10 @@ async def test_override_warns_during_ev_and_persisted_ev_debounce_survives_resta
     try:
         await engine.handle_ev_event(charging=True, power_w=7400)
         with caplog.at_level("WARNING", logger="venuspilot.scheduler"):
-            ov = await engine.set_override(mode="ONTLADEN", duration_minutes=30)
+            ov = await engine.set_override(mode="DISCHARGE", duration_minutes=30)
         assert ov["ev_charging_active"] is True
-        assert ov["active_mode"] == "ONTLADEN"
-        assert any("EV-PAUZE" in r.message for r in caplog.records)
+        assert ov["active_mode"] == "DISCHARGE"
+        assert any("EV_PAUSE" in r.message for r in caplog.records)
 
         # Stop EV -> persists ev_release_at_utc in SQLite, then simulate immediate container crash/restart
         await engine.set_override(mode="AUTO")
@@ -489,7 +489,7 @@ async def test_override_warns_during_ev_and_persisted_ev_debounce_survives_resta
     finally:
         await engine.stop()
 
-    # Boot fresh engine from same SQLite DB after 60s -> check_ev_pause_safety releases EV-PAUZE!
+    # Boot fresh engine from same SQLite DB after 60s -> check_ev_pause_safety releases EV_PAUSE!
     engine2 = VenusPilotEngine(settings)
     engine2._price_slots = engine._price_slots
     monkeypatch.setattr(engine2, "_refresh_external_forecasts", _noop_refresh)
@@ -599,12 +599,12 @@ async def test_ev_idle_poll_catches_missed_start_and_prevents_debounce_livelock(
         engine = _seed_engine(settings)
         monkeypatch.setattr(engine, "_refresh_external_forecasts", _noop_refresh)
         try:
-            # 1. Missed EV-start webhook: ev_charging=False -> idle poll detects 7400 W -> engages EV-PAUZE!
+            # 1. Missed EV-start webhook: ev_charging=False -> idle poll detects 7400 W -> engages EV_PAUSE!
             assert engine.ev_charging is False
             caught = await engine.check_ev_pause_safety(now_mono=1000.0)
             assert caught is True
             assert engine.ev_charging is True
-            assert engine.active_mode == BatteryMode.EV_PAUZE
+            assert engine.active_mode == BatteryMode.EV_PAUSE
 
             # 2. Charger stops -> poll schedules release debounce (120s)
             sched = await engine.check_ev_pause_safety(now_mono=1070.0)
@@ -674,7 +674,7 @@ async def test_watchdog_sigterm_on_stall_ignores_offline_marstek_and_minimizes_s
 
 
 def test_api_security_hardening_x_api_key_only_nan_409_conflict_zero_w_and_no_xss() -> None:
-    """SIL-4 #19 & #20: Reject ?token=, reject NaN/EV-PAUZE, 409 on LADEN+ev_block, keep 0W, zero innerHTML."""
+    """SIL-4 #19 & #20: Reject ?token=, reject NaN/EV_PAUSE, 409 on CHARGE+ev_block, reject 0W, zero innerHTML."""
     settings = Settings()
     settings.modbus.dry_run = True
     settings.api.webhook_secret = "top-secret-key"
@@ -699,30 +699,30 @@ def test_api_security_hardening_x_api_key_only_nan_409_conflict_zero_w_and_no_xs
     # 3. Engage EV charging via X-API-Key header
     assert client.post("/api/ev", headers={"X-API-Key": "top-secret-key"}, json={"charging": True}).status_code == 200
 
-    # 4. Override EV-PAUZE rejected (422)
+    # 4. Override EV_PAUSE rejected (422)
     assert client.post(
         "/api/override",
         headers={"X-API-Key": "top-secret-key"},
-        json={"mode": "EV-PAUZE", "duration_minutes": 30},
+        json={"mode": "EV_PAUSE", "duration_minutes": 30},
     ).status_code == 422
 
-    # 5. Override LADEN with charge_power_w=0 MUST be rejected with HTTP 422 (contradictory; use NEUTRAAL!)
+    # 5. Override CHARGE with charge_power_w=0 MUST be rejected with HTTP 422 (contradictory; use HOLD!)
     assert client.post(
         "/api/override",
         headers={"X-API-Key": "top-secret-key"},
-        json={"mode": "LADEN", "duration_minutes": 30, "charge_power_w": 0},
+        json={"mode": "CHARGE", "duration_minutes": 30, "charge_power_w": 0},
     ).status_code == 422
     assert client.post(
         "/api/override",
         headers={"X-API-Key": "top-secret-key"},
-        json={"mode": "LADEN", "duration_minutes": 30, "charge_power_w": 0, "force": True},
+        json={"mode": "CHARGE", "duration_minutes": 30, "charge_power_w": 0, "force": True},
     ).status_code == 422
 
-    # 6. Override LADEN while ev_block_grid_charging=True & ev_charging=True -> HTTP 409 Conflict!
+    # 6. Override CHARGE while ev_block_grid_charging=True & ev_charging=True -> HTTP 409 Conflict!
     resp_409 = client.post(
         "/api/override",
         headers={"X-API-Key": "top-secret-key"},
-        json={"mode": "LADEN", "duration_minutes": 30, "charge_power_w": 400},
+        json={"mode": "CHARGE", "duration_minutes": 30, "charge_power_w": 400},
     )
     assert resp_409.status_code == 409
 
@@ -732,7 +732,7 @@ def test_api_security_hardening_x_api_key_only_nan_409_conflict_zero_w_and_no_xs
     resp_force = client.post(
         "/api/override",
         headers={"X-API-Key": "top-secret-key"},
-        json={"mode": "LADEN", "duration_minutes": 30, "charge_power_w": 400, "force": True},
+        json={"mode": "CHARGE", "duration_minutes": 30, "charge_power_w": 400, "force": True},
     )
     assert resp_force.status_code == 200
     assert engine.override is not None
@@ -742,7 +742,7 @@ def test_api_security_hardening_x_api_key_only_nan_409_conflict_zero_w_and_no_xs
     resp_default_w = client.post(
         "/api/override",
         headers={"X-API-Key": "top-secret-key"},
-        json={"mode": "LADEN", "duration_minutes": 30, "force": True},
+        json={"mode": "CHARGE", "duration_minutes": 30, "force": True},
     )
     assert resp_default_w.status_code == 200
     assert engine.override.charge_power_w == 800
@@ -756,10 +756,10 @@ def test_api_security_hardening_x_api_key_only_nan_409_conflict_zero_w_and_no_xs
 
 @pytest.mark.asyncio
 async def test_engine_restores_active_mode_daily_markers_and_handles_linprog_failure(tmp_path, monkeypatch) -> None:
-    """SIL-4 #3, #4, #6: Boot restores active_mode + daily markers; linprog error falls back safely to ONTLADEN."""
+    """SIL-4 #3, #4, #6: Boot restores active_mode + daily markers; linprog error falls back safely to DISCHARGE."""
     db_file = tmp_path / "restore.db"
     st = Storage(db_file)
-    st.set_state("active_mode", value_text="SHADOW:LADEN")
+    st.set_state("active_mode", value_text="SHADOW:CHARGE")
     st.set_state("last_insights_day", value_text="2027-03-28")
     st.set_state("last_calibration_day", value_text="2027-03-28")
     st.close()
@@ -771,7 +771,7 @@ async def test_engine_restores_active_mode_daily_markers_and_handles_linprog_fai
     settings.homey.alert_webhook_event = "venuspilot_alert"
 
     engine = VenusPilotEngine(settings)
-    assert engine.active_mode == BatteryMode.LADEN
+    assert engine.active_mode == BatteryMode.CHARGE
     assert engine._last_insights_day == "2027-03-28"
     assert engine._last_calibration_day == "2027-03-28"
 
@@ -804,7 +804,7 @@ async def test_engine_restores_active_mode_daily_markers_and_handles_linprog_fai
         try:
             res = await engine.replan_and_apply()
             assert res is None
-            assert engine.active_mode == BatteryMode.ONTLADEN
+            assert engine.active_mode == BatteryMode.DISCHARGE
             assert engine.last_plan_at is not None
             assert engine.last_plan_attempt_at is not None
             assert alert_route.call_count == 1
@@ -1022,7 +1022,7 @@ def test_schedule_api_single_request_fields_status_and_xss_free_widget(tmp_path)
     assert sched["ev_charging"] is True
     assert sched["override_active"] is False
     assert sched["circuit_breaker_open"] is True
-    assert set(sched["load_profile_w"].keys()) == {"nacht", "ochtend", "middag", "avondpiek", "late_avond"}
+    assert set(sched["load_profile_w"].keys()) == {"night", "morning", "afternoon", "evening_peak", "late_evening"}
     assert sched["days_since_balance"] is not None and 4.9 <= sched["days_since_balance"] <= 5.1
 
     status = client.get("/api/status").json()
@@ -1037,7 +1037,7 @@ def test_schedule_api_single_request_fields_status_and_xss_free_widget(tmp_path)
     assert 'fetch("/api/status")' not in html
     assert "Modbus Circuit Breaker OPEN" in html
     assert "SHADOW MODE" in html
-    assert "EV-PAUZE" in html
+    assert "EV_PAUSE" in html
     assert "OVERRIDE" in html
     assert "createElementNS" in html
     engine.storage.close()
@@ -1139,7 +1139,7 @@ async def test_commit2_api_non_ascii_key_invalid_utf8_and_expired_override_clean
             # 1. Non-ASCII X-API-Key header (Latin-1 wire bytes decoded to non-ASCII str by ASGI) -> 401 (never 500 TypeError!)
             r_non_ascii = client.post(
                 "/api/ev",
-                headers={b"X-API-Key": b"geheim-\xe9"},
+                headers={b"X-API-Key": b"secret-\xe9"},
                 json={"charging": True},
             )
             assert r_non_ascii.status_code == 401
@@ -1170,9 +1170,9 @@ async def test_commit2_api_non_ascii_key_invalid_utf8_and_expired_override_clean
 
         # 5. Expired override hidden immediately in status/schedule and cleared in poll_once() within 30s
         now = datetime.now(timezone.utc)
-        engine.active_mode = BatteryMode.LADEN
+        engine.active_mode = BatteryMode.CHARGE
         engine.override = ManualOverride(
-            mode=BatteryMode.LADEN,
+            mode=BatteryMode.CHARGE,
             until_utc=now - timedelta(seconds=5),
             charge_power_w=800,
             target_soc_pct=100,
@@ -1189,7 +1189,7 @@ async def test_commit2_api_non_ascii_key_invalid_utf8_and_expired_override_clean
                 PlannedSlot(
                     start_utc=now,
                     end_utc=now + timedelta(minutes=15),
-                    mode=BatteryMode.ONTLADEN,
+                    mode=BatteryMode.DISCHARGE,
                     target_charge_w=0,
                     target_soc_pct=100.0,
                     expected_soc_pct=55.0,
@@ -1201,7 +1201,7 @@ async def test_commit2_api_non_ascii_key_invalid_utf8_and_expired_override_clean
                     charge_grid_kwh=0.0,
                     charge_pv_kwh=0.0,
                     discharge_kwh=0.125,
-                    reason="Duur kwartier",
+                    reason="Expensive quarter",
                 )
             ],
         )
@@ -1214,6 +1214,6 @@ async def test_commit2_api_non_ascii_key_invalid_utf8_and_expired_override_clean
         monkeypatch.setattr(engine.modbus, "poll", _fake_poll)
         await engine.poll_once()
         assert engine.override is None
-        assert engine.active_mode == BatteryMode.ONTLADEN
+        assert engine.active_mode == BatteryMode.DISCHARGE
     finally:
         await engine.stop()

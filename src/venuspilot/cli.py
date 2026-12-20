@@ -45,7 +45,10 @@ async def _cmd_probe_modbus(
     settings = load_settings(config_path)
     driver = MarstekModbusDriver(settings.modbus, settings.battery)
     try:
-        print(f"Verbinden met Marstek Venus E 3.0 op {settings.modbus.host}:{settings.modbus.port} (unit={settings.modbus.unit_id})...")
+        print(
+            f"Connecting to Marstek Venus E 3.0 at {settings.modbus.host}:{settings.modbus.port} "
+            f"(unit={settings.modbus.unit_id})..."
+        )
         tel = await driver.poll()
         async with driver._lock:
             await driver._ensure_connected()
@@ -54,36 +57,39 @@ async def _cmd_probe_modbus(
         raw_dis_u32 = _to_uint32(raw_energy[2], raw_energy[3])
 
         print("\n=== Live Modbus Registers (read-only) ===")
-        print("  Decodeervolgorde       : byteorder=big, wordorder=big (MSW-first, standaard Modbus)")
-        print(f"  32100 Batterijspanning : {tel.battery_voltage_v:.2f} V")
-        print(f"  32101 Batterijstroom   : {tel.battery_current_a:+.2f} A")
-        print(f"  32102-32103 DC Vermogen: {tel.battery_power_dc_w:+d} W")
-        print(f"  32104 SoC              : {tel.soc_raw_pct:.0f} %")
-        print(f"  32200 AC Spanning      : {tel.ac_voltage_v:.1f} V")
-        print(f"  32202-32203 AC Vermogen: {tel.ac_power_w:+d} W  (verwacht: + laden, - ontladen; pas evt. ac_power_invert_sign aan)")
+        print("  Decode order          : byteorder=big, wordorder=big (MSW-first, standard Modbus)")
+        print(f"  32100 Battery Voltage : {tel.battery_voltage_v:.2f} V")
+        print(f"  32101 Battery Current : {tel.battery_current_a:+.2f} A")
+        print(f"  32102-32103 DC Power  : {tel.battery_power_dc_w:+d} W")
+        print(f"  32104 SoC             : {tel.soc_raw_pct:.0f} %")
+        print(f"  32200 AC Voltage      : {tel.ac_voltage_v:.1f} V")
         print(
-            f"  33000-33001 Totaal chg : raw_u32={raw_chg_u32} (words=[{raw_energy[0]}, {raw_energy[1]}]) "
-            f"| ×0.01 = {raw_chg_u32 * 0.01:.2f} kWh | ×0.1 = {raw_chg_u32 * 0.1:.1f} kWh"
+            f"  32202-32203 AC Power  : {tel.ac_power_w:+d} W  "
+            "(expected: + charging, - discharging; set ac_power_invert_sign if reversed)"
         )
         print(
-            f"  33002-33003 Totaal dis : raw_u32={raw_dis_u32} (words=[{raw_energy[2]}, {raw_energy[3]}]) "
-            f"| ×0.01 = {raw_dis_u32 * 0.01:.2f} kWh | ×0.1 = {raw_dis_u32 * 0.1:.1f} kWh"
+            f"  33000-33001 Total chg : raw_u32={raw_chg_u32} (words=[{raw_energy[0]}, {raw_energy[1]}]) "
+            f"| x0.01 = {raw_chg_u32 * 0.01:.2f} kWh | x0.1 = {raw_chg_u32 * 0.1:.1f} kWh"
         )
-        print("  (Tip: vergelijk toename van 33000-33003 tijdens kort laden/ontladen met 32102 DC vs 32202 AC)")
-        print(f"  35100 Omvormerstatus   : {tel.inverter_state}")
-        print(f"  42000 RS485 Control    : {tel.rs485_control_reg} ({tel.rs485_control_reg:#06x})")
-        print(f"  42010 Force Mode       : {tel.force_mode_reg}")
-        print(f"  42011 Target SoC       : {tel.target_soc_reg} %")
-        print(f"  42020 Force Charge W   : {tel.force_charge_power_reg} W")
-        print(f"  43000 User Work Mode   : {tel.user_work_mode_reg}")
-        print(f"  44002 Max Charge W     : {tel.max_charge_reg} W")
-        print(f"  44003 Max Discharge W  : {tel.max_discharge_reg} W")
+        print(
+            f"  33002-33003 Total dis : raw_u32={raw_dis_u32} (words=[{raw_energy[2]}, {raw_energy[3]}]) "
+            f"| x0.01 = {raw_dis_u32 * 0.01:.2f} kWh | x0.1 = {raw_dis_u32 * 0.1:.1f} kWh"
+        )
+        print("  (Tip: compare 33000-33003 increments during short charge/discharge against 32102 DC vs 32202 AC)")
+        print(f"  35100 Inverter State  : {tel.inverter_state}")
+        print(f"  42000 RS485 Control   : {tel.rs485_control_reg} ({tel.rs485_control_reg:#06x})")
+        print(f"  42010 Force Mode      : {tel.force_mode_reg}")
+        print(f"  42011 Target SoC      : {tel.target_soc_reg} %")
+        print(f"  42020 Force Charge W  : {tel.force_charge_power_reg} W")
+        print(f"  43000 User Work Mode  : {tel.user_work_mode_reg}")
+        print(f"  44002 Max Charge W    : {tel.max_charge_reg} W")
+        print(f"  44003 Max Discharge W : {tel.max_discharge_reg} W")
 
         if test_neutral:
             orig_rs485 = tel.rs485_control_reg
             orig_work = tel.user_work_mode_reg
             orig_max_dis = tel.max_discharge_reg
-            print("\n=== Live test: NEUTRAAL via 44003 = 0 in Zelfconsumptie ===")
+            print("\n=== Live test: HOLD via 44003 = 0 in Self-Consumption ===")
             try:
                 async with driver._lock:
                     await driver._ensure_connected()
@@ -94,17 +100,18 @@ async def _cmd_probe_modbus(
                 await asyncio.sleep(3.0)
                 check = await driver.poll()
                 print(
-                    f"  Na 3s: 43000={check.user_work_mode_reg}, 44003={check.max_discharge_reg} W, AC={check.ac_power_w:+d} W"
+                    f"  After 3s: 43000={check.user_work_mode_reg}, 44003={check.max_discharge_reg} W, "
+                    f"AC={check.ac_power_w:+d} W"
                 )
                 await asyncio.sleep(5.0)
                 check2 = await driver.poll()
-                print(f"  Na 8s: AC={check2.ac_power_w:+d} W (verwacht >= -20 W, geen ontladen)")
+                print(f"  After 8s: AC={check2.ac_power_w:+d} W (expected >= -20 W, no discharging)")
                 if check2.max_discharge_reg == 0 and check2.ac_power_w >= -20:
-                    print("  RESULTAAT: OK -> gebruik `neutral_strategy: max_discharge_zero`")
+                    print("  RESULT: OK -> use `neutral_strategy: max_discharge_zero`")
                 else:
-                    print("  RESULTAAT: 44003=0 lijkt genegeerd -> overweeg `neutral_strategy: force_standby`")
+                    print("  RESULT: 44003=0 appears ignored -> consider `neutral_strategy: force_standby`")
             finally:
-                print("  Herstellen oorspronkelijke registers...")
+                print("  Restoring original registers...")
                 async with driver._lock:
                     await driver._ensure_connected()
                     await driver._write_reg(REG_MAX_DISCHARGE_W, orig_max_dis)
@@ -118,7 +125,7 @@ async def _cmd_probe_modbus(
             orig_chg_w = tel.force_charge_power_reg
             safe_target_soc = min(100, int(tel.soc_raw_pct) + 2)
             print(
-                f"\n=== Live test: LADEN schrijfvolgorde (100 W, target_soc={safe_target_soc}%, wordt direct hersteld) ==="
+                f"\n=== Live test: CHARGE write sequence (100 W, target_soc={safe_target_soc}%, restored immediately) ==="
             )
             try:
                 # Test A: 42020, 42011 -> 42000=0x55AA -> 42010=1 (default: enable_rs485_before_force_mode=true)
@@ -136,7 +143,7 @@ async def _cmd_probe_modbus(
                     f"42011={chk_a.target_soc_reg}%, 42020={chk_a.force_charge_power_reg}W, AC={chk_a.ac_power_w:+d}W"
                 )
                 if chk_a.rs485_control_reg == RS485_ENABLE and chk_a.force_mode_reg == FORCE_MODE_CHARGE:
-                    print("  RESULTAAT: Test A geslaagd -> gebruik `enable_rs485_before_force_mode: true`")
+                    print("  RESULT: Test A passed -> use `enable_rs485_before_force_mode: true`")
                 else:
                     # Reset briefly then test B: 42020, 42011 -> 42010=1 -> 42000=0x55AA
                     print("  Test B: 42020 -> 42011 -> 42010=1 -> 42000=0x55AA ...")
@@ -155,11 +162,11 @@ async def _cmd_probe_modbus(
                         f"42011={chk_b.target_soc_reg}%, 42020={chk_b.force_charge_power_reg}W, AC={chk_b.ac_power_w:+d}W"
                     )
                     if chk_b.rs485_control_reg == RS485_ENABLE and chk_b.force_mode_reg == FORCE_MODE_CHARGE:
-                        print("  RESULTAAT: Test B geslaagd -> zet `enable_rs485_before_force_mode: false`")
+                        print("  RESULT: Test B passed -> set `enable_rs485_before_force_mode: false`")
                     else:
-                        print("  RESULTAAT: Geen van beide gaf 42010=1 (controleer of SoC al 100% is of firmware-versie)")
+                        print("  RESULT: Neither test produced 42010=1 (check whether SoC is already 100% or firmware version)")
             finally:
-                print("  Herstellen oorspronkelijke registers...")
+                print("  Restoring original registers...")
                 async with driver._lock:
                     await driver._ensure_connected()
                     await driver._write_reg(REG_FORCE_MODE, FORCE_MODE_STOP)
@@ -210,10 +217,10 @@ async def _cmd_plan_once(*, config_path: str | None, soc_pct: float, ev: bool) -
         now_utc=now_utc,
     )
     print(
-        f"Plan ({plan.horizon_quarters} kwartieren, morgen={plan.tomorrow_available}, "
+        f"Plan ({plan.horizon_quarters} quarters, tomorrow={plan.tomorrow_available}, "
         f"v_end=€{plan.terminal_value_eur_kwh:.3f}/kWh, start SoC={soc_pct:.0f}%):"
     )
-    print(f"{'Tijd (lokaal)':<17} {'Modus':<10} {'Inkoop':>8} {'Terugl':>8} {'PV(W)':>6} {'SoC%':>6} {'Reden'}")
+    print(f"{'Time (local)':<17} {'Mode':<10} {'Buy':>8} {'Sell':>8} {'PV(W)':>6} {'SoC%':>6} {'Reason'}")
     for s in plan.slots[:32]:
         t_str = s.start_utc.astimezone(tz).strftime("%a %H:%M")
         print(
@@ -221,7 +228,7 @@ async def _cmd_plan_once(*, config_path: str | None, soc_pct: float, ev: bool) -
             f"{s.pv_pred_w:>6.0f} {s.expected_soc_pct:>6.1f} {s.reason}"
         )
     if len(plan.slots) > 32:
-        print(f"... (+{len(plan.slots) - 32} extra kwartieren)")
+        print(f"... (+{len(plan.slots) - 32} more quarters)")
     return 0
 
 
@@ -230,12 +237,12 @@ async def _cmd_probe_homey(*, config_path: str | None) -> int:
     settings = load_settings(config_path)
     h = settings.homey
     print("=== Homey Local API Probe (read-only) ===")
-    print(f"  Base URL     : {h.base_url or '(niet ingesteld)'}")
-    print(f"  Webhook pad  : {h.homey_webhook_path} (event={h.alert_webhook_event})")
-    print(f"  AVD device   : {h.avd_device_id or '(niet ingesteld)'}")
+    print(f"  Base URL     : {h.base_url or '(not set)'}")
+    print(f"  Webhook path : {h.homey_webhook_path} (event={h.alert_webhook_event})")
+    print(f"  AVD device   : {h.avd_device_id or '(not set)'}")
 
     if not h.base_url or not h.api_key:
-        print("FOUT: Stel HOMEY_BASE_URL en HOMEY_API_KEY in via .env of config.yaml.")
+        print("ERROR: Set HOMEY_BASE_URL and HOMEY_API_KEY in .env or config.yaml.")
         return 1
 
     base = h.base_url.rstrip("/")
@@ -251,7 +258,7 @@ async def _cmd_probe_homey(*, config_path: str | None) -> int:
                 resp.raise_for_status()
                 device = resp.json()
                 caps_obj = device.get("capabilitiesObj") or {}
-                print(f"  [OK] Bearer token geldig; AVD gevonden: {device.get('name', '?')!r}")
+                print(f"  [OK] Bearer token valid; AVD found: {device.get('name', '?')!r}")
                 mapped = {
                     "soc": h.avd_capabilities.soc,
                     "power": h.avd_capabilities.power,
@@ -264,12 +271,12 @@ async def _cmd_probe_homey(*, config_path: str | None) -> int:
                 for field_name, cap_id in mapped.items():
                     if cap_id in caps_obj:
                         val = caps_obj[cap_id].get("value")
-                        print(f"    - {field_name:<14} ({cap_id}): OK (huidige waarde={val!r})")
+                        print(f"    - {field_name:<14} ({cap_id}): OK (current value={val!r})")
                     else:
-                        print(f"    - {field_name:<14} ({cap_id}): ONTBREEKT op AVD!")
+                        print(f"    - {field_name:<14} ({cap_id}): MISSING on AVD!")
                         exit_code = 1
             except Exception as exc:
-                print(f"  [FOUT] AVD / Bearer token check mislukt ({url}): {exc}")
+                print(f"  [ERROR] AVD / Bearer token check failed ({url}): {exc}")
                 exit_code = 1
         else:
             # Generic read-only token check via devices list
@@ -279,9 +286,9 @@ async def _cmd_probe_homey(*, config_path: str | None) -> int:
                 resp.raise_for_status()
                 data = resp.json()
                 count = len(data) if isinstance(data, dict) else 0
-                print(f"  [OK] Bearer token geldig ({count} Homey devices zichtbaar; geen AVD ID ingesteld)")
+                print(f"  [OK] Bearer token valid ({count} Homey devices visible; no AVD ID configured)")
             except Exception as exc:
-                print(f"  [FOUT] Bearer token check mislukt ({url}): {exc}")
+                print(f"  [ERROR] Bearer token check failed ({url}): {exc}")
                 exit_code = 1
 
         # 2. Read-only check on 1 Insights log (grid first, else pv)
@@ -292,13 +299,13 @@ async def _cmd_probe_homey(*, config_path: str | None) -> int:
         if target_uri and target_id:
             try:
                 rows = await fetch_homey_insights_7d(h, target_uri, target_id, client=client)
-                sample = f"laatste={rows[-1][0].isoformat()} ({rows[-1][1]} W)" if rows else "leeg"
-                print(f"  [OK] Insights ({target_label}: {target_uri}/{target_id}): {len(rows)} kwartieren ({sample})")
+                sample = f"latest={rows[-1][0].isoformat()} ({rows[-1][1]} W)" if rows else "empty"
+                print(f"  [OK] Insights ({target_label}: {target_uri}/{target_id}): {len(rows)} quarters ({sample})")
             except Exception as exc:
-                print(f"  [FOUT] Insights check mislukt ({target_uri}/{target_id}): {exc}")
+                print(f"  [ERROR] Insights check failed ({target_uri}/{target_id}): {exc}")
                 exit_code = 1
         else:
-            print("  [SKIP] Geen Homey Insights URI/ID geconfigureerd (optioneel)")
+            print("  [SKIP] No Homey Insights URI/ID configured (optional)")
 
     return exit_code
 
@@ -317,20 +324,20 @@ def render_report(
     cal = storage.load_calibration(settings.calibration)
 
     lines: list[str] = []
-    lines.append(f"=== VenusPilot Rapport (laatste {days} dagen; afschrijving € {deg:.2f}/kWh ontladen) ===")
+    lines.append(f"=== VenusPilot Report (last {days} days; degradation € {deg:.2f}/kWh discharged) ===")
     if not rows:
-        lines.append("  Nog geen afgeronde dagtotalen in daily_summary (draait dagelijks om 03:15).")
+        lines.append("  No completed daily summaries in daily_summary yet (runs daily at 03:15 local).")
     else:
         header = (
-            f"{'Dag':<10} | {'Bruto (€)':>9} | {'Netto (€)':>9} | {'Chg kWh':>7} | {'Dis kWh':>7} | "
+            f"{'Day':<10} | {'Gross (€)':>9} | {'Net (€)':>9} | {'Chg kWh':>7} | {'Dis kWh':>7} | "
             f"{'Sw':>3} | {'MB-wr':>5} | {'Glitch':>6} | {'P1-st(s)':>8}"
         )
         sep = "-" * len(header)
         lines.append(header)
         lines.append(sep)
 
-        tot_bruto = 0.0
-        tot_netto = 0.0
+        tot_gross = 0.0
+        tot_net = 0.0
         tot_chg = 0.0
         tot_dis = 0.0
         tot_sw = 0
@@ -339,10 +346,10 @@ def render_report(
         tot_p1 = 0
 
         for r in rows:
-            bruto = r.savings_eur
-            netto = bruto - r.discharged_kwh * deg
-            tot_bruto += bruto
-            tot_netto += netto
+            gross = r.savings_eur
+            net = gross - r.discharged_kwh * deg
+            tot_gross += gross
+            tot_net += net
             tot_chg += r.charged_kwh
             tot_dis += r.discharged_kwh
             tot_sw += r.mode_switches
@@ -350,23 +357,23 @@ def render_report(
             tot_gl += r.bms_glitches
             tot_p1 += r.p1_stale_seconds
             lines.append(
-                f"{r.day:<10} | {bruto:>+9.2f} | {netto:>+9.2f} | {r.charged_kwh:>7.2f} | {r.discharged_kwh:>7.2f} | "
+                f"{r.day:<10} | {gross:>+9.2f} | {net:>+9.2f} | {r.charged_kwh:>7.2f} | {r.discharged_kwh:>7.2f} | "
                 f"{r.mode_switches:>3d} | {r.modbus_writes:>5d} | {r.bms_glitches:>6d} | {r.p1_stale_seconds:>8d}"
             )
 
         n = len(rows)
         lines.append(sep)
         lines.append(
-            f"{'Totaal':<10} | {tot_bruto:>+9.2f} | {tot_netto:>+9.2f} | {tot_chg:>7.2f} | {tot_dis:>7.2f} | "
+            f"{'Total':<10} | {tot_gross:>+9.2f} | {tot_net:>+9.2f} | {tot_chg:>7.2f} | {tot_dis:>7.2f} | "
             f"{tot_sw:>3d} | {tot_wr:>5d} | {tot_gl:>6d} | {tot_p1:>8d}"
         )
         lines.append(
-            f"{'Gem/dag':<10} | {tot_bruto / n:>+9.2f} | {tot_netto / n:>+9.2f} | {tot_chg / n:>7.2f} | {tot_dis / n:>7.2f} | "
+            f"{'Avg/day':<10} | {tot_gross / n:>+9.2f} | {tot_net / n:>+9.2f} | {tot_chg / n:>7.2f} | {tot_dis / n:>7.2f} | "
             f"{tot_sw / n:>3.1f} | {tot_wr / n:>5.1f} | {tot_gl / n:>6.1f} | {tot_p1 / n:>8.1f}"
         )
         lines.append(
-            "  Legenda: Bruto (€) = energierekeningbesparing voor slijtage | "
-            f"Netto (€) = Bruto minus € {deg:.2f}/kWh ontladen | MB-wr = echte Modbus register-writes"
+            "  Legend: Gross (€) = bill savings before wear | "
+            f"Net (€) = Gross minus € {deg:.2f}/kWh discharged | MB-wr = real Modbus register writes"
         )
 
     prof_str = ", ".join(
@@ -375,16 +382,16 @@ def render_report(
     )
     if cal.last_full_balance_at is not None:
         days_bal = max(0.0, (ts_now - cal.last_full_balance_at).total_seconds() / 86400.0)
-        bal_str = f"{days_bal:.1f} dagen geleden ({cal.last_full_balance_at.strftime('%Y-%m-%d %H:%MZ')})"
+        bal_str = f"{days_bal:.1f} days ago ({cal.last_full_balance_at.strftime('%Y-%m-%d %H:%MZ')})"
     else:
-        bal_str = "nooit geregistreerd"
+        bal_str = "never recorded"
 
     lines.append("")
-    lines.append("Actuele kalibratie & status:")
-    lines.append(f"  5-dagdelen profiel : {prof_str}")
+    lines.append("Current calibration & status:")
+    lines.append(f"  5-block profile    : {prof_str}")
     lines.append(f"  pv_factor          : {cal.pv_factor:.3f}")
     lines.append(f"  measured_rte       : {cal.measured_rte * 100.0:.1f}%")
-    lines.append(f"  Laatste 100%-balans: {bal_str}")
+    lines.append(f"  Last 100% balance  : {bal_str}")
     return "\n".join(lines)
 
 
@@ -416,46 +423,46 @@ def _cmd_regret(*, config_path: str | None, days: int, deg: float | None) -> int
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="venuspilot-cli", description="VenusPilot diagnostics CLI")
-    parser.add_argument("--config", default=None, help="Pad naar config.yaml")
+    parser.add_argument("--config", default=None, help="Path to config.yaml")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_probe = sub.add_parser("probe-modbus", help="Lees Marstek Modbus-registers uit en verifieer firmwaregedrag")
+    p_probe = sub.add_parser("probe-modbus", help="Read Marstek Modbus registers and verify firmware behavior")
     p_probe.add_argument(
         "--test-neutral",
         action="store_true",
-        help="Test tijdelijk 44003=0 in Zelfconsumptie (herstelt automatisch na 8s)",
+        help="Temporarily test 44003=0 in Self-Consumption (automatically restores after 8s)",
     )
     p_probe.add_argument(
         "--test-charge-order",
         action="store_true",
-        help="Test tijdelijk of 42000=0x55AA voor of na 42010=1 geschreven moet worden (100W, herstelt direct)",
+        help="Temporarily test whether 42000=0x55AA must be written before or after 42010=1 (100W, restores immediately)",
     )
 
-    p_plan = sub.add_parser("plan-once", help="Haal live EPEX 15m + Open-Meteo op en toon LP-schema")
-    p_plan.add_argument("--soc", type=float, default=40.0, help="Huidige SoC (%) voor simulatie")
-    p_plan.add_argument("--ev", action="store_true", help="Simuleer actieve EV-laadsessie")
+    p_plan = sub.add_parser("plan-once", help="Fetch live 15m EPEX + Open-Meteo and display LP schedule")
+    p_plan.add_argument("--soc", type=float, default=40.0, help="Current SoC (%) for simulation")
+    p_plan.add_argument("--ev", action="store_true", help="Simulate active EV charging session")
 
     sub.add_parser(
         "probe-homey",
-        help="Read-only check op Homey Local API Bearer token, AVD-device en Insights",
+        help="Read-only check for Homey Local API Bearer token, AVD device, and Insights",
     )
 
     p_report = sub.add_parser(
         "report",
-        help="Toon bruto/netto besparing, Modbus-writes, BMS-glitches, P1-stale en kalibratie",
+        help="Show gross/net savings, Modbus writes, BMS glitches, P1 stale time, and calibration",
     )
-    p_report.add_argument("--days", type=int, default=7, help="Aantal recente dagen (default: 7)")
+    p_report.add_argument("--days", type=int, default=7, help="Number of recent days (default: 7)")
 
     p_regret = sub.add_parser(
         "regret",
-        help="Offline regret-analyse op telemetry_15m vs. domme zelfconsumptie en perfect-foresight LP-orakel",
+        help="Offline regret analysis on telemetry_15m vs. dumb self-consumption and perfect-foresight LP oracle",
     )
-    p_regret.add_argument("--days", type=int, default=14, help="Aantal afgeronde dagen (default: 14)")
+    p_regret.add_argument("--days", type=int, default=14, help="Number of completed days (default: 14)")
     p_regret.add_argument(
         "--deg",
         type=float,
         default=None,
-        help="Optionele override voor afschrijving (€/kWh ontladen, bijv. 0.03 voor gevoeligheidscheck)",
+        help="Optional override for battery degradation (€/kWh discharged, e.g. 0.03 for sensitivity check)",
     )
 
     args = parser.parse_args()

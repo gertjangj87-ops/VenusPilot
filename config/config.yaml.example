@@ -1,6 +1,6 @@
 # ==============================================================================
-# VenusPilot configuratie (kopieer naar config/config.yaml)
-# Waarden uit `.env` (IP's, API keys, DRY_RUN, DB_PATH) overschrijven de defaults.
+# VenusPilot configuration (copy to config/config.yaml)
+# Values from `.env` (IPs, API keys, DRY_RUN, DB_PATH) override these defaults.
 # ==============================================================================
 
 location:
@@ -8,100 +8,100 @@ location:
   longitude: 5.10
   timezone: "Europe/Amsterdam"
 
-# PV-installatie (Open-Meteo global_tilted_irradiance)
-# Let op Open-Meteo conventie voor azimuth:
-#   0   = Zuid
-#  -90  = Oost
-#  +90  = West
-# ±180  = Noord
-# Standaard 1 dakvlak; voeg gerust een 2e item toe voor bijv. een Oost/West-opstelling.
+# PV installation (Open-Meteo global_tilted_irradiance)
+# Open-Meteo azimuth convention:
+#     0 = South
+#   -90 = East
+#   +90 = West
+#  ±180 = North
+# Default is 1 roof plane; add a second entry for e.g. an East/West array.
 pv_planes:
-  - name: "hoofddak"
+  - name: "main_roof"
     kwp: 4.0
     tilt: 35.0
     azimuth: 0.0
 
 battery:
-  # Duidelijk onderscheid tussen nominale celcapaciteit (nameplate) en bruikbare
-  # AC-ontlaadbare capaciteit bij 800 W over het bereik min_soc_pct..max_soc_pct.
-  # De planner modelleert accustatus direct in 0..usable_capacity_kwh (geen dubbele DoD).
+  # Clear distinction between nameplate cell capacity and actual usable AC-dischargeable
+  # capacity at 800 W across [min_soc_pct, max_soc_pct].
+  # The planner models state directly in 0..usable_capacity_kwh (no double-counted DoD).
   nominal_capacity_kwh: 5.12
   usable_capacity_kwh: 4.70
   min_soc_pct: 12.0
   max_soc_pct: 100.0
-  # Aparte vermogenslimieten voor laden en ontladen (in Watts, stappen van 50 W)
+  # Separate charge and discharge power limits (Watts, 50 W steps)
   max_charge_w: 800
   max_discharge_w: 800
-  # Batterij-afschrijving per ONTLADEN kWh (€/kWh).
-  # Default 0.06 is conservatief; bij ~200-260 cycli/jaar speelt LFP-kalenderveroudering mee en
-  # kun je na Shadow Mode (via `cli.py regret --deg 0.03`) overwegen dit naar 0.02-0.04 te verlagen.
+  # Battery wear/degradation cost per DISCHARGED kWh (€/kWh).
+  # Default 0.06 is conservative; at ~200-260 cycles/year LFP calendar aging dominates and
+  # you can test lowering this to 0.02-0.04 after Shadow Mode via `cli.py regret --deg 0.03`.
   degradation_eur_per_kwh: 0.06
   power_step_w: 50
 
-# Zonneplan 2027 tariefformule (direct 2027, zonder saldering):
-#   Inkoop (all-in) = (1 + vat_rate) * epex_bare + buy_markup_eur_kwh + energy_tax_eur_kwh
-#                   = 1.21 * epex_bare + 0.1265
-#   Teruglevering   = epex_bare + sell_bonus_eur_kwh  (zonder btw, zonder EB, ook negatief!)
-# Check begin januari 2027 je definitieve tarievenbrief voor actuele EB en inkoopvergoeding.
+# Zonneplan 2027 dynamic tariff formula (no net metering):
+#   Buy (all-in) = (1 + vat_rate) * epex_bare + buy_markup_eur_kwh + energy_tax_eur_kwh
+#                = 1.21 * epex_bare + 0.1265
+#   Export       = epex_bare + sell_bonus_eur_kwh  (no VAT, no energy tax, allows negative)
+# Verify your utility's final 2027 energy tax and markup rates in early January 2027.
 tariff:
   vat_rate: 0.21
-  buy_markup_eur_kwh: 0.0200    # Inkoopvergoeding (incl. btw)
-  energy_tax_eur_kwh: 0.1065    # Energiebelasting (incl. btw)
-  sell_bonus_eur_kwh: 0.0200    # Terugleververgoeding bovenop kale EPEX
+  buy_markup_eur_kwh: 0.0200    # Purchasing fee (incl. VAT)
+  energy_tax_eur_kwh: 0.1065    # Energy tax (incl. VAT)
+  sell_bonus_eur_kwh: 0.0200    # Export bonus on top of bare EPEX
 
 planner:
-  horizon_quarters: 144         # Max 36 uur (144 kwartieren)
-  mode_threshold_kwh: 0.025     # Min. 25 Wh in 15 min (~100 W gem.) voor LADEN/ONTLADEN
-  # Extra veiligheidsmarge (€/kWh) ALLEEN op netladen (c_grid) in de LP; niet op PV-opslag
+  horizon_quarters: 144         # Max 36 hours (144 quarters)
+  mode_threshold_kwh: 0.025     # Min. 25 Wh per 15 min (~100 W avg) for CHARGE/DISCHARGE
+  # Extra safety margin (€/kWh) ONLY on grid charging (c_grid) in the LP; not on PV storage
   min_arbitrage_margin_eur: 0.02
   tie_breaker_eur_per_kwh: 0.001
-  # Cutoff-hysterese op NEUTRAAL <-> ONTLADEN tegen kwartierruis/EEPROM-slijtage (0 = uit)
+  # Cutoff hysteresis on HOLD <-> DISCHARGE to reduce noise switching / EEPROM wear (0 = off)
   mode_hysteresis_eur: 0.015
-  # Min. aantal aaneengesloten kwartieren voor een nieuw LADEN-blok (m.u.v. negatieve spot/balans)
+  # Min. contiguous quarters for a new CHARGE block (except negative spot or balancing)
   min_charge_block_quarters: 2
-  # Debounce bij EV stoppen (`charging: false`): 30-60s voorkomt klapperen;
-  # bij `charging: true` schakelt EV-PAUZE altijd direct (<1s).
+  # Debounce on EV stop (`charging: false`): 30-60s prevents flapping;
+  # on `charging: true`, EV_PAUSE engages immediately (<1s).
   ev_release_debounce_s: 45
-  # Harde veiligheidstimeout voor EV-PAUZE (overleeft container-herstarts via SQLite)
+  # Hard safety timeout for EV_PAUSE (persisted across container restarts in SQLite)
   ev_max_pause_hours: 12.0
-  # Laat default op `false` zodat de accu op goedkope EV-nachten mag meeladen.
-  # BELANGRIJK: zet op `true` bij een 1-fase aansluiting of gedeelde groep zonder dynamische
-  # load-balancing op je laadpaal, zodat 800 W netladen + EV-laadpaal de zekering niet overbelast!
+  # Default `false` allows the battery to grid-charge during cheap EV charging nights.
+  # IMPORTANT: set to `true` on a single-phase connection or shared circuit without dynamic
+  # load-balancing on your EV charger to avoid overloading the main fuse.
   ev_block_grid_charging: false
   allow_grid_export_arbitrage: false
 
 calibration:
-  # 5 configureerbare dagdelen (lokale tijd Europe/Amsterdam, exact [0, 24) zonder gaten/overlap).
-  # Kalibreert dagelijks om 03:15 via de mediaan (P50) van de 7 daggemiddelden per dagdeel.
+  # 5 configurable daily load-profile blocks (local time Europe/Amsterdam, covering [0, 24) contiguously).
+  # Calibrates daily at 03:15 local as the median (P50) of the last 7 daily block means.
   load_profile_window_days: 7
-  load_profile_min_day_coverage: 0.60   # min. 60% geldige kwartieren binnen een blok-dag
-  load_profile_min_days: 3              # min. 3 geldige dagen in 7d voordat fallback vervalt
+  load_profile_min_day_coverage: 0.60   # min. 60% valid quarters within a block-day
+  load_profile_min_days: 3              # min. 3 valid days in window before fallback expires
   load_profile_blocks:
-    - name: nacht
+    - name: night
       start_hour: 0
       end_hour: 7
       default_w: 400
       min_w: 200
       max_w: 700
-    - name: ochtend
+    - name: morning
       start_hour: 7
       end_hour: 12
       default_w: 450
       min_w: 200
       max_w: 1200
-    - name: middag
+    - name: afternoon
       start_hour: 12
       end_hour: 17
       default_w: 450
       min_w: 200
       max_w: 1500
-    - name: avondpiek
+    - name: evening_peak
       start_hour: 17
       end_hour: 21
       default_w: 600
       min_w: 200
       max_w: 1500
-    - name: late_avond
+    - name: late_evening
       start_hour: 21
       end_hour: 24
       default_w: 450
@@ -113,7 +113,7 @@ calibration:
   pv_factor_min: 0.50
   pv_factor_max: 1.30
   pv_factor_min_pred_kwh: 1.0
-  pv_factor_min_coverage: 0.80  # Min. 80% daglichtkwartieren met pv_actual_w vereist
+  pv_factor_min_coverage: 0.80  # Min. 80% daylight quarters with pv_actual_w required
 
   rte_default: 0.80
   rte_alpha: 0.05
@@ -127,15 +127,15 @@ modbus:
   port: 502
   unit_id: 1
   timeout_s: 2.0
-  retries: 0                    # Geen verborgen pymodbus-retries (voorkomt 20s-per-request lock-starvation)
-  inter_request_delay_ms: 50    # Korte pauze tussen opeenvolgende Modbus-requests
+  retries: 0                    # Disable hidden pymodbus retries (prevents 20s-per-request lock starvation)
+  inter_request_delay_ms: 50    # Short pause between consecutive Modbus requests
   poll_interval_s: 30
-  dry_run: true                 # Shadow Mode standaard AAN
-  # "max_discharge_zero": Zelfconsumptie (43000=1) met 44003=0 (vangt PV-overschot op!)
-  # "force_standby": Fallback via Force Mode 42010=0 als jouw firmware 44003=0 negeert
+  dry_run: true                 # Shadow Mode ON by default
+  # "max_discharge_zero": Self-Consumption (43000=1) with 44003=0 (still absorbs PV surplus)
+  # "force_standby": Fallback via Force Mode 42010=0 if your firmware ignores 44003=0
   neutral_strategy: "max_discharge_zero"
-  # Schrijfvolgorde bij LADEN (verifieer met `venuspilot-cli probe-modbus`):
-  # true  -> 42020 (W), 42011 (TARGET_SOC), 42000=0x55AA, 42010=1 (Force Charge laatst)
+  # Write sequence for CHARGE (verify live with `python -m venuspilot.cli probe-modbus --test-charge-order`):
+  # true  -> 42020 (W), 42011 (TARGET_SOC), 42000=0x55AA, 42010=1 (Force Charge last)
   # false -> 42020 (W), 42011 (TARGET_SOC), 42010=1, 42000=0x55AA
   enable_rs485_before_force_mode: true
   ac_power_invert_sign: false
@@ -144,7 +144,7 @@ modbus:
   outage_alert_after_s: 180
   soc_glitch_max_jump_pct: 15.0
   soc_glitch_confirm_reads: 3
-  # Periodieke 100% LFP-celbalancering
+  # Periodic 100% LFP cell balancing
   balance_soft_days: 7
   balance_hard_days: 14
   balance_taper_w: 50
@@ -153,34 +153,34 @@ modbus:
 
 p1_bridge:
   dongle_ws_url: "ws://192.168.1.60/ws"
-  listen_host: "0.0.0.0"        # Binnen de container verplicht 0.0.0.0
+  listen_host: "0.0.0.0"        # Must be 0.0.0.0 inside the container
   listen_port: 8081
   stale_after_s: 15.0
-  # "503" (default) = HTTP 503 bij stale; "zero" = HTTP 200 met power_w: 0.0
+  # "503" (default) = HTTP 503 when stale; "zero" = HTTP 200 with power_w: 0.0
   stale_http_mode: "503"
-  max_plausible_power_w: 30000.0  # Plausibiliteitsplafond (≈ 3×25A + marge); verwerpt absurde spikes
+  max_plausible_power_w: 30000.0  # Plausibility cap (~3x25A + margin); rejects absurd spikes
   venuspilot_p1_url: "http://p1-bridge:8081/api/p1"
   p1_stale_alert_after_s: 60.0
 
 homey:
   base_url: "http://192.168.1.10"
-  api_key: ""                   # Vul in via HOMEY_API_KEY in .env
-  avd_device_id: ""             # Vul in via HOMEY_AVD_DEVICE_ID in .env
+  api_key: ""                   # Set via HOMEY_API_KEY in .env
+  avd_device_id: ""             # Set via HOMEY_AVD_DEVICE_ID in .env
   push_interval_s: 60
-  # Homey Pro (Early 2023+) / Self-Hosted lokale Logic Webhook URL: GET {base_url}/webhook?event=...&tag=...
-  # (Voor oude Homey Pro 2016-2019: "/api/manager/logic/webhook/{event}")
+  # Homey Pro (Early 2023+) / Self-Hosted local Logic Webhook URL: GET {base_url}/webhook?event=...&tag=...
+  # (For legacy Homey Pro 2016-2019: "/api/manager/logic/webhook/{event}")
   homey_webhook_path: "/webhook"
   alert_webhook_event: "venuspilot_alert"
   alert_cooldown_s: 1800
-  # Zet op true om gepushte AVD-vermogen om te keren (+ ontladen / - laden voor Homey Energy)
+  # Set to true to invert pushed AVD battery power sign (+ discharging / - charging for Homey Energy)
   homey_power_invert_sign: false
-  # Optionele EV-polling fallback (vangt zowel gemiste EV-stops als gemiste EV-starts op)
+  # Optional EV polling fallback (catches both missed EV stops and missed EV starts)
   ev_device_id: ""
   ev_power_capability: "measure_power"
   ev_active_threshold_w: 500.0
   ev_poll_interval_s: 600
   ev_idle_poll_interval_s: 180
-  # Capability-ID's op jouw Homey Advanced Virtual Device (Device Capabilities app)
+  # Capability IDs on your Homey Advanced Virtual Device (Device Capabilities app)
   avd_capabilities:
     soc: "measure_battery"
     power: "measure_power"
@@ -189,14 +189,14 @@ homey:
     pv_factor: "number_pv_factor"
     rte: "number_rte"
     savings_today: "number_savings_today"
-  # Optioneel: Homey Insights & live PV-omvormer uitlezen via Homey Local API
+  # Optional: read Homey Insights & live PV inverter power via Homey Local API
   insights:
-    # Voorbeeld URI: "homey:device:<uuid>", ID: "measure_power"
+    # Example URI: "homey:device:<uuid>", ID: "measure_power"
     grid_power_uri: ""
     grid_power_id: ""
     pv_power_uri: ""
     pv_power_id: ""
-    # Optioneel: live PV-opwek (W) meepollen uit je Homey PV-omvormer device
+    # Optional: poll live PV generation (W) from your Homey PV inverter device
     pv_live_device_id: ""
     pv_live_capability: "measure_power"
 
@@ -208,5 +208,5 @@ api:
 storage:
   db_path: "/data/venuspilot.db"
   retention_days: 90
-  backup_dir: ""                # Leeg = automatisch `<db_dir>/backups` (/data/backups)
-  backup_retention_days: 7      # Aantal bewaarde dagelijkse SQLite-backups (03:20 lokaal)
+  backup_dir: ""                # Empty = defaults to `<db_dir>/backups` (/data/backups)
+  backup_retention_days: 7      # Number of daily SQLite backups retained (03:20 local)

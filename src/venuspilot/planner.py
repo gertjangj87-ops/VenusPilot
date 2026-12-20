@@ -459,13 +459,13 @@ def build_plan(
     tz_name: str = "Europe/Amsterdam",
     now_utc: datetime | None = None,
 ) -> PlanResult:
-    """Compute the optimal strategic schedule (`LADEN`, `NEUTRAAL`, `ONTLADEN`, `EV-PAUZE`) over available quarters.
+    """Compute the optimal strategic schedule (`CHARGE`, `HOLD`, `DISCHARGE`, `EV_PAUSE`) over available quarters.
 
     - Before ~13:05 CET (`tomorrow_available=False`), plans strictly over remaining
       slots of today + conservative terminal value anchored on the full local calendar day.
-    - Applies `EV-PAUZE` on slot 0 when `ev_charging=True` (blocking `ONTLADEN`, and also
-      blocking `LADEN` when `planner_cfg.ev_block_grid_charging=True`).
-    - Sets per-slot `target_soc_pct` to the end-of-block target SoC for `LADEN`
+    - Applies `EV_PAUSE` on slot 0 when `ev_charging=True` (blocking `DISCHARGE`, and also
+      blocking `CHARGE` when `planner_cfg.ev_block_grid_charging=True`).
+    - Sets per-slot `target_soc_pct` to the end-of-block target SoC for `CHARGE`
       (and 100% during balancing) so Modbus `42011` acts as a crash safety net.
     """
     if not math.isfinite(current_soc_pct):
@@ -580,7 +580,7 @@ def build_plan(
     )
 
     if balancing_hard:
-        # Hard balance (>=14d): charge to 100%, but pause in NEUTRAAL during price peaks
+        # Hard balance (>=14d): charge to 100%, but pause in HOLD during price peaks
         # (no grid-charging and no discharging on peaks so progress toward 100% is kept).
         balancing_active = True
         peak_slots = _identify_peak_slots(slots, reference_slots=ref_slots, tz_name=tz_name)
@@ -700,7 +700,7 @@ def build_plan(
     raw_charge_w: list[int] = []
     expected_socs: list[float] = [battery_cfg.usable_kwh_to_soc(float(e)) for e in e_next]
     soft_taper_active_t0 = False
-    ev_blocked_laden_t0 = False
+    ev_blocked_charge_t0 = False
 
     for t in range(n):
         cg = float(c_grid[t])
@@ -709,17 +709,17 @@ def build_plan(
 
         if balancing_hard and t == 0:
             if t in peak_slots or max_chg_kwh <= 0.0:
-                mode = BatteryMode.NEUTRAAL
+                mode = BatteryMode.HOLD
                 chg_w = 0
             else:
-                mode = BatteryMode.LADEN
+                mode = BatteryMode.CHARGE
                 chg_w = battery_cfg.round_power_w(battery_cfg.max_charge_w, battery_cfg.max_charge_w)
         elif balancing_hard and hard_balance_lp_failed and t <= hard_balance_end_idx:
             if t in peak_slots or max_chg_kwh <= 0.0:
-                mode = BatteryMode.NEUTRAAL
+                mode = BatteryMode.HOLD
                 chg_w = 0
             else:
-                mode = BatteryMode.LADEN
+                mode = BatteryMode.CHARGE
                 chg_w = battery_cfg.round_power_w(battery_cfg.max_charge_w, battery_cfg.max_charge_w)
         elif (
             balancing_soft
@@ -729,59 +729,59 @@ def build_plan(
             and pv_surpluses_kwh[0] * 4000.0 <= 100.0
             and 0 not in soft_peaks
         ):
-            # Hold LADEN at >=99% SoC across consecutive quarters until BalanceMonitor finishes taper
-            mode = BatteryMode.LADEN
+            # Hold CHARGE at >=99% SoC across consecutive quarters until BalanceMonitor finishes taper
+            mode = BatteryMode.CHARGE
             chg_w = battery_cfg.round_power_w(battery_cfg.max_charge_w, battery_cfg.max_charge_w)
             soft_taper_active_t0 = True
         elif balancing_hard and t <= hard_balance_end_idx and t in peak_slots:
-            mode = BatteryMode.NEUTRAAL
+            mode = BatteryMode.HOLD
             chg_w = 0
         elif cg >= thresh:
-            mode = BatteryMode.LADEN
+            mode = BatteryMode.CHARGE
             needed_w = (cg + cpv) / _QUARTER_HOURS * 1000.0
             chg_w = battery_cfg.round_power_w(needed_w, battery_cfg.max_charge_w)
             chg_w = max(battery_cfg.power_step_w, chg_w)
         elif dis >= thresh:
-            mode = BatteryMode.ONTLADEN
+            mode = BatteryMode.DISCHARGE
             chg_w = 0
         else:
-            mode = BatteryMode.NEUTRAAL
+            mode = BatteryMode.HOLD
             chg_w = 0
 
-        # EV-PAUZE overrides current non-LADEN slot (and also LADEN when `ev_block_grid_charging=True`)
-        if ev_charging and t == 0 and (mode != BatteryMode.LADEN or planner_cfg.ev_block_grid_charging):
-            if mode == BatteryMode.LADEN and planner_cfg.ev_block_grid_charging:
-                ev_blocked_laden_t0 = True
-            mode = BatteryMode.EV_PAUZE
+        # EV_PAUSE overrides current non-CHARGE slot (and also CHARGE when `ev_block_grid_charging=True`)
+        if ev_charging and t == 0 and (mode != BatteryMode.CHARGE or planner_cfg.ev_block_grid_charging):
+            if mode == BatteryMode.CHARGE and planner_cfg.ev_block_grid_charging:
+                ev_blocked_charge_t0 = True
+            mode = BatteryMode.EV_PAUSE
             chg_w = 0
 
         raw_modes.append(mode)
         raw_charge_w.append(chg_w)
 
     # Anti-fragmentation guard (`min_charge_block_quarters`, default 2):
-    # Suppress isolated 1-quarter LADEN noise spikes (e.g. 02:30 dip) UNLESS:
-    #   - already continuing an active LADEN block (`prev_mode == LADEN` at t=0),
-    #   - balancing_hard or balancing_soft taper is active, or
+    # Suppress isolated 1-quarter CHARGE noise spikes (e.g. 02:30 dip) UNLESS:
+    #   - already continuing an active CHARGE block (`prev_mode == CHARGE` at t=0),
+    #   - balancing_hard, balancing_soft taper, or 1-quarter balancing_soft completion is active, or
     #   - buy price is genuinely negative spot (`p_buy < fixed_buy_floor`).
-    # Never merges contiguous LADEN runs across forward-filled EPEX gaps.
-    suppressed_laden_slots: set[int] = set()
+    # Never merges contiguous CHARGE runs across forward-filled EPEX gaps.
+    suppressed_charge_slots: set[int] = set()
     min_chg_q = planner_cfg.min_charge_block_quarters
     if min_chg_q > 1 and not balancing_hard:
         t = 0
         while t < n:
-            if raw_modes[t] != BatteryMode.LADEN:
+            if raw_modes[t] != BatteryMode.CHARGE:
                 t += 1
                 continue
             end_t = t
             while (
                 end_t + 1 < n
-                and raw_modes[end_t + 1] == BatteryMode.LADEN
+                and raw_modes[end_t + 1] == BatteryMode.CHARGE
                 and end_t not in gap_filled_indices
                 and (end_t + 1) not in gap_filled_indices
             ):
                 end_t += 1
             run_len = end_t - t + 1
-            is_continuing_laden = (t == 0 and prev_mode == BatteryMode.LADEN)
+            is_continuing_charge = (t == 0 and prev_mode == BatteryMode.CHARGE)
             is_soft_taper = (t == 0 and soft_taper_active_t0)
             is_soft_completion = (
                 balancing_soft and expected_socs[end_t] >= battery_cfg.max_soc_pct - 2.0
@@ -789,24 +789,24 @@ def build_plan(
             has_negative_spot = any(buy_prices[k] < fixed_buy_floor for k in range(t, end_t + 1))
             if (
                 run_len < min_chg_q
-                and not is_continuing_laden
+                and not is_continuing_charge
                 and not is_soft_taper
                 and not is_soft_completion
                 and not has_negative_spot
             ):
                 for k in range(t, end_t + 1):
-                    raw_modes[k] = BatteryMode.EV_PAUZE if (ev_charging and k == 0) else BatteryMode.NEUTRAAL
+                    raw_modes[k] = BatteryMode.EV_PAUSE if (ev_charging and k == 0) else BatteryMode.HOLD
                     raw_charge_w[k] = 0
-                    suppressed_laden_slots.add(k)
+                    suppressed_charge_slots.add(k)
             t = end_t + 1
 
-    # Second pass: unmask PV-masked NEUTRAAL quarters (`net_load < mode_threshold_kwh` and `pv_pred > 0`).
-    # Never flips suppressed LADEN spikes into ONTLADEN.
+    # Second pass: unmask PV-masked HOLD quarters (`net_load < mode_threshold_kwh` and `pv_pred > 0`).
+    # Never flips suppressed CHARGE spikes into DISCHARGE.
     pv_unmasked_slots: set[int] = set()
     for t in range(n):
-        if raw_modes[t] != BatteryMode.NEUTRAAL:
+        if raw_modes[t] != BatteryMode.HOLD:
             continue
-        if t in suppressed_laden_slots:
+        if t in suppressed_charge_slots:
             continue
         if not (net_loads_kwh[t] < thresh and pv_pred_w_list[t] > 0.0):
             continue
@@ -819,12 +819,12 @@ def build_plan(
         if soc_start_t <= battery_cfg.min_soc_pct + 0.5:
             continue
 
-        # Lowest buy price of any planned ONTLADEN slot before next LADEN or empty battery
+        # Lowest buy price of any planned DISCHARGE slot before next CHARGE or empty battery
         future_dis_prices: list[float] = []
         for k in range(t + 1, n):
-            if raw_modes[k] == BatteryMode.LADEN:
+            if raw_modes[k] == BatteryMode.CHARGE:
                 break
-            if raw_modes[k] == BatteryMode.ONTLADEN:
+            if raw_modes[k] == BatteryMode.DISCHARGE:
                 future_dis_prices.append(buy_prices[k])
             if expected_socs[k] <= battery_cfg.min_soc_pct + 0.5:
                 break
@@ -835,67 +835,67 @@ def build_plan(
             and buy_prices[t] > (sell_prices[t] / rte + deg)
         )
         if buy_prices[t] >= min_discharge_price or high_soc_profitable:
-            raw_modes[t] = BatteryMode.ONTLADEN
+            raw_modes[t] = BatteryMode.DISCHARGE
             pv_unmasked_slots.add(t)
 
-    # Pass 2.5: Clean slot-0 cutoff hysteresis on NEUTRAAL <-> ONTLADEN.
-    # Only compares genuine economic boundary slots strictly BEFORE the next LADEN block or
+    # Pass 2.5: Clean slot-0 cutoff hysteresis on HOLD <-> DISCHARGE.
+    # Only compares genuine economic boundary slots strictly BEFORE the next CHARGE block or
     # empty battery (`expected_soc <= min_soc + 0.5`), excluding PV-unmasked, PV-surplus,
-    # suppressed LADEN, and EV-PAUZE slots. Skips hysteresis completely if inverted (`max(NE) >= min(ON)`).
+    # suppressed CHARGE, and EV_PAUSE slots. Skips hysteresis completely if inverted (`max(HOLD) >= min(DIS)`).
     hysteresis_held_t0 = False
     hyst = planner_cfg.mode_hysteresis_eur
     if (
         hyst > 0.0
-        and prev_mode in {BatteryMode.NEUTRAAL, BatteryMode.ONTLADEN}
-        and raw_modes[0] in {BatteryMode.NEUTRAAL, BatteryMode.ONTLADEN}
+        and prev_mode in {BatteryMode.HOLD, BatteryMode.DISCHARGE}
+        and raw_modes[0] in {BatteryMode.HOLD, BatteryMode.DISCHARGE}
         and raw_modes[0] != prev_mode
-        and 0 not in suppressed_laden_slots
+        and 0 not in suppressed_charge_slots
         and not ev_charging
         and not balancing_hard
         and current_soc_pct > battery_cfg.min_soc_pct + 0.5
     ):
         lookahead_end = min(n, 49)  # next 12 hours
-        on_prices: list[float] = []
-        ne_prices: list[float] = []
+        dis_prices: list[float] = []
+        hold_prices: list[float] = []
         for k in range(1, lookahead_end):
-            if raw_modes[k] == BatteryMode.LADEN:
+            if raw_modes[k] == BatteryMode.CHARGE:
                 break
             soc_before_k = expected_socs[k - 1]
             if soc_before_k <= battery_cfg.min_soc_pct + 0.5:
                 break
             if (
-                raw_modes[k] == BatteryMode.EV_PAUZE
+                raw_modes[k] == BatteryMode.EV_PAUSE
                 or k in pv_unmasked_slots
-                or k in suppressed_laden_slots
+                or k in suppressed_charge_slots
                 or float(c_pv[k]) >= thresh
             ):
                 if expected_socs[k] <= battery_cfg.min_soc_pct + 0.5:
                     break
                 continue
-            if raw_modes[k] == BatteryMode.ONTLADEN:
-                on_prices.append(buy_prices[k])
-            elif raw_modes[k] == BatteryMode.NEUTRAAL:
-                ne_prices.append(buy_prices[k])
+            if raw_modes[k] == BatteryMode.DISCHARGE:
+                dis_prices.append(buy_prices[k])
+            elif raw_modes[k] == BatteryMode.HOLD:
+                hold_prices.append(buy_prices[k])
             if expected_socs[k] <= battery_cfg.min_soc_pct + 0.5:
                 break
 
-        if on_prices and ne_prices and max(ne_prices) < min(on_prices):
-            cutoff = 0.5 * (min(on_prices) + max(ne_prices))
+        if dis_prices and hold_prices and max(hold_prices) < min(dis_prices):
+            cutoff = 0.5 * (min(dis_prices) + max(hold_prices))
             if abs(buy_prices[0] - cutoff) < hyst:
                 raw_modes[0] = prev_mode
                 pv_unmasked_slots.discard(0)
                 hysteresis_held_t0 = True
 
-    # Third pass: compute end-of-contiguous-LADEN-block target_soc_pct (for Modbus 42011)
-    # and generate clear Dutch reason strings for the /schedule widget.
+    # Third pass: compute end-of-contiguous-CHARGE-block target_soc_pct (for Modbus 42011)
+    # and generate clear English reason strings for the /schedule widget.
     planned_slots: list[PlannedSlot] = []
     for t in range(n):
         mode = raw_modes[t]
         slot = slots[t]
 
-        if mode == BatteryMode.LADEN:
+        if mode == BatteryMode.CHARGE:
             end_t = t
-            while end_t + 1 < n and raw_modes[end_t + 1] == BatteryMode.LADEN:
+            while end_t + 1 < n and raw_modes[end_t + 1] == BatteryMode.CHARGE:
                 end_t += 1
             block_reaches_full = expected_socs[end_t] >= battery_cfg.max_soc_pct - 2.0
             if balancing_hard or (t == 0 and soft_taper_active_t0) or block_reaches_full:
@@ -907,41 +907,41 @@ def build_plan(
             target_soc = battery_cfg.max_soc_pct
 
         # Human-readable reason
-        if mode == BatteryMode.EV_PAUZE:
-            if t == 0 and ev_blocked_laden_t0:
-                reason = "EV laadt — laden en ontladen gepauzeerd"
+        if mode == BatteryMode.EV_PAUSE:
+            if t == 0 and ev_blocked_charge_t0:
+                reason = "EV charging — charging and discharging paused"
             else:
-                reason = "EV laadt — ontladen gepauzeerd"
-        elif mode == BatteryMode.LADEN:
+                reason = "EV charging — discharging paused"
+        elif mode == BatteryMode.CHARGE:
             if balancing_hard:
-                reason = f"100%-balancering actief (€ {slot.buy_eur_kwh:.2f}/kWh)"
+                reason = f"100% cell balancing active (€ {slot.buy_eur_kwh:.2f}/kWh)"
             elif balancing_active and target_soc >= 99.5:
-                reason = f"Goedkoop netladen + 100%-balans (€ {slot.buy_eur_kwh:.2f}/kWh)"
+                reason = f"Cheap grid charge + 100% balance (€ {slot.buy_eur_kwh:.2f}/kWh)"
             elif slot.spot_eur_kwh < 0.0:
-                reason = f"Negatieve EPEX-prijs (€ {slot.buy_eur_kwh:.2f}/kWh) — laden"
+                reason = f"Negative EPEX price (€ {slot.buy_eur_kwh:.2f}/kWh) — charging"
             else:
-                reason = f"Goedkoop netladen (€ {slot.buy_eur_kwh:.2f}) voor piek (€ {peak_buy:.2f})"
-        elif mode == BatteryMode.ONTLADEN:
+                reason = f"Cheap grid charge (€ {slot.buy_eur_kwh:.2f}) for peak (€ {peak_buy:.2f})"
+        elif mode == BatteryMode.DISCHARGE:
             if t == 0 and hysteresis_held_t0:
-                reason = f"Zelfconsumptie — hysterese (€ {slot.buy_eur_kwh:.2f}/kWh)"
+                reason = f"Self-consumption — hysteresis (€ {slot.buy_eur_kwh:.2f}/kWh)"
             elif t in pv_unmasked_slots:
                 if pv_surpluses_kwh[t] > 0.0:
-                    reason = f"Zelfconsumptie — PV laden + stand-by voor piekvraag (€ {slot.buy_eur_kwh:.2f}/kWh)"
+                    reason = f"Self-consumption — PV charging + standby for peak demand (€ {slot.buy_eur_kwh:.2f}/kWh)"
                 else:
-                    reason = f"Zelfconsumptie — piekvraag dekken bij zon (€ {slot.buy_eur_kwh:.2f}/kWh)"
+                    reason = f"Self-consumption — covering peak demand with solar (€ {slot.buy_eur_kwh:.2f}/kWh)"
             else:
-                reason = f"Zelfconsumptie — duur kwartier (€ {slot.buy_eur_kwh:.2f}/kWh)"
+                reason = f"Self-consumption — expensive quarter (€ {slot.buy_eur_kwh:.2f}/kWh)"
         else:
             if t == 0 and hysteresis_held_t0:
-                reason = f"Hold — hysterese (€ {slot.buy_eur_kwh:.2f}/kWh)"
+                reason = f"Hold — hysteresis (€ {slot.buy_eur_kwh:.2f}/kWh)"
             elif balancing_hard and t <= hard_balance_end_idx and t in peak_slots:
-                reason = f"100%-balancering gepauzeerd — prijspiek (€ {slot.buy_eur_kwh:.2f}/kWh)"
+                reason = f"100% balancing paused — price peak (€ {slot.buy_eur_kwh:.2f}/kWh)"
             elif float(c_pv[t]) >= thresh:
-                reason = "Hold — PV-overschot gratis opvangen"
+                reason = "Hold — absorbing free PV surplus"
             elif current_soc_pct <= battery_cfg.min_soc_pct + 0.5 and t == 0:
-                reason = "Hold — minimum SoC bereikt"
+                reason = "Hold — minimum SoC reached"
             else:
-                reason = f"Hold — accu bewaren voor duurdere uren (€ {peak_buy:.2f})"
+                reason = f"Hold — saving battery for pricier hours (€ {peak_buy:.2f})"
 
         planned_slots.append(
             PlannedSlot(

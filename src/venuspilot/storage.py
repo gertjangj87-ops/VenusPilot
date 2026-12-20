@@ -391,7 +391,7 @@ class Storage:
 
         if has_profile_json:
             # Always keep `base_load_w` synchronized with the configured night/first block
-            # (prevents desync when user renames `nacht` -> `slaap` or tightens min_w/max_w!)
+            # (prevents desync when user renames `night` -> `sleep` or tightens min_w/max_w)
             base_load_w = profile[night_name]
         elif legacy_base_row is not None and legacy_base_row["value_num"] is not None:
             # Backwards compatibility if only legacy `base_load_w` was seeded

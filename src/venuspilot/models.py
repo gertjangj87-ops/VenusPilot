@@ -11,14 +11,14 @@ from typing import Any
 class BatteryMode(str, Enum):
     """Strategic operating modes executed by VenusPilot on the Marstek Venus E 3.0."""
 
-    LADEN = "LADEN"
-    NEUTRAAL = "NEUTRAAL"
-    ONTLADEN = "ONTLADEN"
-    EV_PAUZE = "EV-PAUZE"
+    CHARGE = "CHARGE"
+    HOLD = "HOLD"
+    DISCHARGE = "DISCHARGE"
+    EV_PAUSE = "EV_PAUSE"
 
 
 class NeutralStrategy(str, Enum):
-    """How NEUTRAAL / EV-PAUZE blocks discharging on the Marstek firmware."""
+    """How HOLD / EV_PAUSE blocks discharging on the Marstek firmware."""
 
     MAX_DISCHARGE_ZERO = "max_discharge_zero"
     FORCE_STANDBY = "force_standby"

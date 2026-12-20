@@ -59,11 +59,11 @@ def test_load_profile_config_validation_rejects_gaps_overlaps_and_midnight_cross
     # Default 5 blocks are valid
     cfg = CalibrationConfig()
     assert [b.name for b in cfg.load_profile_blocks] == [
-        "nacht",
-        "ochtend",
-        "middag",
-        "avondpiek",
-        "late_avond",
+        "night",
+        "morning",
+        "afternoon",
+        "evening_peak",
+        "late_evening",
     ]
 
     # Midnight crossing (start_hour >= end_hour) fails
@@ -126,7 +126,7 @@ def test_load_profile_median_of_daily_means_preserves_cooking_and_filters_outlie
                     # Arithmetic daily mean = (4*1200 + 12*400) / 16 = 600 W (quarter-median would be 400 W!)
                     p_house = 1200.0 if hr == 18 else 400.0
             elif 12 <= hr < 17:
-                p_house = 1200.0      # Airco 1200 W (> 800 W max_discharge_w must NOT be clipped!)
+                p_house = 1200.0      # AC 1200 W (> 800 W max_discharge_w must NOT be clipped!)
             else:
                 p_house = 450.0
 
@@ -140,7 +140,7 @@ def test_load_profile_median_of_daily_means_preserves_cooking_and_filters_outlie
                 ev_charging=False,
             )
 
-    # Also add EV sessions on day 3 late_avond (must be ignored)
+    # Also add EV sessions on day 3 late_evening (must be ignored)
     ev_day = datetime(2027, 1, 10, 21, 0, tzinfo=tz)
     for q in range(12):
         storage.upsert_telemetry_15m(
@@ -152,21 +152,21 @@ def test_load_profile_median_of_daily_means_preserves_cooking_and_filters_outlie
         )
 
     profile = calibrate_load_profile_w(storage, cfg, tz_name="Europe/Amsterdam", now_utc=now_utc)
-    assert profile["nacht"] == pytest.approx(360.0, abs=0.5)
-    assert profile["avondpiek"] == pytest.approx(600.0, abs=0.5)  # Preserves cooking hour; ignores sauna & dining-out!
-    assert profile["middag"] == pytest.approx(1200.0, abs=0.5)    # Not capped at 800 W!
-    assert profile["ochtend"] == pytest.approx(450.0, abs=0.5)
-    assert profile["late_avond"] == pytest.approx(450.0, abs=0.5)
+    assert profile["night"] == pytest.approx(360.0, abs=0.5)
+    assert profile["evening_peak"] == pytest.approx(600.0, abs=0.5)  # Preserves cooking hour; ignores sauna & dining-out!
+    assert profile["afternoon"] == pytest.approx(1200.0, abs=0.5)    # Not capped at 800 W!
+    assert profile["morning"] == pytest.approx(450.0, abs=0.5)
+    assert profile["late_evening"] == pytest.approx(450.0, abs=0.5)
 
-    # Legacy `base_load_w` in CalibrationSnapshot mirrors `nacht` (no breaking change on Homey AVD)
+    # Legacy `base_load_w` in CalibrationSnapshot mirrors `night` (no breaking change on Homey AVD)
     snap = storage.load_calibration(cfg)
     assert snap.base_load_w == pytest.approx(360.0, abs=0.5)
     assert snap.load_profile_w == profile
     storage.close()
 
 
-def test_load_profile_fallback_to_nacht_when_daytime_pv_missing_and_default_on_cold_start() -> None:
-    """Missing daytime pv_actual_w (< 60% coverage) falls back to calibrated `nacht`; cold start uses defaults."""
+def test_load_profile_fallback_to_night_when_daytime_pv_missing_and_default_on_cold_start() -> None:
+    """Missing daytime pv_actual_w (< 60% coverage) falls back to calibrated `night`; cold start uses defaults."""
     from zoneinfo import ZoneInfo
 
     tz = ZoneInfo("Europe/Amsterdam")
@@ -176,10 +176,10 @@ def test_load_profile_fallback_to_nacht_when_daytime_pv_missing_and_default_on_c
     # 1. Cold start (empty DB, < 3 days everywhere) -> uses block defaults
     st_cold = Storage(":memory:")
     prof_cold = calibrate_load_profile_w(st_cold, cfg, tz_name="Europe/Amsterdam", now_utc=now_utc)
-    assert prof_cold == {"nacht": 400.0, "ochtend": 450.0, "middag": 450.0, "avondpiek": 600.0, "late_avond": 450.0}
+    assert prof_cold == {"night": 400.0, "morning": 450.0, "afternoon": 450.0, "evening_peak": 600.0, "late_evening": 450.0}
     st_cold.close()
 
-    # 2. 5 days where nacht (dark, pv_raw=0) is valid at 350 W, but daytime pv_actual_w is missing (pv_raw=600 W)
+    # 2. 5 days where night (dark, pv_raw=0) is valid at 350 W, but daytime pv_actual_w is missing (pv_raw=600 W)
     st = Storage(":memory:")
     for day_offset in range(5):
         day = datetime(2027, 6, 10 + day_offset, 0, 0, tzinfo=tz)
@@ -198,12 +198,12 @@ def test_load_profile_fallback_to_nacht_when_daytime_pv_missing_and_default_on_c
             )
 
     prof = calibrate_load_profile_w(st, cfg, tz_name="Europe/Amsterdam", now_utc=now_utc)
-    assert prof["nacht"] == pytest.approx(350.0, abs=0.5)
-    # Daytime blocks (< 60% valid coverage) MUST fall back to calibrated `nacht` (350 W), NOT defaults!
-    assert prof["ochtend"] == pytest.approx(350.0, abs=0.5)
-    assert prof["middag"] == pytest.approx(350.0, abs=0.5)
-    assert prof["avondpiek"] == pytest.approx(350.0, abs=0.5)
-    assert prof["late_avond"] == pytest.approx(350.0, abs=0.5)
+    assert prof["night"] == pytest.approx(350.0, abs=0.5)
+    # Daytime blocks (< 60% valid coverage) MUST fall back to calibrated `night` (350 W), NOT defaults!
+    assert prof["morning"] == pytest.approx(350.0, abs=0.5)
+    assert prof["afternoon"] == pytest.approx(350.0, abs=0.5)
+    assert prof["evening_peak"] == pytest.approx(350.0, abs=0.5)
+    assert prof["late_evening"] == pytest.approx(350.0, abs=0.5)
     st.close()
 
 
@@ -228,9 +228,9 @@ def test_load_profile_dst_spring_and_autumn_transitions() -> None:
             cur_utc += timedelta(minutes=15)
 
         prof = calibrate_load_profile_w(st, cfg, tz_name="Europe/Amsterdam", now_utc=run_day_local.astimezone(timezone.utc))
-        assert prof["nacht"] == pytest.approx(340.0, abs=0.5)
-        assert prof["avondpiek"] == pytest.approx(620.0, abs=0.5)
-        assert prof["middag"] == pytest.approx(460.0, abs=0.5)
+        assert prof["night"] == pytest.approx(340.0, abs=0.5)
+        assert prof["evening_peak"] == pytest.approx(620.0, abs=0.5)
+        assert prof["afternoon"] == pytest.approx(460.0, abs=0.5)
         st.close()
 
 
@@ -479,7 +479,7 @@ def test_base_load_filters_outage_null_batt_low_power_and_cold_start_ev_spikes()
     rows_cold = []
     for d in range(4):
         day = datetime(2027, 1, 11 + d, 0, 0, tzinfo=tz)
-        for q in range(28):  # nacht 00:00..07:00
+        for q in range(28):  # night 00:00..07:00
             t = (day + timedelta(minutes=15 * q)).astimezone(timezone.utc)
             if q < 22:
                 rows_cold.append((t, 380.0))
@@ -504,7 +504,7 @@ def test_base_load_filters_outage_null_batt_low_power_and_cold_start_ev_spikes()
         for q in range(28):
             t = (day + timedelta(minutes=15 * q)).astimezone(timezone.utc)
             storage2.upsert_telemetry_15m(t, grid_avg_w=450.0, batt_ac_avg_w=0.0, pv_forecast_raw_w=0.0)
-    # 3 backfilled outage days with grid=60 W and batt_ac_avg_w=NULL -> MUST NOT drag nacht down from 450 W!
+    # 3 backfilled outage days with grid=60 W and batt_ac_avg_w=NULL -> MUST NOT drag night down from 450 W!
     outage_rows = [
         ((datetime(2027, 1, 8 + d, 0, 0, tzinfo=tz) + timedelta(minutes=15 * q)).astimezone(timezone.utc), 60.0)
         for d in range(3)
@@ -569,37 +569,37 @@ def test_measured_rte_skips_active_charge_or_glitched_soc_and_allows_post_balanc
 
 
 def test_config_drift_clamps_profile_syncs_renamed_night_and_preserves_ev_week_block(caplog) -> None:
-    """SIL-4 #5: Loaded profile clamped to new max_w; renamed nacht->slaap syncs base_load_w; EV week keeps prior block."""
+    """SIL-4 #5: Loaded profile clamped to new max_w; renamed night->sleep syncs base_load_w; EV week keeps prior block."""
     from zoneinfo import ZoneInfo
 
     st = Storage(":memory:")
-    # Seed old profile with `nacht` and high `avondpiek=1400 W`
+    # Seed old profile with `night` and high `evening_peak=1400 W`
     st.save_load_profile(
-        {"nacht": 410.0, "ochtend": 1100.0, "middag": 1400.0, "avondpiek": 1400.0, "late_avond": 900.0},
-        calibrated_blocks=["nacht", "ochtend", "middag", "avondpiek", "late_avond"],
+        {"night": 410.0, "morning": 1100.0, "afternoon": 1400.0, "evening_peak": 1400.0, "late_evening": 900.0},
+        calibrated_blocks=["night", "morning", "afternoon", "evening_peak", "late_evening"],
     )
     st.set_state("base_load_w", value_num=410.0)
 
-    # 1. User renames `nacht -> slaap` and tightens `max_w=800`
+    # 1. User renames `night -> sleep` and tightens `max_w=800`
     new_cfg = CalibrationConfig(
         load_profile_blocks=[
-            LoadProfileBlockConfig(name="slaap", start_hour=0, end_hour=7, default_w=350.0, min_w=200.0, max_w=600.0),
-            LoadProfileBlockConfig(name="ochtend", start_hour=7, end_hour=12, default_w=400.0, min_w=200.0, max_w=800.0),
-            LoadProfileBlockConfig(name="middag", start_hour=12, end_hour=17, default_w=400.0, min_w=200.0, max_w=800.0),
-            LoadProfileBlockConfig(name="avondpiek", start_hour=17, end_hour=21, default_w=500.0, min_w=200.0, max_w=800.0),
-            LoadProfileBlockConfig(name="late_avond", start_hour=21, end_hour=24, default_w=400.0, min_w=200.0, max_w=700.0),
+            LoadProfileBlockConfig(name="sleep", start_hour=0, end_hour=7, default_w=350.0, min_w=200.0, max_w=600.0),
+            LoadProfileBlockConfig(name="morning", start_hour=7, end_hour=12, default_w=400.0, min_w=200.0, max_w=800.0),
+            LoadProfileBlockConfig(name="afternoon", start_hour=12, end_hour=17, default_w=400.0, min_w=200.0, max_w=800.0),
+            LoadProfileBlockConfig(name="evening_peak", start_hour=17, end_hour=21, default_w=500.0, min_w=200.0, max_w=800.0),
+            LoadProfileBlockConfig(name="late_evening", start_hour=21, end_hour=24, default_w=400.0, min_w=200.0, max_w=700.0),
         ]
     )
     snap = st.load_calibration(new_cfg)
-    assert snap.load_profile_w["slaap"] == 350.0
+    assert snap.load_profile_w["sleep"] == 350.0
     assert snap.base_load_w == 350.0  # Synced with renamed night block (NOT stale 410!)
-    assert snap.load_profile_w["ochtend"] == 800.0
-    assert snap.load_profile_w["middag"] == 800.0
-    assert snap.load_profile_w["avondpiek"] == 800.0
-    assert snap.load_profile_w["late_avond"] == 700.0
+    assert snap.load_profile_w["morning"] == 800.0
+    assert snap.load_profile_w["afternoon"] == 800.0
+    assert snap.load_profile_w["evening_peak"] == 800.0
+    assert snap.load_profile_w["late_evening"] == 700.0
 
-    # 2. EV-heavy week: 5 of 7 days have ev_charging=True during avondpiek (< 3 valid days)
-    # Previously calibrated avondpiek (800 W) MUST be preserved with WARNING instead of dropping to slaap (380 W)!
+    # 2. EV-heavy week: 5 of 7 days have ev_charging=True during evening_peak (< 3 valid days)
+    # Previously calibrated evening_peak (800 W) MUST be preserved with WARNING instead of dropping to sleep (380 W)!
     tz = ZoneInfo("Europe/Amsterdam")
     now_utc = datetime(2027, 1, 15, 3, 15, tzinfo=tz).astimezone(timezone.utc)
     for d in range(7):
@@ -617,8 +617,8 @@ def test_config_drift_clamps_profile_syncs_renamed_night_and_preserves_ev_week_b
             )
     with caplog.at_level("WARNING", logger="venuspilot.calibration"):
         prof = calibrate_load_profile_w(st, new_cfg, tz_name="Europe/Amsterdam", now_utc=now_utc)
-    assert prof["slaap"] == pytest.approx(380.0, abs=0.5)
-    assert prof["avondpiek"] == pytest.approx(800.0, abs=0.5)  # Preserved, NOT dropped to 380 W!
+    assert prof["sleep"] == pytest.approx(380.0, abs=0.5)
+    assert prof["evening_peak"] == pytest.approx(800.0, abs=0.5)  # Preserved, NOT dropped to 380 W!
     assert any("preserving previous calibrated value" in r.message for r in caplog.records)
     st.close()
 
@@ -635,7 +635,7 @@ def test_calibration_1b_nan_guards_pv_fail_closed_rte_guards_and_savings_null_gr
     with pytest.raises(ValueError):
         _clamp(float("inf"), 0.0, 1.0)
 
-    # 2. compute_savings_eur: grid_avg_w=None during LADEN conservatively counts full c_kwh as c_grid (NOT free PV!)
+    # 2. compute_savings_eur: grid_avg_w=None during CHARGE conservatively counts full c_kwh as c_grid (NOT free PV!)
     sav_none_grid, chg_kwh, _ = compute_savings_eur(
         [
             {"batt_ac_avg_w": 800.0, "grid_avg_w": None, "price_buy_eur": 0.30, "price_sell_eur": 0.05},
@@ -646,7 +646,7 @@ def test_calibration_1b_nan_guards_pv_fail_closed_rte_guards_and_savings_null_gr
     assert sav_none_grid == pytest.approx(-0.20 * 0.30, abs=1e-4)
 
     # 3. calibrate_load_profile_w: pv_actual=None & pv_raw=None fails closed outside 00:00-05:00,
-    #    while 00:00-05:00 (20/28 = 71% >= 60%) still calibrates nacht!
+    #    while 00:00-05:00 (20/28 = 71% >= 60%) still calibrates night!
     tz = ZoneInfo("Europe/Amsterdam")
     st = Storage(":memory:")
     cfg = CalibrationConfig()
@@ -656,21 +656,21 @@ def test_calibration_1b_nan_guards_pv_fail_closed_rte_guards_and_savings_null_gr
         for q in range(96):
             t = (day + timedelta(minutes=15 * q)).astimezone(timezone.utc)
             hr = (day + timedelta(minutes=15 * q)).hour
-            # 00:00-05:00 = 360 W, 05:00-07:00 = 100 W (would drag nacht down if not skipped!), midday = 150 W
+            # 00:00-05:00 = 360 W, 05:00-07:00 = 100 W (would drag night down if not skipped!), midday = 150 W
             w = 360.0 if hr < 5 else (100.0 if hr < 7 else 150.0)
             st.upsert_telemetry_15m(t, grid_avg_w=w, batt_ac_avg_w=0.0, pv_actual_w=None, pv_forecast_raw_w=None)
     prof = calibrate_load_profile_w(st, cfg, tz_name="Europe/Amsterdam", now_utc=now_june)
-    assert prof["nacht"] == pytest.approx(360.0, abs=0.5)  # 05:00-07:00 (100 W) skipped!
-    # Daytime blocks skipped (fail-closed) -> fall back to calibrated nacht=360 W (NOT 150 W!)
-    assert prof["middag"] == pytest.approx(360.0, abs=0.5)
+    assert prof["night"] == pytest.approx(360.0, abs=0.5)  # 05:00-07:00 (100 W) skipped!
+    # Daytime blocks skipped (fail-closed) -> fall back to calibrated night=360 W (NOT 150 W!)
+    assert prof["afternoon"] == pytest.approx(360.0, abs=0.5)
     st.close()
 
-    # 4. Legacy base_load_w fallback keeps night_calibrated=False -> avondpiek keeps default 600 W!
+    # 4. Legacy base_load_w fallback keeps night_calibrated=False -> evening_peak keeps default 600 W!
     st_leg = Storage(":memory:")
     st_leg.set_state("base_load_w", value_num=390.0)
     prof_leg = calibrate_load_profile_w(st_leg, cfg, tz_name="Europe/Amsterdam", now_utc=now_june)
-    assert prof_leg["nacht"] == 390.0
-    assert prof_leg["avondpiek"] == 600.0  # NOT collapsed to 390 W!
+    assert prof_leg["night"] == 390.0
+    assert prof_leg["evening_peak"] == 600.0  # NOT collapsed to 390 W!
     st_leg.close()
 
     # 5. calibrate_pv_factor_for_day: partial-day outage (12/96 morning slots) skips; paired pv_error_kwh exact!
@@ -759,7 +759,7 @@ def test_storage_schema_migration_backup_7d_retention_and_cli_report(tmp_path) -
         assert legacy_row.bms_glitches == 0
         assert legacy_row.p1_stale_seconds == 0
 
-        # Upsert a second day WITH operational counters & verify CLI report bruto/netto math!
+        # Upsert a second day WITH operational counters & verify CLI report gross/net math!
         st.upsert_daily_summary(
             DailySummary(
                 day="2026-12-11",
@@ -787,16 +787,16 @@ def test_storage_schema_migration_backup_7d_retention_and_cli_report(tmp_path) -
         report = render_report(
             st, settings, days=7, now_utc=datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
         )
-        assert "Bruto (€)" in report
-        assert "Netto (€)" in report
+        assert "Gross (€)" in report
+        assert "Net (€)" in report
         assert "2026-12-11" in report
-        # Day 2026-12-11: bruto +1.50, discharged 5.0 kWh * 0.06 = 0.30 -> netto +1.20
+        # Day 2026-12-11: gross +1.50, discharged 5.0 kWh * 0.06 = 0.30 -> net +1.20
         assert "+1.50" in report
         assert "+1.20" in report
         assert "14" in report
         assert "45" in report
-        assert "3.0 dagen geleden" in report
-        assert "5-dagdelen profiel" in report
+        assert "3.0 days ago" in report
+        assert "5-block profile" in report
 
         # 2. WAL-safe backup & 7-day retention pruning (create 9 backups -> keep newest 7, no .tmp left)
         backup_dir = tmp_path / "backups"

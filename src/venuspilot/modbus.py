@@ -4,7 +4,7 @@ Key safety guarantees:
 - Single TCP connection (:502) protected by an `asyncio.Lock`.
 - Shadow Mode (`dry_run=True` default): full polling, zero register writes.
 - Write-on-change only (minimizes flash/EEPROM wear).
-- Strict LADEN write sequence: `42020` (power) and `42011` (TARGET_SOC) ALWAYS
+- Strict CHARGE write sequence: `42020` (power) and `42011` (TARGET_SOC) ALWAYS
   written first; `42000` (0x55AA) / `42010=1` order configurable (`probe-modbus` verified).
 - Read-back verification (trust, but verify) that treats automatic `42010 -> 0` reset
   when `SoC >= target_soc` (or ~100%) as normal target completion, NOT an error.
@@ -41,7 +41,7 @@ REG_INVERTER_STATE = 35100      # uint16
 
 REG_RS485_CONTROL = 42000       # 0x55AA (21930) enable, 0x55BB (21947) disable
 REG_FORCE_MODE = 42010          # 0=Stop, 1=Force Charge, 2=Force Discharge
-REG_TARGET_SOC = 42011          # uint16 % (crash safety net for LADEN)
+REG_TARGET_SOC = 42011          # uint16 % (crash safety net for CHARGE)
 REG_FORCE_CHARGE_W = 42020      # uint16 W (50 W steps)
 REG_FORCE_DISCHARGE_W = 42021   # uint16 W (50 W steps)
 REG_USER_WORK_MODE = 43000      # 0=Manual, 1=Anti-feed/Self-consumption, 2=Trade
@@ -170,7 +170,7 @@ class BalanceMonitor:
     def __init__(self, modbus_cfg: ModbusConfig) -> None:
         self.cfg = modbus_cfg
         # Cumulative elapsed seconds at SoC >= 98% in an active charging context
-        # (paused rather than wiped during price-peak pauses in NEUTRAAL, persisted across restarts).
+        # (paused rather than wiped during price-peak pauses in HOLD, persisted across restarts).
         self._high_soc_elapsed_s: float = 0.0
         self._last_high_soc_obs_mono: float | None = None
         self._low_soc_reset_streak: int = 0
@@ -222,9 +222,9 @@ class BalanceMonitor:
         """Observe live telemetry during balancing. Returns `True` when 100% balance is complete.
 
         Uses monotonic elapsed durations (immune to NTP clock jumps):
-        - Only advances/completes timers when genuinely in a charging context (`LADEN`,
-          `NEUTRAAL`/`ONTLADEN` with real PV surplus > 100 W, or firmware auto-reset of
-          `42010 -> 0` during `LADEN` at `SoC >= 98%`).
+        - Only advances/completes timers when genuinely in a charging context (`CHARGE`,
+          `HOLD`/`DISCHARGE` with real PV surplus > 100 W, or firmware auto-reset of
+          `42010 -> 0` during `CHARGE` at `SoC >= 98%`).
         - Requires 3 consecutive polls `< 97%` before resetting `_high_soc_elapsed_s` so
           a single 1-poll 97% BMS quantization dip never wipes 119 minutes of progress.
         - `_taper_since_mono` only resets after 2 consecutive polls with `|AC| > 80 W`.
@@ -314,7 +314,7 @@ class ModeCommand:
     reason: str = field(default="", compare=False)
 
     def __post_init__(self) -> None:
-        if self.mode != BatteryMode.LADEN:
+        if self.mode != BatteryMode.CHARGE:
             object.__setattr__(self, "charge_power_w", None)
 
 
@@ -609,9 +609,9 @@ class MarstekModbusDriver:
         expected = dict(self.build_register_writes(cmd))
         ts_mono = now_mono if now_mono is not None else time.monotonic()
 
-        # Exemption: during LADEN, Marstek firmware automatically resets 42010 -> 0 once target SoC reached
+        # Exemption: during CHARGE, Marstek firmware automatically resets 42010 -> 0 once target SoC reached
         # (for target==100%, accept SoC >= 98% to avoid EEPROM write-loops during 100% balancing).
-        if cmd.mode == BatteryMode.LADEN:
+        if cmd.mode == BatteryMode.CHARGE:
             exp_soc = int(
                 max(
                     self.battery_cfg.min_soc_pct,
@@ -711,7 +711,7 @@ class MarstekModbusDriver:
             self.battery_cfg.max_discharge_w, self.battery_cfg.max_discharge_w
         )
 
-        if cmd.mode == BatteryMode.ONTLADEN:
+        if cmd.mode == BatteryMode.DISCHARGE:
             return [
                 (REG_FORCE_MODE, FORCE_MODE_STOP),
                 (REG_RS485_CONTROL, RS485_DISABLE),
@@ -720,7 +720,7 @@ class MarstekModbusDriver:
                 (REG_MAX_DISCHARGE_W, max_dis),
             ]
 
-        if cmd.mode in {BatteryMode.NEUTRAAL, BatteryMode.EV_PAUZE}:
+        if cmd.mode in {BatteryMode.HOLD, BatteryMode.EV_PAUSE}:
             if self.cfg.neutral_strategy == NeutralStrategy.FORCE_STANDBY:
                 if self.cfg.enable_rs485_before_force_mode:
                     return [
@@ -739,7 +739,7 @@ class MarstekModbusDriver:
                 (REG_MAX_DISCHARGE_W, 0),
             ]
 
-        if cmd.mode == BatteryMode.LADEN:
+        if cmd.mode == BatteryMode.CHARGE:
             desired_chg_w = max_chg if cmd.charge_power_w is None else cmd.charge_power_w
             chg_w = self.battery_cfg.round_power_w(
                 desired_chg_w,
@@ -783,7 +783,7 @@ class MarstekModbusDriver:
     ) -> tuple[bool, str]:
         """Validate read-back registers against desired ModeCommand.
 
-        Explicitly allows automatic reset of `42010` to `0` during `LADEN` when
+        Explicitly allows automatic reset of `42010` to `0` during `CHARGE` when
         the battery has already reached `target_soc` (or ~100%).
         """
         expected_max_chg = self.battery_cfg.round_power_w(
@@ -793,7 +793,7 @@ class MarstekModbusDriver:
             self.battery_cfg.max_discharge_w, self.battery_cfg.max_discharge_w
         )
 
-        if cmd.mode == BatteryMode.ONTLADEN:
+        if cmd.mode == BatteryMode.DISCHARGE:
             ok = (
                 force_mode == FORCE_MODE_STOP
                 and rs485_ctrl == RS485_DISABLE
@@ -806,7 +806,7 @@ class MarstekModbusDriver:
                 f"max_chg={max_chg_w} max_dis={max_dis_w}"
             )
 
-        if cmd.mode in {BatteryMode.NEUTRAAL, BatteryMode.EV_PAUZE}:
+        if cmd.mode in {BatteryMode.HOLD, BatteryMode.EV_PAUSE}:
             if self.cfg.neutral_strategy == NeutralStrategy.FORCE_STANDBY:
                 ok = rs485_ctrl == RS485_ENABLE and force_mode == FORCE_MODE_STOP
                 return ok, f"rs485={rs485_ctrl:#x} force_mode={force_mode}"
@@ -822,7 +822,7 @@ class MarstekModbusDriver:
                 f"max_chg={max_chg_w} max_dis={max_dis_w}"
             )
 
-        if cmd.mode == BatteryMode.LADEN:
+        if cmd.mode == BatteryMode.CHARGE:
             desired_chg_w = expected_max_chg if cmd.charge_power_w is None else cmd.charge_power_w
             exp_chg_w = self.battery_cfg.round_power_w(
                 desired_chg_w,
@@ -842,7 +842,7 @@ class MarstekModbusDriver:
             )
             if force_mode == FORCE_MODE_STOP and target_reached:
                 logger.info(
-                    "LADEN read-back: 42010=0 accepted as target SoC reached (SoC=%.1f%%, target=%d%%)",
+                    "CHARGE read-back: 42010=0 accepted as target SoC reached (SoC=%.1f%%, target=%d%%)",
                     current_soc,
                     exp_soc,
                 )
@@ -920,7 +920,7 @@ class MarstekModbusDriver:
             reason_suffix = f" | reason='{cmd.reason}'" if cmd.reason else ""
             logged_chg_w = (
                 self.battery_cfg.max_charge_w
-                if (cmd.mode == BatteryMode.LADEN and cmd.charge_power_w is None)
+                if (cmd.mode == BatteryMode.CHARGE and cmd.charge_power_w is None)
                 else (cmd.charge_power_w or 0)
             )
             logger.info(

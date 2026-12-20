@@ -1,18 +1,18 @@
 # ==============================================================================
-# AstraMeter configuratie (kopieer naar config/astrameter/config.ini)
-# AstraMeter draait op network_mode: host en leest elke seconde het gesaldeerde
-# netto P1-vermogen (1-0:1.7.0 - 1-0:2.7.0) uit de p1-bridge op 127.0.0.1:8081.
+# AstraMeter configuration (copy to config/astrameter/config.ini)
+# AstraMeter runs with `network_mode: host` and reads the net total P1 grid
+# power (1-0:1.7.0 - 1-0:2.7.0) every second from p1-bridge at 127.0.0.1:8081.
 #
-# Tip: controleer de exacte sectie-/sleutelnamen zo nodig even met de officiële
-# AstraMeter Config Generator (https://tomquist.github.io/AstraMeter/) of via
-# de AstraMeter web-UI op http://<proxmox-ip>:52500.
+# Tip: verify exact section/key names if needed via the official AstraMeter
+# Config Generator (https://tomquist.github.io/AstraMeter/) or the AstraMeter
+# web UI at http://<host-ip>:52500.
 # ==============================================================================
 
 [GENERAL]
-# Emuleer Marstek CT002 (aanbevolen voor Venus E 3.0) of shellypro3em
+# Emulate a Marstek CT002 (recommended for Venus E 3.0) or shellypro3em
 DEVICE_TYPE = ct002
 THROTTLE_INTERVAL = 0
-# Sluit onbeveiligd wegschrijven via de AstraMeter web-UI (:52500 op host-netwerk) af
+# Disable unauthenticated config writes on the AstraMeter web UI (:52500 on host network)
 DASHBOARD_ALLOW_WRITE = False
 
 [JSON_HTTP]

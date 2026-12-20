@@ -3,7 +3,7 @@
 Coordinates:
 - 30s Modbus TCP + P1-bridge + optional live PV polling & 15-min bucket aggregation
 - :00/:15/:30/:45 + 3s strategic LP planning & Modbus mode switching
-- Immediate EV-PAUZE on `charging: true`, debounced release (30-60s) on `charging: false`
+- Immediate EV_PAUSE on `charging: true`, debounced release (30-60s) on `charging: false`
 - 03:10 local Homey 7d Insights sync -> 03:15 local calibration & daily mirror summary
 - 60s (and immediate on mode-change) Homey AVD pushes
 """
@@ -66,19 +66,19 @@ def floor_quarter(dt: datetime) -> datetime:
 
 def format_plan_snapshot(plan: PlanResult, tz: ZoneInfo, *, max_slots: int = 8) -> str:
     """Compact human-readable plan snapshot for horizon-jump Shadow Mode diagnostics."""
-    n_laden = sum(1 for s in plan.slots if s.mode == BatteryMode.LADEN)
-    n_ontladen = sum(1 for s in plan.slots if s.mode == BatteryMode.ONTLADEN)
-    n_neutraal = sum(1 for s in plan.slots if s.mode == BatteryMode.NEUTRAAL)
-    n_ev = sum(1 for s in plan.slots if s.mode == BatteryMode.EV_PAUZE)
+    n_charge = sum(1 for s in plan.slots if s.mode == BatteryMode.CHARGE)
+    n_discharge = sum(1 for s in plan.slots if s.mode == BatteryMode.DISCHARGE)
+    n_hold = sum(1 for s in plan.slots if s.mode == BatteryMode.HOLD)
+    n_ev = sum(1 for s in plan.slots if s.mode == BatteryMode.EV_PAUSE)
     head_lines = [
         f"    {s.start_utc.astimezone(tz).strftime('%H:%M')} "
-        f"{s.mode.value:<8} (€{s.price_buy_eur:.3f}) — {s.reason}"
+        f"{s.mode.value:<9} (€{s.price_buy_eur:.3f}) — {s.reason}"
         for s in plan.slots[:max_slots]
     ]
     header = (
         f"horizon={plan.horizon_quarters}q, tomorrow={plan.tomorrow_available}, "
         f"v_end=€{plan.terminal_value_eur_kwh:.3f}/kWh, "
-        f"counts(LADEN={n_laden}, ONTLADEN={n_ontladen}, NEUTRAAL={n_neutraal}, EV={n_ev})"
+        f"counts(CHARGE={n_charge}, DISCHARGE={n_discharge}, HOLD={n_hold}, EV={n_ev})"
     )
     return header + ("\n" + "\n".join(head_lines) if head_lines else "")
 
@@ -259,7 +259,7 @@ class QuarterAccumulator:
 
 
 class OverrideConflictError(Exception):
-    """Raised when a manual LADEN override conflicts with active EV grid-charge protection."""
+    """Raised when a manual CHARGE override conflicts with active EV grid-charge protection."""
 
 
 @dataclass
@@ -291,18 +291,18 @@ class VenusPilotEngine:
 
         self.tz = ZoneInfo(settings.location.timezone)
 
-        # Live runtime state (restore persisted active_mode across restarts so mid-block LADEN isn't suppressed)
+        # Live runtime state (restore persisted active_mode across restarts so mid-block CHARGE isn't suppressed)
         self.latest_telemetry: ModbusTelemetry | None = None
         self.latest_p1: dict[str, Any] | None = None
         self.latest_plan: PlanResult | None = None
         persisted_mode_raw = self.storage.get_state_text("active_mode")
-        restored_mode = BatteryMode.NEUTRAAL
+        restored_mode = BatteryMode.HOLD
         if persisted_mode_raw:
             cleaned_mode = persisted_mode_raw.removeprefix("SHADOW:").strip()
             try:
                 restored_mode = BatteryMode(cleaned_mode)
             except ValueError:
-                restored_mode = BatteryMode.NEUTRAAL
+                restored_mode = BatteryMode.HOLD
         self.active_mode: BatteryMode = restored_mode
         self.ev_charging: bool = bool(self.storage.get_state_num("ev_charging", 0.0))
         self.ev_charging_since: datetime | None = _parse_iso(
@@ -490,7 +490,7 @@ class VenusPilotEngine:
             now_utc = datetime.now(timezone.utc)
             rem_s = (self.ev_release_at_utc - now_utc).total_seconds()
             if rem_s <= 0:
-                logger.info("Persisted EV release debounce expired during restart -> releasing EV-PAUZE")
+                logger.info("Persisted EV release debounce expired during restart -> releasing EV_PAUSE")
                 await self._clear_ev_state_async(now_utc)
             else:
                 logger.info("Resuming persisted EV release debounce (%.1fs remaining)", rem_s)
@@ -706,7 +706,7 @@ class VenusPilotEngine:
             async with self._plan_lock:
                 if self.ev_charging and self.ev_release_at_utc is not None:
                     await self._clear_ev_state_async(datetime.now(timezone.utc))
-                    logger.info("EV-PAUZE released after %.0fs debounce -> replanning", delay_s)
+                    logger.info("EV_PAUSE released after %.0fs debounce -> replanning", delay_s)
                     _, _ = await self._replan_and_apply_locked(pending_alerts=pending_alerts)
                     released = True
             await self._dispatch_post_lock(should_push=released, pending_alerts=pending_alerts)
@@ -721,7 +721,7 @@ class VenusPilotEngine:
         now_utc: datetime | None = None,
         now_mono: float | None = None,
     ) -> bool:
-        """Prevent stuck EV-PAUZE AND catch missed EV-start webhooks via optional Homey polling.
+        """Prevent stuck EV_PAUSE AND catch missed EV-start webhooks via optional Homey polling.
 
         Returns `True` if EV state changed or a release debounce was newly scheduled.
         """
@@ -743,7 +743,7 @@ class VenusPilotEngine:
                     )
                     if ev_active is True:
                         logger.warning(
-                            "Homey EV idle poll detected active charging (missed start webhook!) -> engaging EV-PAUZE"
+                            "Homey EV idle poll detected active charging (missed start webhook!) -> engaging EV_PAUSE"
                         )
                         await self.handle_ev_event(charging=True)
                         return True
@@ -758,7 +758,7 @@ class VenusPilotEngine:
                     if self._ev_release_task and not self._ev_release_task.done():
                         self._ev_release_task.cancel()
                         self._ev_release_task = None
-                    logger.info("Persisted EV release deadline reached -> releasing EV-PAUZE and replanning")
+                    logger.info("Persisted EV release deadline reached -> releasing EV_PAUSE and replanning")
                     await self._clear_ev_state_async(ts_now)
                     _, _ = await self._replan_and_apply_locked(pending_alerts=pending_alerts)
                     released = True
@@ -778,7 +778,7 @@ class VenusPilotEngine:
                         self._ev_release_task = None
                     await self._clear_ev_state_async(ts_now)
                     logger.warning(
-                        "EV-PAUZE exceeded max timeout (%.1fh >= %.1fh); releasing and replanning",
+                        "EV_PAUSE exceeded max timeout (%.1fh >= %.1fh); releasing and replanning",
                         elapsed_h,
                         max_h,
                     )
@@ -786,7 +786,7 @@ class VenusPilotEngine:
                 pending_alerts.append(
                     (
                         "ev_pause_timeout",
-                        f"VenusPilot: EV-PAUZE automatisch vrijgegeven na {max_h:.0f}u veiligheidstimeout.",
+                        f"VenusPilot: EV_PAUSE automatically released after {max_h:.0f}h safety timeout.",
                         {"now_utc": now_utc, "now_mono": now_mono},
                     )
                 )
@@ -807,7 +807,7 @@ class VenusPilotEngine:
                 )
                 if ev_still_active is False:
                     logger.info(
-                        "Homey EV polling fallback detected charger stopped; releasing EV-PAUZE via debounce"
+                        "Homey EV polling fallback detected charger stopped; releasing EV_PAUSE via debounce"
                     )
                     await self.handle_ev_event(charging=False)
                     return True
@@ -841,24 +841,24 @@ class VenusPilotEngine:
                     "ev_charging_active": self.ev_charging,
                 }
             else:
-                if upper_mode == BatteryMode.EV_PAUZE.value:
-                    raise ValueError("EV-PAUZE cannot be set via /api/override; use POST /api/ev")
+                if upper_mode == BatteryMode.EV_PAUSE.value:
+                    raise ValueError("EV_PAUSE cannot be set via /api/override; use POST /api/ev")
 
                 parsed_mode = BatteryMode(upper_mode)
-                if parsed_mode == BatteryMode.LADEN and charge_power_w == 0:
-                    raise ValueError("charge_power_w cannot be 0 when mode is LADEN; use NEUTRAAL instead")
+                if parsed_mode == BatteryMode.CHARGE and charge_power_w == 0:
+                    raise ValueError("charge_power_w cannot be 0 when mode is CHARGE; use HOLD instead")
                 if (
-                    parsed_mode == BatteryMode.LADEN
+                    parsed_mode == BatteryMode.CHARGE
                     and self.settings.planner.ev_block_grid_charging
                     and self.ev_charging
                 ):
                     if not force:
                         raise OverrideConflictError(
-                            "Cannot override to LADEN while EV is charging and ev_block_grid_charging=true "
+                            "Cannot override to CHARGE while EV is charging and ev_block_grid_charging=true "
                             "(pass force=true to bypass fuse protection)"
                         )
                     logger.warning(
-                        "FORCED manual override LADEN accepted while EV is charging and ev_block_grid_charging=true!"
+                        "FORCED manual override CHARGE accepted while EV is charging and ev_block_grid_charging=true!"
                     )
 
                 until = datetime.now(timezone.utc) + timedelta(minutes=max(1, duration_minutes))
@@ -880,7 +880,7 @@ class VenusPilotEngine:
                 )
                 if self.ev_charging:
                     logger.warning(
-                        "Manual override %s set while EV-PAUZE is active (override takes precedence over EV-PAUZE!)",
+                        "Manual override %s set while EV_PAUSE is active (override takes precedence over EV_PAUSE!)",
                         parsed_mode.value,
                     )
                 else:
@@ -929,7 +929,7 @@ class VenusPilotEngine:
                                 self._p1_stale_alerted = False
                                 await self.homey.send_alert(
                                     "p1_stale",
-                                    "VenusPilot: P1-bridge data van Homey Energy Dongle hersteld.",
+                                    "VenusPilot: P1-bridge data from Homey Energy Dongle restored.",
                                     bypass_cooldown=True,
                                 )
                         else:
@@ -963,7 +963,7 @@ class VenusPilotEngine:
                     logger.error("SQLite error flushing quarter %s: %s", old_acc.slot_start.isoformat(), exc)
                     await self.homey.send_alert(
                         "sqlite_error",
-                        f"VenusPilot: SQLite schrijffout bij kwartierafsluiting: {exc}",
+                        f"VenusPilot: SQLite write error at quarter rollover: {exc}",
                     )
                 carry_kwh = (
                     net_meter_kwh
@@ -1026,12 +1026,12 @@ class VenusPilotEngine:
             if alert_down:
                 await self.homey.send_alert(
                     "modbus_outage",
-                    f"VenusPilot: Marstek Modbus TCP ({self.settings.modbus.host}) onbereikbaar (> {self.settings.modbus.outage_alert_after_s}s).",
+                    f"VenusPilot: Marstek Modbus TCP ({self.settings.modbus.host}) unreachable (> {self.settings.modbus.outage_alert_after_s}s).",
                 )
             elif alert_up:
                 await self.homey.send_alert(
                     "modbus_outage",
-                    "VenusPilot: Marstek Modbus TCP verbinding hersteld.",
+                    "VenusPilot: Marstek Modbus TCP connection restored.",
                     bypass_cooldown=True,
                 )
 
@@ -1043,12 +1043,12 @@ class VenusPilotEngine:
                         cal.last_full_balance_at, now_utc=now_utc
                     )
                     pv_surplus_w = max(0.0, -(grid_w or 0.0)) + max(0.0, float(telemetry.ac_power_w))
-                    is_charging_ctx = self.active_mode == BatteryMode.LADEN or (
-                        self.active_mode in {BatteryMode.NEUTRAAL, BatteryMode.ONTLADEN}
+                    is_charging_ctx = self.active_mode == BatteryMode.CHARGE or (
+                        self.active_mode in {BatteryMode.HOLD, BatteryMode.DISCHARGE}
                         and pv_surplus_w > 100.0
                     )
                     fw_reset_done = (
-                        self.active_mode == BatteryMode.LADEN
+                        self.active_mode == BatteryMode.CHARGE
                         and telemetry.force_mode_reg == FORCE_MODE_STOP
                         and telemetry.soc_filtered_pct >= 98.0
                     )
@@ -1092,10 +1092,10 @@ class VenusPilotEngine:
                     if isinstance(exc, sqlite3.Error):
                         await self.homey.send_alert(
                             "sqlite_error",
-                            f"VenusPilot: SQLite fout tijdens balans/RTE-update: {exc}",
+                            f"VenusPilot: SQLite error during balance/RTE update: {exc}",
                         )
 
-            # 3. Check EV-PAUZE persisted release / timeout / optional Homey EV start+stop polling
+            # 3. Check EV_PAUSE persisted release / timeout / optional Homey EV start+stop polling
             try:
                 await self.check_ev_pause_safety(now_utc=now_utc, now_mono=now_mono)
             except Exception as exc:
@@ -1144,7 +1144,7 @@ class VenusPilotEngine:
             self._p1_stale_alerted = True
             await self.homey.send_alert(
                 "p1_stale",
-                f"VenusPilot: Geen actuele P1-data ontvangen van p1-bridge (> {int(down_s)}s).",
+                f"VenusPilot: No fresh P1 data received from p1-bridge (> {int(down_s)}s).",
             )
 
     # ------------------------------------------------------------------
@@ -1256,12 +1256,12 @@ class VenusPilotEngine:
             if not active_prices:
                 logger.warning(
                     "No active EPEX price slots available (cache exhausted); "
-                    "falling back to safe ONTLADEN (self-consumption)"
+                    "falling back to safe DISCHARGE (self-consumption)"
                 )
                 await self._apply_command(
                     ModeCommand(
-                        mode=BatteryMode.ONTLADEN,
-                        reason="Fallback — geen actuele EPEX-prijzen beschikbaar",
+                        mode=BatteryMode.DISCHARGE,
+                        reason="Fallback — no current EPEX prices available",
                     ),
                     pending_alerts=alerts_target,
                 )
@@ -1270,7 +1270,7 @@ class VenusPilotEngine:
                 alerts_target.append(
                     (
                         "epex_cache_empty",
-                        "VenusPilot: EPEX-prijzencache leeg (>36u geen prijzen); veilig teruggeschakeld naar ONTLADEN.",
+                        "VenusPilot: EPEX price cache exhausted (>36h without prices); safely fell back to DISCHARGE.",
                         {"now_utc": now_utc, "now_mono": time.monotonic()},
                     )
                 )
@@ -1311,13 +1311,13 @@ class VenusPilotEngine:
                 )
             except (RuntimeError, ValueError) as exc:
                 logger.error(
-                    "LP planner failed (%s); falling back safely to ONTLADEN (self-consumption)",
+                    "LP planner failed (%s); falling back safely to DISCHARGE (self-consumption)",
                     exc,
                 )
                 await self._apply_command(
                     ModeCommand(
-                        mode=BatteryMode.ONTLADEN,
-                        reason="Fallback — LP-planner fout",
+                        mode=BatteryMode.DISCHARGE,
+                        reason="Fallback — LP planner error",
                     ),
                     pending_alerts=alerts_target,
                 )
@@ -1326,7 +1326,7 @@ class VenusPilotEngine:
                 alerts_target.append(
                     (
                         "planner_error",
-                        f"VenusPilot: LP-planner fout ({exc}); veilig teruggeschakeld naar ONTLADEN.",
+                        f"VenusPilot: LP planner error ({exc}); safely fell back to DISCHARGE.",
                         {},
                     )
                 )
@@ -1337,9 +1337,9 @@ class VenusPilotEngine:
                 and plan.tomorrow_available
             ):
                 logger.info(
-                    "=== HORIZON-SPRONG SNAPSHOT (prijzen morgen beschikbaar) ===\n"
-                    "  VOOR: %s\n"
-                    "  NA:   %s",
+                    "=== HORIZON-JUMP SNAPSHOT (tomorrow prices available) ===\n"
+                    "  BEFORE: %s\n"
+                    "  AFTER:  %s",
                     format_plan_snapshot(prev_plan, self.tz, max_slots=8),
                     format_plan_snapshot(plan, self.tz, max_slots=8),
                 )
@@ -1400,7 +1400,7 @@ class VenusPilotEngine:
                 mode=self.override.mode,
                 charge_power_w=self.override.charge_power_w,
                 target_soc_pct=self.override.target_soc_pct,
-                reason="Handmatige override",
+                reason="Manual override",
             )
         elif self.latest_plan and self.latest_plan.current_slot:
             slot = self.latest_plan.current_slot
@@ -1437,7 +1437,7 @@ class VenusPilotEngine:
             logger.error("Failed to apply Modbus mode %s: %s", cmd.mode.value, exc)
             await _emit_alert(
                 "modbus_write_error",
-                f"VenusPilot: Modbus schrijffout bij stand {cmd.mode.value}: {exc}",
+                f"VenusPilot: Modbus write error for mode {cmd.mode.value}: {exc}",
             )
             return False
 
@@ -1445,14 +1445,14 @@ class VenusPilotEngine:
             if self.modbus.consume_drift_circuit_alert():
                 await _emit_alert(
                     "modbus_drift_circuit_open",
-                    f"CRITICAL VenusPilot: Modbus read-back faalde 3× op rij voor {cmd.mode.value}; "
-                    f"drift circuit breaker OPEN (60m pauze ter bescherming van flash/EEPROM).",
+                    f"CRITICAL VenusPilot: Modbus read-back failed 3x in a row for {cmd.mode.value}; "
+                    "drift circuit breaker OPEN (60m pause to protect flash/EEPROM).",
                     bypass_cooldown=True,
                 )
             else:
                 await _emit_alert(
                     "modbus_verify_error",
-                    f"VenusPilot: Modbus read-back verificatie mislukt voor stand {cmd.mode.value}.",
+                    f"VenusPilot: Modbus read-back verification failed for mode {cmd.mode.value}.",
                 )
             return False
 

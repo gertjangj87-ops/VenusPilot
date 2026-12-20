@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from venuspilot.scheduler import OverrideConflictError, VenusPilotEngine
 
 _STATIC_DIR = Path(__file__).parent / "static"
-_ALLOWED_OVERRIDE_MODES = frozenset({"AUTO", "LADEN", "NEUTRAAL", "ONTLADEN"})
+_ALLOWED_OVERRIDE_MODES = frozenset({"AUTO", "CHARGE", "HOLD", "DISCHARGE"})
 
 
 class EvWebhookPayload(BaseModel):
@@ -29,7 +29,7 @@ class EvWebhookPayload(BaseModel):
 class OverridePayload(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
 
-    mode: str = Field(..., description="AUTO | LADEN | NEUTRAAL | ONTLADEN")
+    mode: str = Field(..., description="AUTO | CHARGE | HOLD | DISCHARGE")
     duration_minutes: int = Field(default=60, ge=1, le=1440)
     charge_power_w: int | None = Field(default=None, ge=0, le=2500)
     target_soc_pct: int | None = Field(default=None, ge=10, le=100)
@@ -41,14 +41,14 @@ class OverridePayload(BaseModel):
         norm = val.strip().upper()
         if norm not in _ALLOWED_OVERRIDE_MODES:
             raise ValueError(
-                f"Unsupported override mode {val!r}; allowed: AUTO, LADEN, NEUTRAAL, ONTLADEN"
+                f"Unsupported override mode {val!r}; allowed: AUTO, CHARGE, HOLD, DISCHARGE"
             )
         return norm
 
     @model_validator(mode="after")
     def _validate_charge_power(self) -> OverridePayload:
-        if self.mode == "LADEN" and self.charge_power_w == 0:
-            raise ValueError("charge_power_w cannot be 0 when mode is LADEN; use NEUTRAAL instead")
+        if self.mode == "CHARGE" and self.charge_power_w == 0:
+            raise ValueError("charge_power_w cannot be 0 when mode is CHARGE; use HOLD instead")
         return self
 
 
