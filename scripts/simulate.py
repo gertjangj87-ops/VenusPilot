@@ -21,7 +21,7 @@ import math
 import random
 import sys
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -95,6 +95,8 @@ class SyntheticWorld:
     house_load_w: list[float]  # Excluding EV
     ev_active: list[bool]
     ev_power_w: list[float]
+    day_start_indices: list[int] = field(default_factory=list)
+    slot_day_idx: list[int] = field(default_factory=list)
 
 
 def generate_world(spec: ScenarioSpec, days: int = 30) -> SyntheticWorld:
@@ -111,6 +113,8 @@ def generate_world(spec: ScenarioSpec, days: int = 30) -> SyntheticWorld:
     house_load_w: list[float] = []
     ev_active: list[bool] = []
     ev_power_w: list[float] = []
+    day_start_indices: list[int] = []
+    slot_day_idx: list[int] = []
 
     # Pick deterministic EV session days & start hours
     ev_schedule: dict[int, tuple[int, int]] = {}  # day_idx -> (start_quarter_of_day, duration_quarters)
@@ -126,9 +130,14 @@ def generate_world(spec: ScenarioSpec, days: int = 30) -> SyntheticWorld:
             dur_q = rng.choice([8, 10, 12])  # 2h..3h (15-22 kWh)
             ev_schedule[day_idx] = (start_q, dur_q)
 
-    # Generate day-by-day series
+    # Generate day-by-day series strictly in UTC (92/96/100 contiguous quarters across DST transitions!)
     for day_idx in range(total_days):
+        day_start_indices.append(len(slots))
         day_dt_local = local_start + timedelta(days=day_idx)
+        next_day_local = local_start + timedelta(days=day_idx + 1)
+        day_start_utc = day_dt_local.astimezone(timezone.utc)
+        next_day_utc = next_day_local.astimezone(timezone.utc)
+        n_quarters_day = int(round((next_day_utc - day_start_utc).total_seconds() / 900.0))
         day_cloud = max(0.10, min(1.0, rng.gauss(spec.cloud_mean, 0.25)))
         day_spot_shift = rng.gauss(0.0, spec.spot_daily_vol)
         is_negative_day = rng.random() < spec.negative_day_prob
@@ -151,11 +160,12 @@ def generate_world(spec: ScenarioSpec, days: int = 30) -> SyntheticWorld:
 
         ev_start_q, ev_dur_q = ev_schedule.get(day_idx, (-100, 0))
 
-        for q in range(96):
-            slot_local = day_dt_local + timedelta(minutes=15 * q)
-            slot_utc = slot_local.astimezone(timezone.utc)
+        for q in range(n_quarters_day):
+            slot_utc = day_start_utc + timedelta(minutes=15 * q)
             end_utc = slot_utc + timedelta(minutes=15)
-            hour = q / 4.0
+            slot_local = slot_utc.astimezone(TZ)
+            hour = slot_local.hour + slot_local.minute / 60.0
+            slot_day_idx.append(day_idx)
 
             # --- 1. EPEX bare spot price (EUR/kWh) ---
             morning_bump = spec.spot_amp_morning * math.exp(-((hour - 8.25) / 1.8) ** 2)
@@ -223,6 +233,8 @@ def generate_world(spec: ScenarioSpec, days: int = 30) -> SyntheticWorld:
             ev_active.append(is_ev)
             ev_power_w.append(spec.ev_power_w if is_ev else 0.0)
 
+    day_start_indices.append(len(slots))
+
     return SyntheticWorld(
         spec=spec,
         slots=slots,
@@ -231,6 +243,8 @@ def generate_world(spec: ScenarioSpec, days: int = 30) -> SyntheticWorld:
         house_load_w=house_load_w,
         ev_active=ev_active,
         ev_power_w=ev_power_w,
+        day_start_indices=day_start_indices,
+        slot_day_idx=slot_day_idx,
     )
 
 
@@ -347,6 +361,7 @@ class ScenarioResult:
     final_measured_rte: float
     rte_updates: int
     airco_adapt_day: int | None = None
+    no_airco_baseline_advantage_eur: float | None = None
     trace_day: int = 12
     # Sanity checks
     anomalies: list[str] = field(default_factory=list)
@@ -370,7 +385,7 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
     modbus_cfg = ModbusConfig()
     tariff_cfg = TariffConfig()
 
-    n_sim = days * 96
+    n_sim = world.day_start_indices[days]
     init_e = batt_cfg.soc_to_usable_kwh(spec.init_soc_pct)
 
     # Plant 1: Dumb 24/7 AstraMeter self-consumption (always ONTLADEN)
@@ -428,8 +443,10 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
         slot = world.slots[i]
         ts_utc = slot.start_utc
         ts_local = ts_utc.astimezone(TZ)
-        day_idx = i // 96
-        q_of_day = i % 96
+        day_idx = world.slot_day_idx[i]
+        today_start_idx = world.day_start_indices[day_idx]
+        next_day_start_idx = world.day_start_indices[day_idx + 1]
+        q_of_day = i - today_start_idx
 
         house_w = world.house_load_w[i]
         ev_on = world.ev_active[i]
@@ -476,11 +493,11 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
         # Before 13:15 CET: only remaining slots of today; from 13:15 CET: today + tomorrow
         tomorrow_avail = (ts_local.hour > 13) or (ts_local.hour == 13 and ts_local.minute >= 15)
         if tomorrow_avail:
-            end_horizon_idx = min(len(world.slots), (day_idx + 2) * 96)
+            end_horizon_idx = world.day_start_indices[min(len(world.day_start_indices) - 1, day_idx + 2)]
         else:
-            end_horizon_idx = (day_idx + 1) * 96
+            end_horizon_idx = next_day_start_idx
         avail_slots = world.slots[i:end_horizon_idx]
-        day_ref_slots = world.slots[day_idx * 96 : end_horizon_idx]
+        day_ref_slots = world.slots[today_start_idx:end_horizon_idx]
 
         cal = storage.load_calibration(cal_cfg)
         soft_bal, hard_bal = balance_mon.status(cal.last_full_balance_at, now_utc=ts_utc)
@@ -641,7 +658,7 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
                 }
             )
 
-        if q_of_day == 95:
+        if i + 1 == next_day_start_idx:
             day_net = (daily_bill_none - daily_bill_vp) - daily_dis_vp * batt_cfg.degradation_eur_per_kwh
             daily_savings_series.append(round(day_net, 2))
             daily_bill_none = 0.0
@@ -671,6 +688,11 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
 
     final_cal = storage.load_calibration(cal_cfg)
     storage.close()
+
+    no_airco_adv: float | None = None
+    if spec.airco_heatwave_days is not None and spec.airco_power_w > 0.0:
+        baseline_spec = replace(spec, airco_heatwave_days=None, airco_power_w=0.0)
+        no_airco_adv = simulate_scenario(baseline_spec, days=days).vp_advantage_over_dumb_net_eur
 
     return ScenarioResult(
         spec=spec,
@@ -708,6 +730,7 @@ def simulate_scenario(spec: ScenarioSpec, days: int = 30) -> ScenarioResult:
         final_measured_rte=final_cal.measured_rte,
         rte_updates=rte_updates,
         airco_adapt_day=airco_adapt_day,
+        no_airco_baseline_advantage_eur=no_airco_adv,
         trace_day=trace_day_idx + 1,
         anomalies=anomalies,
         sample_day_trace=sample_day_trace,
@@ -1010,6 +1033,15 @@ def render_markdown_report(results: list[ScenarioResult]) -> str:
             f"**VenusPilot netto `€ {r.net_savings_vp_eur:.2f}`** (`{r.discharged_kwh_vp:.1f} kWh` ontladen, "
             f"verschil **`{r.vp_advantage_over_dumb_net_eur:+.2f} €`**)."
         )
+        if r.no_airco_baseline_advantage_eur is not None:
+            inc_airco = r.vp_advantage_over_dumb_net_eur - r.no_airco_baseline_advantage_eur
+            lines.append(
+                f"- **Eerlijke uitsplitsing meerwaarde:** van de totale **`{r.vp_advantage_over_dumb_net_eur:+.2f} €`** "
+                f"netto meerwaarde komt **`{r.no_airco_baseline_advantage_eur:+.2f} €`** al uit het maand-brede lagere "
+                f"PV-profiel (`{r.spec.pv_peak_kw:.1f} kW`, `cloud_mean={r.spec.cloud_mean:.2f}`, identieke run zónder airco) "
+                f"en **`{inc_airco:+.2f} €`** uit het incrementele 10-daagse airco-effect "
+                f"(`+{r.spec.airco_power_w:.0f} W` tussen 12:00–17:00)."
+            )
         if r.spec.ev_sessions_per_month > 0:
             lines.append(
                 f"- **EV-bescherming:** Domme zelfconsumptie pompte `{r.ev_discharge_kwh_dumb:.2f} kWh` "

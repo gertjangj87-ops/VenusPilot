@@ -691,7 +691,9 @@ def test_api_security_hardening_x_api_key_only_nan_409_conflict_zero_w_and_no_xs
     )
     assert resp_409.status_code == 409
 
-    # 6. With explicit force=True and charge_power_w=0 -> 200 AND preserves 0 W (NOT 800 W!)
+    # 6. With explicit force=True and charge_power_w=0 -> 200 AND preserves 0 W end-to-end on reg 42020 (NOT 800 W!)
+    from venuspilot.modbus import REG_FORCE_CHARGE_W
+
     resp_force = client.post(
         "/api/override",
         headers={"X-API-Key": "top-secret-key"},
@@ -700,6 +702,7 @@ def test_api_security_hardening_x_api_key_only_nan_409_conflict_zero_w_and_no_xs
     assert resp_force.status_code == 200
     assert engine.override is not None
     assert engine.override.charge_power_w == 0
+    assert engine.modbus._last_verified_registers[REG_FORCE_CHARGE_W] == 0
 
     # 7. /schedule widget MUST NOT contain any innerHTML DOM-XSS sinks!
     widget_html = client.get("/schedule").text
@@ -759,6 +762,64 @@ async def test_engine_restores_active_mode_daily_markers_and_handles_linprog_fai
             assert res is None
             assert engine.active_mode == BatteryMode.ONTLADEN
             assert engine.last_plan_at is not None
+            assert engine.last_plan_attempt_at is not None
             assert alert_route.call_count == 1
         finally:
             await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_replan_records_attempt_on_unexpected_sqlite_error_and_stop_awaits_ev_release(
+    tmp_path, monkeypatch
+) -> None:
+    """Unexpected SQLite error in replan still updates last_plan_attempt_at (no watchdog crash-loop); stop() awaits debounce task."""
+    import asyncio
+    import sqlite3
+
+    settings = Settings()
+    settings.storage.db_path = str(tmp_path / "attempt.db")
+    settings.modbus.dry_run = True
+    settings.planner.ev_release_debounce_s = 60
+    engine = VenusPilotEngine(settings)
+
+    now_q = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    now_q = now_q.replace(minute=(now_q.minute // 15) * 15)
+    engine._price_slots = [
+        PriceSlot(
+            start_utc=now_q + timedelta(minutes=15 * i),
+            end_utc=now_q + timedelta(minutes=15 * (i + 1)),
+            spot_eur_kwh=0.15,
+            buy_eur_kwh=settings.tariff.buy_price(0.15),
+            sell_eur_kwh=settings.tariff.sell_price(0.15),
+        )
+        for i in range(4)
+    ]
+
+    async def _noop_refresh(*, force: bool = False) -> None:
+        return None
+
+    def _boom_db(_cfg):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(engine, "_refresh_external_forecasts", _noop_refresh)
+    monkeypatch.setattr(engine.storage, "load_calibration", _boom_db)
+
+    with pytest.raises(sqlite3.OperationalError):
+        await engine.replan_and_apply()
+
+    assert engine.last_plan_attempt_at is not None
+    assert engine._last_plan_attempt_mono is not None
+    # Watchdog/health MUST remain healthy (loop is alive, not stalled!)
+    engine._started_mono = engine._last_plan_attempt_mono - 500.0
+    engine._last_poll_attempt_mono = engine._last_plan_attempt_mono
+    ok, info = engine.health_check(now_mono=engine._last_plan_attempt_mono + 10.0)
+    assert ok is True
+    assert info["last_plan_attempt_age_s"] == 10.0
+
+    # Schedule a pending EV release debounce task and verify stop() cancels & awaits it cleanly
+    engine.ev_charging = True
+    engine._ev_release_task = asyncio.create_task(engine._debounced_ev_release(60.0))
+    pending_task = engine._ev_release_task
+    await engine.stop()
+    assert pending_task.done()
+    assert engine._ev_release_task is None

@@ -337,6 +337,8 @@ class VenusPilotEngine:
         self.last_poll_success_at: datetime | None = None
         self.last_poll_at: datetime | None = None
         self._last_poll_attempt_mono: float | None = None
+        self.last_plan_attempt_at: datetime | None = None
+        self._last_plan_attempt_mono: float | None = None
         self.last_plan_at: datetime | None = None
         self._last_plan_at_mono: float | None = None
         self._unhealthy_since_mono: float | None = None
@@ -344,9 +346,6 @@ class VenusPilotEngine:
         self._plan_lock = asyncio.Lock()
         self._ev_release_task: asyncio.Task[None] | None = None
         self._accumulator = QuarterAccumulator(slot_start=floor_quarter(datetime.now(timezone.utc)))
-        self._last_quarter_end_meter_kwh: float | None = None
-        self._last_quarter_end_meter_ts: datetime | None = None
-        self._last_quarter_end_meter_mono: float | None = None
         self._p1_stale_since_mono: float | None = None
         self._p1_stale_alerted: bool = False
         self._balanced_today: bool = False
@@ -422,12 +421,14 @@ class VenusPilotEngine:
 
     async def stop(self) -> None:
         self._stop_event.set()
+        to_cancel = list(self._tasks)
         if self._ev_release_task and not self._ev_release_task.done():
-            self._ev_release_task.cancel()
-        for task in self._tasks:
+            to_cancel.append(self._ev_release_task)
+        for task in to_cancel:
             task.cancel()
-        if self._tasks:
-            await asyncio.gather(*self._tasks, return_exceptions=True)
+        if to_cancel:
+            await asyncio.gather(*to_cancel, return_exceptions=True)
+        self._ev_release_task = None
         self._tasks.clear()
         try:
             self._persist_balance_progress_if_changed(force=True)
@@ -830,9 +831,6 @@ class VenusPilotEngine:
                     if net_meter_kwh is not None
                     else old_acc.end_meter_mono
                 )
-                self._last_quarter_end_meter_kwh = carry_kwh
-                self._last_quarter_end_meter_ts = carry_ts
-                self._last_quarter_end_meter_mono = carry_mono
                 self._accumulator = QuarterAccumulator(slot_start=current_q)
                 carry_age_s = (
                     (now_mono - carry_mono)
@@ -1042,130 +1040,137 @@ class VenusPilotEngine:
 
     async def _replan_and_apply_locked(self, *, force_fetch: bool = False) -> PlanResult | None:
         now_utc = datetime.now(timezone.utc)
-        await self._refresh_external_forecasts(force=force_fetch)
-
-        current_q = floor_quarter(now_utc)
-        active_prices = [s for s in self._price_slots if s.start_utc >= current_q]
-        if not active_prices:
-            logger.warning(
-                "No active EPEX price slots available (cache exhausted); "
-                "falling back to safe ONTLADEN (self-consumption)"
-            )
-            await self._apply_command(
-                ModeCommand(
-                    mode=BatteryMode.ONTLADEN,
-                    reason="Fallback — geen actuele EPEX-prijzen beschikbaar",
-                )
-            )
-            self.last_plan_at = now_utc
-            self._last_plan_at_mono = time.monotonic()
-            await self.push_homey_state()
-            await self.homey.send_alert(
-                "epex_cache_empty",
-                "VenusPilot: EPEX-prijzencache leeg (>36u geen prijzen); veilig teruggeschakeld naar ONTLADEN.",
-                now_utc=now_utc,
-            )
-            return None
-
-        cal = self.storage.load_calibration(self.settings.calibration)
-        current_soc = (
-            self.latest_telemetry.soc_filtered_pct
-            if self.latest_telemetry is not None
-            else 50.0
-        )
-        soft_bal, hard_bal = self.modbus.balance_monitor.status(
-            cal.last_full_balance_at, now_utc=now_utc
-        )
-
-        prev_plan = self.latest_plan
-        cached_full_day = await asyncio.to_thread(self.storage.load_last_full_day_prices)
         try:
-            plan = await asyncio.to_thread(
-                build_plan,
-                price_slots=active_prices,
-                pv_forecast=self._pv_forecast,
-                current_soc_pct=current_soc,
-                calibration=cal,
-                battery_cfg=self.settings.battery,
-                planner_cfg=self.settings.planner,
-                calibration_cfg=self.settings.calibration,
-                tariff_cfg=self.settings.tariff,
-                day_reference_slots=self._price_slots,
-                cached_full_day_prices=cached_full_day,
-                prev_mode=self.active_mode,
-                ev_charging=self.ev_charging,
-                balancing_soft=soft_bal,
-                balancing_hard=hard_bal,
-                tomorrow_available=self._tomorrow_available,
-                tz_name=self.settings.location.timezone,
-                now_utc=now_utc,
-            )
-        except (RuntimeError, ValueError) as exc:
-            logger.error(
-                "LP planner failed (%s); falling back safely to ONTLADEN (self-consumption)",
-                exc,
-            )
-            await self._apply_command(
-                ModeCommand(
-                    mode=BatteryMode.ONTLADEN,
-                    reason="Fallback — LP-planner fout",
+            await self._refresh_external_forecasts(force=force_fetch)
+
+            current_q = floor_quarter(now_utc)
+            active_prices = [s for s in self._price_slots if s.start_utc >= current_q]
+            if not active_prices:
+                logger.warning(
+                    "No active EPEX price slots available (cache exhausted); "
+                    "falling back to safe ONTLADEN (self-consumption)"
                 )
+                await self._apply_command(
+                    ModeCommand(
+                        mode=BatteryMode.ONTLADEN,
+                        reason="Fallback — geen actuele EPEX-prijzen beschikbaar",
+                    )
+                )
+                self.last_plan_at = now_utc
+                self._last_plan_at_mono = time.monotonic()
+                await self.push_homey_state()
+                await self.homey.send_alert(
+                    "epex_cache_empty",
+                    "VenusPilot: EPEX-prijzencache leeg (>36u geen prijzen); veilig teruggeschakeld naar ONTLADEN.",
+                    now_utc=now_utc,
+                    now_mono=time.monotonic(),
+                )
+                return None
+
+            cal = self.storage.load_calibration(self.settings.calibration)
+            current_soc = (
+                self.latest_telemetry.soc_filtered_pct
+                if self.latest_telemetry is not None
+                else 50.0
             )
-            self.last_plan_at = now_utc
-            self._last_plan_at_mono = time.monotonic()
-            await self.push_homey_state()
-            await self.homey.send_alert(
-                "planner_error",
-                f"VenusPilot: LP-planner fout ({exc}); veilig teruggeschakeld naar ONTLADEN.",
-            )
-            return None
-        if (
-            prev_plan is not None
-            and not prev_plan.tomorrow_available
-            and plan.tomorrow_available
-        ):
-            logger.info(
-                "=== HORIZON-SPRONG SNAPSHOT (prijzen morgen beschikbaar) ===\n"
-                "  VOOR: %s\n"
-                "  NA:   %s",
-                format_plan_snapshot(prev_plan, self.tz, max_slots=8),
-                format_plan_snapshot(plan, self.tz, max_slots=8),
+            soft_bal, hard_bal = self.modbus.balance_monitor.status(
+                cal.last_full_balance_at, now_utc=now_utc
             )
 
-        self.latest_plan = plan
-        self.last_plan_at = now_utc
-        self._last_plan_at_mono = time.monotonic()
-        try:
-            await asyncio.to_thread(self.storage.save_last_plan, plan.to_dict(), now_utc=now_utc)
-        except sqlite3.Error as exc:
-            logger.error("SQLite error saving last_plan_json: %s", exc)
-
-        # Record current quarter forecast + prices in telemetry_15m
-        cur = plan.current_slot
-        if cur is not None:
-            raw_pv = (
-                self._pv_forecast[cur.start_utc].raw_w
-                if cur.start_utc in self._pv_forecast
-                else 0.0
-            )
+            prev_plan = self.latest_plan
+            cached_full_day = await asyncio.to_thread(self.storage.load_last_full_day_prices)
             try:
-                await asyncio.to_thread(
-                    self.storage.upsert_telemetry_15m,
-                    cur.start_utc,
-                    pv_forecast_raw_w=raw_pv,
-                    price_buy_eur=cur.price_buy_eur,
-                    price_sell_eur=cur.price_sell_eur,
-                    planned_mode=cur.mode.value,
-                    reason=cur.reason,
+                plan = await asyncio.to_thread(
+                    build_plan,
+                    price_slots=active_prices,
+                    pv_forecast=self._pv_forecast,
+                    current_soc_pct=current_soc,
+                    calibration=cal,
+                    battery_cfg=self.settings.battery,
+                    planner_cfg=self.settings.planner,
+                    calibration_cfg=self.settings.calibration,
+                    tariff_cfg=self.settings.tariff,
+                    day_reference_slots=self._price_slots,
+                    cached_full_day_prices=cached_full_day,
+                    prev_mode=self.active_mode,
+                    ev_charging=self.ev_charging,
+                    balancing_soft=soft_bal,
+                    balancing_hard=hard_bal,
+                    tomorrow_available=self._tomorrow_available,
+                    tz_name=self.settings.location.timezone,
+                    now_utc=now_utc,
                 )
+            except (RuntimeError, ValueError) as exc:
+                logger.error(
+                    "LP planner failed (%s); falling back safely to ONTLADEN (self-consumption)",
+                    exc,
+                )
+                await self._apply_command(
+                    ModeCommand(
+                        mode=BatteryMode.ONTLADEN,
+                        reason="Fallback — LP-planner fout",
+                    )
+                )
+                self.last_plan_at = now_utc
+                self._last_plan_at_mono = time.monotonic()
+                await self.push_homey_state()
+                await self.homey.send_alert(
+                    "planner_error",
+                    f"VenusPilot: LP-planner fout ({exc}); veilig teruggeschakeld naar ONTLADEN.",
+                )
+                return None
+            if (
+                prev_plan is not None
+                and not prev_plan.tomorrow_available
+                and plan.tomorrow_available
+            ):
+                logger.info(
+                    "=== HORIZON-SPRONG SNAPSHOT (prijzen morgen beschikbaar) ===\n"
+                    "  VOOR: %s\n"
+                    "  NA:   %s",
+                    format_plan_snapshot(prev_plan, self.tz, max_slots=8),
+                    format_plan_snapshot(plan, self.tz, max_slots=8),
+                )
+
+            self.latest_plan = plan
+            self.last_plan_at = now_utc
+            self._last_plan_at_mono = time.monotonic()
+            try:
+                await asyncio.to_thread(self.storage.save_last_plan, plan.to_dict(), now_utc=now_utc)
             except sqlite3.Error as exc:
-                logger.error("SQLite error persisting planned quarter: %s", exc)
+                logger.error("SQLite error saving last_plan_json: %s", exc)
 
-        mode_changed = await self._apply_current_command()
-        if mode_changed:
-            await self.push_homey_state()
+            # Record current quarter forecast + prices in telemetry_15m
+            cur = plan.current_slot
+            if cur is not None:
+                raw_pv = (
+                    self._pv_forecast[cur.start_utc].raw_w
+                    if cur.start_utc in self._pv_forecast
+                    else 0.0
+                )
+                try:
+                    await asyncio.to_thread(
+                        self.storage.upsert_telemetry_15m,
+                        cur.start_utc,
+                        pv_forecast_raw_w=raw_pv,
+                        price_buy_eur=cur.price_buy_eur,
+                        price_sell_eur=cur.price_sell_eur,
+                        planned_mode=cur.mode.value,
+                        reason=cur.reason,
+                    )
+                except sqlite3.Error as exc:
+                    logger.error("SQLite error persisting planned quarter: %s", exc)
 
-        return plan
+            mode_changed = await self._apply_current_command()
+            if mode_changed:
+                await self.push_homey_state()
+
+            return plan
+        finally:
+            # Always record planner loop liveness attempt (even on unexpected SQLite/LP errors)
+            attempt_now = datetime.now(timezone.utc)
+            self.last_plan_attempt_at = attempt_now
+            self._last_plan_attempt_mono = time.monotonic()
 
     async def _apply_current_command(self) -> bool:
         """Apply either manual override or active plan slot to Marstek Modbus.
@@ -1404,14 +1409,16 @@ class VenusPilotEngine:
             ref_poll = self.last_poll_attempt_at or self.last_poll_at
             poll_age_s = round((ts_now - ref_poll).total_seconds(), 1) if ref_poll is not None else None
 
-        if now_utc is None and self._last_plan_at_mono is not None:
-            plan_age_s: float | None = round(max(0.0, ts_mono - self._last_plan_at_mono), 1)
+        ref_plan_mono = (
+            self._last_plan_attempt_mono
+            if self._last_plan_attempt_mono is not None
+            else self._last_plan_at_mono
+        )
+        if now_utc is None and ref_plan_mono is not None:
+            plan_age_s: float | None = round(max(0.0, ts_mono - ref_plan_mono), 1)
         else:
-            plan_age_s = (
-                round((ts_now - self.last_plan_at).total_seconds(), 1)
-                if self.last_plan_at is not None
-                else None
-            )
+            ref_plan = self.last_plan_attempt_at or self.last_plan_at
+            plan_age_s = round((ts_now - ref_plan).total_seconds(), 1) if ref_plan is not None else None
 
         if now_utc is None and self._started_mono is not None:
             in_grace = (ts_mono - self._started_mono) < 120.0
@@ -1443,6 +1450,8 @@ class VenusPilotEngine:
             "last_poll_attempt_age_s": poll_age_s,
             "last_poll_success_utc": self.last_poll_success_at.isoformat() if self.last_poll_success_at else None,
             "plan_age_s": plan_age_s,
+            "last_plan_attempt_age_s": plan_age_s,
+            "last_plan_success_utc": self.last_plan_at.isoformat() if self.last_plan_at else None,
             "in_startup_grace": in_grace,
             "modbus_drift_circuit_open": self.modbus.drift_circuit_open,
         }

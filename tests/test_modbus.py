@@ -598,3 +598,63 @@ async def test_balance_monitor_97pct_dip_3poll_hysteresis_persistence_and_98pct_
     assert ok is True
     await driver.poll()
     assert driver.consume_drift() is False
+
+
+@pytest.mark.asyncio
+async def test_modbus_real_loopback_reconnect_delay_zero_and_ctx_transport_keepalive() -> None:
+    """Real pymodbus AsyncModbusTcpClient check: reconnect_delay=0 and SO_KEEPALIVE/TCP_KEEPIDLE=30 via ctx.transport."""
+    import asyncio
+    import socket
+
+    async def _close_immediately(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        # Hold open briefly until client closes, then clean up so srv.wait_closed() never hangs
+        try:
+            await _reader.read(16)
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(_close_immediately, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    driver = MarstekModbusDriver(
+        ModbusConfig(host="127.0.0.1", port=port, dry_run=False, timeout_s=2.0, retries=0),
+        BatteryConfig(),
+    )
+    try:
+        await driver._ensure_connected()
+        assert driver._client is not None
+        assert driver._client.comm_params.reconnect_delay == 0
+        transport = getattr(getattr(driver._client, "ctx", None), "transport", None)
+        assert transport is not None
+        sock = transport.get_extra_info("socket")
+        assert sock is not None
+        assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) != 0
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE) == 30
+        elif hasattr(socket, "TCP_KEEPALIVE"):
+            assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPALIVE) == 30
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL) == 10
+        if hasattr(socket, "TCP_KEEPCNT"):
+            assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT) == 3
+    finally:
+        await driver.close()
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_modbus_charge_power_zero_distinct_from_none() -> None:
+    """Explicit charge_power_w=0 MUST write 0 W to register 42020 (NOT overwrite to 800 W), while None uses max_charge_w."""
+    fake = _FakeModbusClient()
+    driver = MarstekModbusDriver(
+        ModbusConfig(dry_run=False, readback_delay_s=0.0, inter_request_delay_ms=0),
+        BatteryConfig(max_charge_w=800),
+        client=fake,
+    )
+    ok0, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.LADEN, charge_power_w=0, target_soc_pct=85))
+    assert ok0 is True
+    assert fake.regs[REG_FORCE_CHARGE_W] == 0
+
+    ok_default, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.LADEN, target_soc_pct=85))
+    assert ok_default is True
+    assert fake.regs[REG_FORCE_CHARGE_W] == 800

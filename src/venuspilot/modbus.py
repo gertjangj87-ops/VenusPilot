@@ -299,9 +299,13 @@ class ModeCommand:
     """Desired strategic command to apply over Modbus TCP."""
 
     mode: BatteryMode
-    charge_power_w: int = 0
+    charge_power_w: int | None = None
     target_soc_pct: int = 100
     reason: str = field(default="", compare=False)
+
+    def __post_init__(self) -> None:
+        if self.mode != BatteryMode.LADEN:
+            object.__setattr__(self, "charge_power_w", None)
 
 
 class MarstekModbusDriver:
@@ -422,6 +426,7 @@ class MarstekModbusDriver:
                 port=self.cfg.port,
                 timeout=self.cfg.timeout_s,
                 retries=self.cfg.retries,
+                reconnect_delay=0,
             )
         if not getattr(self._client, "connected", False):
             # Clear cached register state on reconnect so full sequence is re-written cleanly
@@ -719,8 +724,9 @@ class MarstekModbusDriver:
             ]
 
         if cmd.mode == BatteryMode.LADEN:
+            desired_chg_w = max_chg if cmd.charge_power_w is None else cmd.charge_power_w
             chg_w = self.battery_cfg.round_power_w(
-                cmd.charge_power_w or max_chg,
+                desired_chg_w,
                 self.battery_cfg.max_charge_w,
             )
             target_soc = int(
@@ -801,8 +807,9 @@ class MarstekModbusDriver:
             )
 
         if cmd.mode == BatteryMode.LADEN:
+            desired_chg_w = expected_max_chg if cmd.charge_power_w is None else cmd.charge_power_w
             exp_chg_w = self.battery_cfg.round_power_w(
-                cmd.charge_power_w or expected_max_chg,
+                desired_chg_w,
                 self.battery_cfg.max_charge_w,
             )
             exp_soc = int(
@@ -876,10 +883,15 @@ class MarstekModbusDriver:
                 return True, False
             reg_str = ", ".join(f"{addr}={val}" for addr, val in pending)
             reason_suffix = f" | reason='{cmd.reason}'" if cmd.reason else ""
+            logged_chg_w = (
+                self.battery_cfg.max_charge_w
+                if (cmd.mode == BatteryMode.LADEN and cmd.charge_power_w is None)
+                else (cmd.charge_power_w or 0)
+            )
             logger.info(
                 "[SHADOW MODE] Mode change -> %s (charge_w=%d, target_soc=%d%%)%s | writes: %s",
                 cmd.mode.value,
-                cmd.charge_power_w,
+                logged_chg_w,
                 cmd.target_soc_pct,
                 reason_suffix,
                 reg_str,
