@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 410" width="960" height="410" role="img" aria-label="Data Realism Audit — Old Simulator vs. Calibrated Dutch Model vs. Official Benchmarks">
+  <title>Data Realism Audit — Old Simulator vs. Calibrated Dutch Model vs. Official Benchmarks</title>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
+    .title { font-size: 16px; font-weight: 700; fill: #0f172a; }
+    .subtitle { font-size: 11.5px; fill: #475569; }
+    .panel-title { font-size: 12.5px; font-weight: 700; fill: #0f172a; }
+    .axis-label { font-size: 10.5px; fill: #475569; }
+    .tick { font-size: 10px; fill: #475569; }
+    .val { font-size: 9.5px; font-weight: 600; fill: #0f172a; }
+    .legend { font-size: 10.5px; fill: #0f172a; }
+  </style>
+  <rect x="0.5" y="0.5" width="959" height="409" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="24" y="30" class="title">Data Realism Audit — Old Simulator vs. Calibrated Dutch Model vs. Official Benchmarks</text>
+  <text x="24" y="47" class="subtitle">Sources: Nibud / Milieu Centraal (2025–2026), PVGIS Netherlands (4 kWp South 35°), EPEX SPOT NL (2024–2025)</text>
+  <rect x="24.0" y="62.0" width="12" height="10" rx="2" fill="#e11d48"/>
+  <text x="44.0" y="72.0" class="legend">Old simulator (before fix)</text>
+  <rect x="213.2" y="62.0" width="12" height="10" rx="2" fill="#2563eb"/>
+  <text x="233.2" y="72.0" class="legend">New calibrated simulator</text>
+  <rect x="390.0" y="62.0" width="12" height="10" rx="2" fill="#059669"/>
+  <text x="410.0" y="72.0" class="legend">Dutch benchmark (Nibud / PVGIS / EPEX)</text>
+  <rect x="24.0" y="86" width="292.0" height="304" rx="6" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="34.0" y="104" class="panel-title">A. Annual House Demand (kWh/yr, excl. EV)</text>
+  <line x1="68.0" y1="355.0" x2="304.0" y2="355.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="62.0" y="358.5" text-anchor="end" class="tick">0</text>
+  <line x1="68.0" y1="267.4" x2="304.0" y2="267.4" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="62.0" y="270.9" text-anchor="end" class="tick">2000</text>
+  <line x1="68.0" y1="179.7" x2="304.0" y2="179.7" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="62.0" y="183.2" text-anchor="end" class="tick">4000</text>
+  <rect x="78.3" y="146.9" width="18.0" height="208.1" rx="2" fill="#e11d48"/>
+  <rect x="98.3" y="280.1" width="18.0" height="74.9" rx="2" fill="#2563eb"/>
+  <rect x="118.3" y="280.5" width="18.0" height="74.5" rx="2" fill="#059669"/>
+  <text x="107.3" y="370.0" text-anchor="middle" class="tick">1-Person</text>
+  <rect x="157.0" y="146.9" width="18.0" height="208.1" rx="2" fill="#e11d48"/>
+  <rect x="177.0" y="239.6" width="18.0" height="115.4" rx="2" fill="#2563eb"/>
+  <rect x="197.0" y="243.3" width="18.0" height="111.7" rx="2" fill="#059669"/>
+  <text x="186.0" y="370.0" text-anchor="middle" class="tick">2-Person</text>
+  <rect x="235.7" y="146.9" width="18.0" height="208.1" rx="2" fill="#e11d48"/>
+  <rect x="255.7" y="183.8" width="18.0" height="171.2" rx="2" fill="#2563eb"/>
+  <rect x="275.7" y="190.7" width="18.0" height="164.3" rx="2" fill="#059669"/>
+  <text x="264.7" y="370.0" text-anchor="middle" class="tick">4-Person</text>
+  <rect x="334.0" y="86" width="292.0" height="304" rx="6" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="344.0" y="104" class="panel-title">B. Monthly PV Yield — 4 kWp South (kWh/mo)</text>
+  <line x1="378.0" y1="355.0" x2="614.0" y2="355.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="372.0" y="358.5" text-anchor="end" class="tick">0</text>
+  <line x1="378.0" y1="281.5" x2="614.0" y2="281.5" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="372.0" y="285.0" text-anchor="end" class="tick">250</text>
+  <line x1="378.0" y1="208.0" x2="614.0" y2="208.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="372.0" y="211.5" text-anchor="end" class="tick">500</text>
+  <line x1="378.0" y1="134.6" x2="614.0" y2="134.6" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="372.0" y="138.1" text-anchor="end" class="tick">750</text>
+  <rect x="382.0" y="337.7" width="15.7" height="17.3" rx="2" fill="#e11d48"/>
+  <rect x="399.7" y="325.3" width="15.7" height="29.7" rx="2" fill="#2563eb"/>
+  <rect x="417.3" y="322.7" width="15.7" height="32.3" rx="2" fill="#059669"/>
+  <text x="407.5" y="370.0" text-anchor="middle" class="tick">Jan</text>
+  <rect x="441.0" y="242.7" width="15.7" height="112.3" rx="2" fill="#e11d48"/>
+  <rect x="458.7" y="226.0" width="15.7" height="129.0" rx="2" fill="#2563eb"/>
+  <rect x="476.3" y="228.6" width="15.7" height="126.4" rx="2" fill="#059669"/>
+  <text x="466.5" y="370.0" text-anchor="middle" class="tick">Apr</text>
+  <rect x="500.0" y="132.5" width="15.7" height="222.5" rx="2" fill="#e11d48"/>
+  <rect x="517.7" y="209.5" width="15.7" height="145.5" rx="2" fill="#2563eb"/>
+  <rect x="535.3" y="209.5" width="15.7" height="145.5" rx="2" fill="#059669"/>
+  <text x="525.5" y="370.0" text-anchor="middle" class="tick">Jul</text>
+  <rect x="559.0" y="298.6" width="15.7" height="56.4" rx="2" fill="#e11d48"/>
+  <rect x="576.7" y="280.3" width="15.7" height="74.7" rx="2" fill="#2563eb"/>
+  <rect x="594.3" y="284.5" width="15.7" height="70.5" rx="2" fill="#059669"/>
+  <text x="584.5" y="370.0" text-anchor="middle" class="tick">Oct</text>
+  <rect x="644.0" y="86" width="292.0" height="304" rx="6" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="654.0" y="104" class="panel-title">C. EPEX Market Realism (NL Spot)</text>
+  <line x1="688.0" y1="355.0" x2="924.0" y2="355.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="682.0" y="358.5" text-anchor="end" class="tick">0</text>
+  <line x1="688.0" y1="279.7" x2="924.0" y2="279.7" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="682.0" y="283.2" text-anchor="end" class="tick">100</text>
+  <line x1="688.0" y1="204.4" x2="924.0" y2="204.4" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="682.0" y="207.9" text-anchor="end" class="tick">200</text>
+  <line x1="688.0" y1="129.1" x2="924.0" y2="129.1" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="682.0" y="132.6" text-anchor="end" class="tick">300</text>
+  <rect x="698.3" y="336.2" width="18.0" height="18.8" rx="2" fill="#e11d48"/>
+  <rect x="718.3" y="345.9" width="18.0" height="9.1" rx="2" fill="#2563eb"/>
+  <rect x="738.3" y="345.2" width="18.0" height="9.8" rx="2" fill="#059669"/>
+  <text x="727.3" y="370.0" text-anchor="middle" class="tick">Jan Sprd (ct)</text>
+  <rect x="777.0" y="332.5" width="18.0" height="22.5" rx="2" fill="#e11d48"/>
+  <rect x="797.0" y="340.4" width="18.0" height="14.6" rx="2" fill="#2563eb"/>
+  <rect x="817.0" y="342.9" width="18.0" height="12.1" rx="2" fill="#059669"/>
+  <text x="806.0" y="370.0" text-anchor="middle" class="tick">Jul Sprd (ct)</text>
+  <rect x="855.7" y="132.1" width="18.0" height="222.9" rx="2" fill="#e11d48"/>
+  <rect x="875.7" y="244.8" width="18.0" height="110.2" rx="2" fill="#2563eb"/>
+  <rect x="895.7" y="224.0" width="18.0" height="131.0" rx="2" fill="#059669"/>
+  <text x="884.7" y="370.0" text-anchor="middle" class="tick">Neg h/yr (÷3)</text>
+  <text x="936" y="401" text-anchor="end" class="tick">Note: Panel C shows negative hours/yr scaled ÷3 (so 174 = 522 h/yr; old summer run implied ~888 h/yr).</text>
+</svg>

@@ -10,12 +10,12 @@ from __future__ import annotations
 
 import logging
 import math
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import numpy as np
 from scipy.optimize import linprog
-from scipy.sparse import lil_matrix
+from scipy.sparse import csc_matrix
 
 from venuspilot.config import BatteryConfig, CalibrationConfig, PlannerConfig, TariffConfig
 from venuspilot.models import (
@@ -118,41 +118,53 @@ def _solve_lp(
 
     # Equality constraints: energy balance per slot t
     #   e_{t+1} - e_t - rte * c_grid_t - rte * c_pv_t + d_t = 0
-    a_eq = lil_matrix((n, num_vars), dtype=float)
+    t_idx = np.arange(n, dtype=np.int32)
+    base_col = 4 * t_idx
+    if n > 1:
+        t_prev = t_idx[1:]
+        eq_rows = np.concatenate((t_idx, t_idx, t_idx, t_idx, t_prev))
+        eq_cols = np.concatenate((base_col, base_col + 1, base_col + 2, base_col + 3, 4 * (t_prev - 1) + 3))
+        eq_data = np.concatenate(
+            (
+                np.full(n, -rte, dtype=float),
+                np.full(n, -rte, dtype=float),
+                np.ones(n, dtype=float),
+                np.ones(n, dtype=float),
+                np.full(n - 1, -1.0, dtype=float),
+            )
+        )
+    else:
+        eq_rows = np.concatenate((t_idx, t_idx, t_idx, t_idx))
+        eq_cols = np.concatenate((base_col, base_col + 1, base_col + 2, base_col + 3))
+        eq_data = np.array([-rte, -rte, 1.0, 1.0], dtype=float)
+    a_eq = csc_matrix((eq_data, (eq_rows, eq_cols)), shape=(n, num_vars))
     b_eq = np.zeros(n, dtype=float)
-    for t in range(n):
-        idx = 4 * t
-        a_eq[t, idx + 0] = -rte
-        a_eq[t, idx + 1] = -rte
-        a_eq[t, idx + 2] = 1.0
-        a_eq[t, idx + 3] = 1.0
-        if t == 0:
-            b_eq[t] = e_init
-        else:
-            a_eq[t, 4 * (t - 1) + 3] = -1.0
-            b_eq[t] = 0.0
+    if n > 0:
+        b_eq[0] = e_init
 
     # Inequality constraints:
     #   Rows 0..n-1: c_grid_t + c_pv_t <= max_chg_kwh
     #   Row n (if soft balance): -e_{t*+1} - s <= -(e_max - 0.01)  <=>  e_{t*+1} + s >= e_max - 0.01
     num_ub = n + (1 if has_soft_slack else 0)
-    a_ub = lil_matrix((num_ub, num_vars), dtype=float)
-    b_ub = np.zeros(num_ub, dtype=float)
-    for t in range(n):
-        idx = 4 * t
-        a_ub[t, idx + 0] = 1.0
-        a_ub[t, idx + 1] = 1.0
-        b_ub[t] = max_chg_kwh
+    b_ub = np.full(num_ub, max_chg_kwh, dtype=float)
     if has_soft_slack and soft_full_at_slot is not None:
-        a_ub[n, 4 * soft_full_at_slot + 3] = -1.0
-        a_ub[n, 4 * n] = -1.0
+        ub_rows = np.concatenate((t_idx, t_idx, np.array([n, n], dtype=np.int32)))
+        ub_cols = np.concatenate(
+            (base_col, base_col + 1, np.array([4 * soft_full_at_slot + 3, 4 * n], dtype=np.int32))
+        )
+        ub_data = np.concatenate((np.ones(n, dtype=float), np.ones(n, dtype=float), np.array([-1.0, -1.0])))
         b_ub[n] = -max(0.0, e_max - 0.01)
+    else:
+        ub_rows = np.concatenate((t_idx, t_idx))
+        ub_cols = np.concatenate((base_col, base_col + 1))
+        ub_data = np.ones(2 * n, dtype=float)
+    a_ub = csc_matrix((ub_data, (ub_rows, ub_cols)), shape=(num_ub, num_vars))
 
     res = linprog(
         c,
-        A_ub=a_ub.tocsc(),
+        A_ub=a_ub,
         b_ub=b_ub,
-        A_eq=a_eq.tocsc(),
+        A_eq=a_eq,
         b_eq=b_eq,
         bounds=bounds,
         method="highs",
@@ -294,12 +306,12 @@ def _compute_terminal_value(
     (and above `fixed_buy_floor`) without a subsequent price peak.
     """
     tz = ZoneInfo(tz_name)
-    horizon_days = {s.start_utc.astimezone(tz).strftime("%Y-%m-%d") for s in slots}
+    horizon_days = {s.start_utc.astimezone(tz).date() for s in slots}
     ref_pool = _dedup_finite_reference_slots(reference_slots if reference_slots else slots)
 
-    day_prices: dict[str, list[float]] = {}
+    day_prices: dict[date, list[float]] = {}
     for s in ref_pool:
-        day_key = s.start_utc.astimezone(tz).strftime("%Y-%m-%d")
+        day_key = s.start_utc.astimezone(tz).date()
         if day_key in horizon_days:
             day_prices.setdefault(day_key, []).append(s.buy_eur_kwh)
 
@@ -321,7 +333,7 @@ def _compute_terminal_value(
         target_prices = [
             s.buy_eur_kwh
             for s in ref_pool
-            if s.start_utc.astimezone(tz).strftime("%Y-%m-%d") in horizon_days
+            if s.start_utc.astimezone(tz).date() in horizon_days
         ]
         if not target_prices:
             target_prices = [s.buy_eur_kwh for s in slots if math.isfinite(s.buy_eur_kwh)]

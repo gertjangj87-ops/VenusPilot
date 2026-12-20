@@ -1,0 +1,117 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" role="img" aria-label="Battery Scaling &amp; Investment Payback — 1, 2, and 3 Units (800 W-Capped vs. Unrestricted)">
+  <title>Battery Scaling &amp; Investment Payback — 1, 2, and 3 Units (800 W-Capped vs. Unrestricted)</title>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
+    .title { font-size: 16px; font-weight: 700; fill: #0f172a; }
+    .subtitle { font-size: 11.5px; fill: #475569; }
+    .panel-title { font-size: 12.5px; font-weight: 700; fill: #0f172a; }
+    .axis-label { font-size: 10.5px; fill: #475569; }
+    .tick { font-size: 10px; fill: #475569; }
+    .val { font-size: 9.5px; font-weight: 600; fill: #0f172a; }
+    .legend { font-size: 10.5px; fill: #0f172a; }
+  </style>
+  <rect x="0.5" y="0.5" width="959" height="439" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="24" y="30" class="title">Battery Scaling &amp; Investment Payback — 1, 2, and 3 Units (800 W-Capped vs. Unrestricted)</text>
+  <text x="24" y="47" class="subtitle">Left: Annual Gross Cash Bill Savings (€/yr). Right: Simple Payback Years (CapEx ÷ Gross Cash Savings; 10-yr LFP reference).</text>
+  <rect x="24.0" y="62.0" width="12" height="10" rx="2" fill="#2563eb"/>
+  <text x="44.0" y="72.0" class="legend">2-Person + 4 kWp PV</text>
+  <rect x="169.8" y="62.0" width="12" height="10" rx="2" fill="#059669"/>
+  <text x="189.8" y="72.0" class="legend">4-Person + 4 kWp PV</text>
+  <rect x="315.6" y="62.0" width="12" height="10" rx="2" fill="#d97706"/>
+  <text x="335.6" y="72.0" class="legend">2-Person No PV (Arbitrage Only)</text>
+  <line x1="535.8" y1="68.0" x2="551.8" y2="68.0" stroke="#e11d48" stroke-width="2.2" stroke-dasharray="4,3"/>
+  <text x="555.8" y="72.0" class="legend">10-year LFP Calendar-Life Reference</text>
+  <rect x="24.0" y="86" width="448.0" height="328" rx="6" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="36.0" y="105" class="panel-title">A. Annual Gross Bill Savings (€/yr, Cash Flow)</text>
+  <rect x="488.0" y="86" width="448.0" height="328" rx="6" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="500.0" y="105" class="panel-title">B. Simple Payback Period (Years, Lower = Better)</text>
+  <line x1="72.0" y1="378.0" x2="458.0" y2="378.0" stroke="#e2e8f0"/>
+  <text x="66.0" y="381.5" text-anchor="end" class="tick">€0</text>
+  <line x1="72.0" y1="300.9" x2="458.0" y2="300.9" stroke="#e2e8f0"/>
+  <text x="66.0" y="304.4" text-anchor="end" class="tick">€100</text>
+  <line x1="72.0" y1="223.9" x2="458.0" y2="223.9" stroke="#e2e8f0"/>
+  <text x="66.0" y="227.4" text-anchor="end" class="tick">€200</text>
+  <line x1="72.0" y1="146.8" x2="458.0" y2="146.8" stroke="#e2e8f0"/>
+  <text x="66.0" y="150.3" text-anchor="end" class="tick">€300</text>
+  <rect x="81.2" y="258.5" width="14.0" height="119.5" rx="2" fill="#2563eb"/>
+  <rect x="97.2" y="213.6" width="14.0" height="164.4" rx="2" fill="#059669"/>
+  <rect x="113.2" y="318.2" width="14.0" height="59.8" rx="2" fill="#d97706"/>
+  <text x="104.2" y="394.0" text-anchor="middle" class="tick">1× 800W</text>
+  <rect x="145.5" y="248.7" width="14.0" height="129.3" rx="2" fill="#2563eb"/>
+  <rect x="161.5" y="194.8" width="14.0" height="183.2" rx="2" fill="#059669"/>
+  <rect x="177.5" y="280.3" width="14.0" height="97.7" rx="2" fill="#d97706"/>
+  <text x="168.5" y="394.0" text-anchor="middle" class="tick">1× 2.5kW</text>
+  <rect x="209.8" y="245.3" width="14.0" height="132.7" rx="2" fill="#2563eb"/>
+  <rect x="225.8" y="178.3" width="14.0" height="199.7" rx="2" fill="#059669"/>
+  <rect x="241.8" y="292.0" width="14.0" height="86.0" rx="2" fill="#d97706"/>
+  <text x="232.8" y="394.0" text-anchor="middle" class="tick">2× 800W</text>
+  <rect x="274.2" y="247.7" width="14.0" height="130.3" rx="2" fill="#2563eb"/>
+  <rect x="290.2" y="174.5" width="14.0" height="203.5" rx="2" fill="#059669"/>
+  <rect x="306.2" y="245.4" width="14.0" height="132.6" rx="2" fill="#d97706"/>
+  <text x="297.2" y="394.0" text-anchor="middle" class="tick">2× 2.5kW</text>
+  <rect x="338.5" y="243.6" width="14.0" height="134.4" rx="2" fill="#2563eb"/>
+  <rect x="354.5" y="175.7" width="14.0" height="202.3" rx="2" fill="#059669"/>
+  <rect x="370.5" y="274.9" width="14.0" height="103.1" rx="2" fill="#d97706"/>
+  <text x="361.5" y="394.0" text-anchor="middle" class="tick">3× 800W</text>
+  <rect x="402.8" y="241.7" width="14.0" height="136.3" rx="2" fill="#2563eb"/>
+  <rect x="418.8" y="169.6" width="14.0" height="208.4" rx="2" fill="#059669"/>
+  <rect x="434.8" y="234.6" width="14.0" height="143.4" rx="2" fill="#d97706"/>
+  <text x="425.8" y="394.0" text-anchor="middle" class="tick">3× 2.5kW</text>
+  <line x1="532.0" y1="378.0" x2="922.0" y2="378.0" stroke="#e2e8f0"/>
+  <text x="526.0" y="381.5" text-anchor="end" class="tick">0y</text>
+  <line x1="532.0" y1="325.6" x2="922.0" y2="325.6" stroke="#e2e8f0"/>
+  <text x="526.0" y="329.1" text-anchor="end" class="tick">5y</text>
+  <line x1="532.0" y1="273.2" x2="922.0" y2="273.2" stroke="#e2e8f0"/>
+  <text x="526.0" y="276.7" text-anchor="end" class="tick">10y</text>
+  <line x1="532.0" y1="220.8" x2="922.0" y2="220.8" stroke="#e2e8f0"/>
+  <text x="526.0" y="224.3" text-anchor="end" class="tick">15y</text>
+  <line x1="532.0" y1="168.4" x2="922.0" y2="168.4" stroke="#e2e8f0"/>
+  <text x="526.0" y="171.9" text-anchor="end" class="tick">20y</text>
+  <line x1="532.0" y1="116.0" x2="922.0" y2="116.0" stroke="#e2e8f0"/>
+  <text x="526.0" y="119.5" text-anchor="end" class="tick">25y+</text>
+  <line x1="532.0" y1="273.2" x2="922.0" y2="273.2" stroke="#e11d48" stroke-width="1.8" stroke-dasharray="5,4"/>
+  <text x="918.0" y="268.2" text-anchor="end" class="tick" fill="#e11d48">10-yr LFP life</text>
+  <rect x="541.5" y="306.7" width="14.0" height="71.3" rx="2" fill="#2563eb" opacity="0.9"/>
+  <text x="548.5" y="303.7" text-anchor="middle" style="font-size:8px;fill:#475569;">6.8</text>
+  <rect x="557.5" y="326.6" width="14.0" height="51.4" rx="2" fill="#059669" opacity="0.9"/>
+  <text x="564.5" y="323.6" text-anchor="middle" style="font-size:8px;fill:#475569;">4.9</text>
+  <rect x="573.5" y="236.5" width="14.0" height="141.5" rx="2" fill="#d97706" opacity="0.9"/>
+  <text x="580.5" y="233.5" text-anchor="middle" style="font-size:8px;fill:#475569;">13.5</text>
+  <text x="564.5" y="394.0" text-anchor="middle" class="tick">1× 800W</text>
+  <rect x="606.5" y="287.9" width="14.0" height="90.1" rx="2" fill="#2563eb" opacity="0.9"/>
+  <text x="613.5" y="284.9" text-anchor="middle" style="font-size:8px;fill:#475569;">8.6</text>
+  <rect x="622.5" y="314.1" width="14.0" height="63.9" rx="2" fill="#059669" opacity="0.9"/>
+  <text x="629.5" y="311.1" text-anchor="middle" style="font-size:8px;fill:#475569;">6.1</text>
+  <rect x="638.5" y="258.5" width="14.0" height="119.5" rx="2" fill="#d97706" opacity="0.9"/>
+  <text x="645.5" y="255.5" text-anchor="middle" style="font-size:8px;fill:#475569;">11.4</text>
+  <text x="629.5" y="394.0" text-anchor="middle" class="tick">1× 2.5kW</text>
+  <rect x="671.5" y="250.1" width="14.0" height="127.9" rx="2" fill="#2563eb" opacity="0.9"/>
+  <text x="678.5" y="247.1" text-anchor="middle" style="font-size:8px;fill:#475569;">12.2</text>
+  <rect x="687.5" y="293.1" width="14.0" height="84.9" rx="2" fill="#059669" opacity="0.9"/>
+  <text x="694.5" y="290.1" text-anchor="middle" style="font-size:8px;fill:#475569;">8.1</text>
+  <rect x="703.5" y="181.0" width="14.0" height="197.0" rx="2" fill="#d97706" opacity="0.9"/>
+  <text x="710.5" y="178.0" text-anchor="middle" style="font-size:8px;fill:#475569;">18.8</text>
+  <text x="694.5" y="394.0" text-anchor="middle" class="tick">2× 800W</text>
+  <rect x="736.5" y="210.3" width="14.0" height="167.7" rx="2" fill="#2563eb" opacity="0.9"/>
+  <text x="743.5" y="207.3" text-anchor="middle" style="font-size:8px;fill:#475569;">16.0</text>
+  <rect x="752.5" y="271.1" width="14.0" height="106.9" rx="2" fill="#059669" opacity="0.9"/>
+  <text x="759.5" y="268.1" text-anchor="middle" style="font-size:8px;fill:#475569;">10.2</text>
+  <rect x="768.5" y="213.5" width="14.0" height="164.5" rx="2" fill="#d97706" opacity="0.9"/>
+  <text x="775.5" y="210.5" text-anchor="middle" style="font-size:8px;fill:#475569;">15.7</text>
+  <text x="759.5" y="394.0" text-anchor="middle" class="tick">2× 2.5kW</text>
+  <rect x="801.5" y="188.3" width="14.0" height="189.7" rx="2" fill="#2563eb" opacity="0.9"/>
+  <text x="808.5" y="185.3" text-anchor="middle" style="font-size:8px;fill:#475569;">18.1</text>
+  <rect x="817.5" y="252.2" width="14.0" height="125.8" rx="2" fill="#059669" opacity="0.9"/>
+  <text x="824.5" y="249.2" text-anchor="middle" style="font-size:8px;fill:#475569;">12.0</text>
+  <rect x="833.5" y="131.7" width="14.0" height="246.3" rx="2" fill="#d97706" opacity="0.9"/>
+  <text x="840.5" y="128.7" text-anchor="middle" style="font-size:8px;fill:#475569;">23.5</text>
+  <text x="824.5" y="394.0" text-anchor="middle" class="tick">3× 800W</text>
+  <rect x="866.5" y="146.4" width="14.0" height="231.6" rx="2" fill="#2563eb" opacity="0.9"/>
+  <text x="873.5" y="143.4" text-anchor="middle" style="font-size:8px;fill:#475569;">22.1</text>
+  <rect x="882.5" y="227.1" width="14.0" height="150.9" rx="2" fill="#059669" opacity="0.9"/>
+  <text x="889.5" y="224.1" text-anchor="middle" style="font-size:8px;fill:#475569;">14.4</text>
+  <rect x="898.5" y="157.9" width="14.0" height="220.1" rx="2" fill="#d97706" opacity="0.9"/>
+  <text x="905.5" y="154.9" text-anchor="middle" style="font-size:8px;fill:#475569;">21.0</text>
+  <text x="889.5" y="394.0" text-anchor="middle" class="tick">3× 2.5kW</text>
+  <text x="936" y="432" text-anchor="end" class="tick">CapEx assumptions (NL 2026): 1×800W €1,050 · 1×2.5kW €1,450 · 2×800W €2,100 · 2×2.5kW €2,700 · 3×800W €3,150 · 3×2.5kW €3,900.</text>
+</svg>
