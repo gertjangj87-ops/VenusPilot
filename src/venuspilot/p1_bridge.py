@@ -328,10 +328,10 @@ async def consume_dongle_websocket(
                 while not stop_event.is_set():
                     try:
                         chunk = await asyncio.wait_for(ws.recv(), timeout=recv_timeout_s)
-                    except asyncio.TimeoutError:
+                    except asyncio.TimeoutError as exc:
                         raise ConnectionError(
                             f"No DSMR data received for {recv_timeout_s:.0f}s; reconnecting"
-                        )
+                        ) from exc
 
                     for raw_telegram in buffer.feed(chunk):
                         if has_non_ascii_bytes(raw_telegram):

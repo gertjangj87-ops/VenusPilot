@@ -217,7 +217,7 @@ async def _cmd_probe_homey(*, config_path: str | None) -> int:
     """Read-only diagnostic check for Homey Pro Local API token, AVD device, and Insights."""
     settings = load_settings(config_path)
     h = settings.homey
-    print(f"=== Homey Local API Probe (read-only) ===")
+    print("=== Homey Local API Probe (read-only) ===")
     print(f"  Base URL     : {h.base_url or '(niet ingesteld)'}")
     print(f"  Webhook pad  : {h.homey_webhook_path} (event={h.alert_webhook_event})")
     print(f"  AVD device   : {h.avd_device_id or '(niet ingesteld)'}")

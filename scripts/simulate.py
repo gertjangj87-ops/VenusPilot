@@ -964,7 +964,7 @@ def render_markdown_report(results: list[ScenarioResult]) -> str:
     min_y = min(0.0, min(min(r.net_savings_vp_eur, r.net_savings_dumb_eur) for r in results) * 1.2)
     lines.append("```mermaid")
     lines.append("xychart-beta")
-    lines.append(f'    title "Netto 30-dagen besparing (EUR, na 0.06/kWh slijtage): VenusPilot vs Domme Zelfconsumptie"')
+    lines.append('    title "Netto 30-dagen besparing (EUR, na 0.06/kWh slijtage): VenusPilot vs Domme Zelfconsumptie"')
     lines.append(f"    x-axis [{labels}]")
     lines.append(f'    y-axis "Netto besparing (EUR)" {min_y:.1f} --> {max_y:.1f}')
     lines.append(f"    bar [{vp_vals}]")
@@ -1146,7 +1146,7 @@ def render_markdown_report(results: list[ScenarioResult]) -> str:
         "te vervuilen."
     )
     lines.append(
-        f"2. **Fysieke hardware-verificatie:** Controleer tijdens Shadow Mode live met `probe-modbus --test-neutral --test-charge-order` "
+        "2. **Fysieke hardware-verificatie:** Controleer tijdens Shadow Mode live met `probe-modbus --test-neutral --test-charge-order` "
         "en `probe-homey` of `44003 = 0`, `33000–33003` schaal en het Homey `/webhook`-pad exact werken op jouw hardware."
     )
     lines.append("")

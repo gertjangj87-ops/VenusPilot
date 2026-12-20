@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      PYTHONPATH: src
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install locked runtime dependencies (strict hashes, no deps)
+        run: pip install --require-hashes --no-deps -r requirements.lock
+
+      - name: Install dev/test tooling (without fetching build backends for package)
+        run: pip install pytest pytest-asyncio respx ruff
+
+      - name: Byte-compile check
+        run: python -m compileall -q src tests scripts
+
+      - name: Lint with Ruff
+        run: ruff check src tests scripts
+
+      - name: Validate config/config.yaml.example against Settings schema
+        run: |
+          python -c '
+          from venuspilot.config import load_settings
+          s = load_settings("config/config.yaml.example")
+          assert len(s.calibration.load_profile_blocks) == 5
+          print("Config example validated OK:", s.location.timezone, s.battery.max_charge_w, "W")
+          '
+
+      - name: Validate Markdown tables and GitHub-safe LaTeX syntax
+        run: |
+          python -c '
+          import pathlib, re, sys
+          errs = []
+          for p in [pathlib.Path("README.md"), *sorted(pathlib.Path("docs").glob("*.md"))]:
+              lines = p.read_text(encoding="utf-8").splitlines()
+              in_code = False
+              expected_cols = None
+              for idx, line in enumerate(lines, 1):
+                  s = line.strip()
+                  for m in re.finditer(r"\\text\{([^}]*)\}", line):
+                      if re.search(r"(?<!\\)_", m.group(1)):
+                          errs.append(f"{p}:{idx}: unescaped _ inside \\text{{{m.group(1)}}}")
+                  if s.startswith("```"):
+                      in_code = not in_code
+                      expected_cols = None
+                      continue
+                  if in_code:
+                      continue
+                  if s == "$$" or re.search(r"(?<!\$)\$\$(?!\$)", line):
+                      errs.append(f"{p}:{idx}: bare $$ math delimiter (use fenced ```math block)")
+                  if s.startswith("|") and s.endswith("|"):
+                      cols = len(re.split(r"(?<!\\)\|", s[1:-1]))
+                      if expected_cols is None:
+                          expected_cols = cols
+                      elif cols != expected_cols:
+                          errs.append(f"{p}:{idx}: table column mismatch ({cols} != {expected_cols})")
+                  else:
+                      expected_cols = None
+          if errs:
+              print("\n".join(errs), file=sys.stderr)
+              sys.exit(1)
+          print("Markdown tables & LaTeX syntax OK")
+          '
+
+      - name: Run test suite
+        run: pytest -v

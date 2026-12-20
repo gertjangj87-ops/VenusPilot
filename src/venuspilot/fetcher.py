@@ -312,7 +312,7 @@ async def fetch_pv_forecast(
             data = resp.json().get("minutely_15", {})
             times = data.get("time", [])
             gti_vals = data.get("global_tilted_irradiance", [])
-            for raw_t, raw_gti in zip(times, gti_vals):
+            for raw_t, raw_gti in zip(times, gti_vals, strict=False):
                 try:
                     dt = _align_open_meteo_quarter_start(_parse_iso_utc(raw_t))
                 except (TypeError, ValueError):
