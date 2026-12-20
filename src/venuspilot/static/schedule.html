@@ -157,23 +157,42 @@
       const el = document.getElementById("detail");
       const range = `${fmtDayTime(slot.start_utc, tz)}–${fmtTime(slot.end_utc, tz)}`;
       const pv = Math.round(slot.pv_pred_w || 0);
-      el.innerHTML = `
-        <div>
-          <span class="detail-main">${range} · ${slot.mode}</span>
-          <div class="detail-sub">${slot.reason || ""}</div>
-        </div>
-        <div style="text-align:right">
-          <div class="detail-main">Inkoop € ${slot.price_buy_eur.toFixed(3)} · Terugl. € ${slot.price_sell_eur.toFixed(3)}</div>
-          <div class="detail-sub">SoC → ${slot.expected_soc_pct.toFixed(0)}% · PV ${pv} W</div>
-        </div>
-      `;
+
+      const left = document.createElement("div");
+      const leftMain = document.createElement("span");
+      leftMain.className = "detail-main";
+      leftMain.textContent = `${range} · ${slot.mode}`;
+      const leftSub = document.createElement("div");
+      leftSub.className = "detail-sub";
+      leftSub.textContent = slot.reason || "";
+      left.append(leftMain, leftSub);
+
+      const right = document.createElement("div");
+      right.style.textAlign = "right";
+      const rightMain = document.createElement("div");
+      rightMain.className = "detail-main";
+      rightMain.textContent = `Inkoop € ${slot.price_buy_eur.toFixed(3)} · Terugl. € ${slot.price_sell_eur.toFixed(3)}`;
+      const rightSub = document.createElement("div");
+      rightSub.className = "detail-sub";
+      rightSub.textContent = `SoC → ${slot.expected_soc_pct.toFixed(0)}% · PV ${pv} W`;
+      right.append(rightMain, rightSub);
+
+      el.replaceChildren(left, right);
     }
 
     function renderChart(slots, tz) {
       const svg = document.getElementById("chart");
-      svg.innerHTML = "";
+      const ns = "http://www.w3.org/2000/svg";
+      svg.replaceChildren();
       if (!slots || !slots.length) {
-        svg.innerHTML = `<text x="400" y="110" fill="#8b9bb0" text-anchor="middle" font-size="14">Nog geen schema beschikbaar</text>`;
+        const emptyText = document.createElementNS(ns, "text");
+        emptyText.setAttribute("x", "400");
+        emptyText.setAttribute("y", "110");
+        emptyText.setAttribute("fill", "#8b9bb0");
+        emptyText.setAttribute("text-anchor", "middle");
+        emptyText.setAttribute("font-size", "14");
+        emptyText.textContent = "Nog geen schema beschikbaar";
+        svg.appendChild(emptyText);
         return;
       }
 
@@ -190,7 +209,6 @@
       const yPrice = p => padT + plotH - ((p - minP) / Math.max(0.01, maxP - minP)) * plotH;
       const ySoc = soc => padT + plotH - (Math.max(0, Math.min(100, soc)) / 100) * plotH;
 
-      const ns = "http://www.w3.org/2000/svg";
       const add = (tag, attrs) => {
         const node = document.createElementNS(ns, tag);
         for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));

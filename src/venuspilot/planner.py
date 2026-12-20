@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -247,6 +247,7 @@ def _compute_terminal_value(
     slots: list[PriceSlot],
     *,
     reference_slots: list[PriceSlot] | None,
+    cached_full_day_prices: list[float] | None = None,
     tz_name: str,
     degradation: float,
     min_arbitrage_margin: float,
@@ -255,11 +256,13 @@ def _compute_terminal_value(
 ) -> float:
     """Compute drift-free, conservative terminal energy value `v_end` (EUR/kWh AC-out).
 
-    Anchors on the last FULL local calendar day (>= 92 quarters) present in the horizon
-    (falling back to all reference slots in short synthetic tests):
-        v_end = max(0, min(avg_last_day - c_deg, (max(p10_last_day, fixed_buy_floor) + m_arb) / rte))
-    Prevents intraday drift, prevents phantom grid-charging at horizon end without a following peak,
-    allows charging on negative spot prices (`p_buy < fixed_buy_floor`), and avoids collapse to 0 on storm days.
+    Anchors on the last FULL local calendar day (>= 92 quarters) present in the horizon,
+    falling back to `cached_full_day_prices` from SQLite if no full day exists in horizon,
+    and finally to the available slice with a warning:
+        v_end = max(0, min(max(avg_last_day, fixed_buy_floor) - c_deg,
+                           (max(p10_last_day, fixed_buy_floor) + m_arb) / rte))
+    Using `max(avg_last_day, fixed_buy_floor)` keeps `v_end > 0` on negative storm days
+    while still preventing phantom grid-charging on positive spot prices.
     """
     tz = ZoneInfo(tz_name)
     horizon_days = {s.start_utc.astimezone(tz).strftime("%Y-%m-%d") for s in slots}
@@ -274,15 +277,103 @@ def _compute_terminal_value(
     full_days = [day for day in sorted(day_prices.keys()) if len(day_prices[day]) >= 92]
     if full_days:
         target_prices = day_prices[full_days[-1]]
+    elif cached_full_day_prices and len(cached_full_day_prices) >= 92:
+        target_prices = list(cached_full_day_prices)
+        logger.info(
+            "No full calendar day (>=92q) in horizon; anchoring v_end on cached full-day prices (%dq)",
+            len(target_prices),
+        )
     else:
-        target_prices = [s.buy_eur_kwh for s in ref_pool if s.start_utc.astimezone(tz).strftime("%Y-%m-%d") in horizon_days]
+        target_prices = [
+            s.buy_eur_kwh
+            for s in ref_pool
+            if s.start_utc.astimezone(tz).strftime("%Y-%m-%d") in horizon_days
+        ]
         if not target_prices:
             target_prices = [s.buy_eur_kwh for s in slots]
+        logger.warning(
+            "No full calendar day (>=92q) available for v_end (only %dq); falling back to available horizon slice",
+            len(target_prices),
+        )
 
     avg_last_day = float(np.mean(target_prices))
     p10_last_day = float(np.percentile(target_prices, 10))
+    floored_avg = max(avg_last_day, fixed_buy_floor)
     cap_no_phantom = (max(p10_last_day, fixed_buy_floor) + min_arbitrage_margin) / max(rte, 0.5)
-    return max(0.0, min(avg_last_day - degradation, cap_no_phantom))
+    return max(0.0, min(floored_avg - degradation, cap_no_phantom))
+
+
+def _normalize_contiguous_slots(
+    price_slots: list[PriceSlot],
+    *,
+    max_quarters: int,
+) -> tuple[list[PriceSlot], set[int]]:
+    """Deduplicate, finite-check, and enforce 15-minute contiguity on EPEX price slots.
+
+    - Drops non-finite (`NaN`/`Inf`) price entries with a warning.
+    - Forward-fills small 1-2 quarter gaps (`30` or `45` min jump) with a warning and
+      returns their indices in `gap_indices` so `min_charge_block_quarters` never merges across a gap.
+    - Truncates the horizon BEFORE any large gap (>= 3 quarters / >= 60 min jump).
+    """
+    dedup: dict[datetime, PriceSlot] = {}
+    for s in price_slots:
+        if not (
+            math.isfinite(s.spot_eur_kwh)
+            and math.isfinite(s.buy_eur_kwh)
+            and math.isfinite(s.sell_eur_kwh)
+        ):
+            logger.warning("Dropping non-finite PriceSlot at %s", s.start_utc.isoformat())
+            continue
+        dedup[s.start_utc] = s
+
+    ordered = [dedup[k] for k in sorted(dedup.keys())]
+    if not ordered:
+        return [], set()
+
+    normalized: list[PriceSlot] = [ordered[0]]
+    gap_indices: set[int] = set()
+
+    for cur in ordered[1:]:
+        if len(normalized) >= max_quarters:
+            break
+        prev = normalized[-1]
+        gap_min = int(round((cur.start_utc - prev.start_utc).total_seconds() / 60.0))
+        if gap_min == 15:
+            normalized.append(cur)
+        elif gap_min in (30, 45):
+            missing = (gap_min // 15) - 1
+            logger.warning(
+                "EPEX horizon gap of %d quarter(s) between %s and %s; forward-filling previous price",
+                missing,
+                prev.start_utc.isoformat(),
+                cur.start_utc.isoformat(),
+            )
+            for step in range(1, missing + 1):
+                if len(normalized) >= max_quarters:
+                    break
+                fill_start = prev.start_utc + timedelta(minutes=15 * step)
+                gap_indices.add(len(normalized))
+                normalized.append(
+                    PriceSlot(
+                        start_utc=fill_start,
+                        end_utc=fill_start + timedelta(minutes=15),
+                        spot_eur_kwh=prev.spot_eur_kwh,
+                        buy_eur_kwh=prev.buy_eur_kwh,
+                        sell_eur_kwh=prev.sell_eur_kwh,
+                    )
+                )
+            if len(normalized) < max_quarters:
+                normalized.append(cur)
+        else:
+            logger.warning(
+                "Large EPEX horizon gap (%d min) between %s and %s; truncating planning horizon before gap",
+                gap_min,
+                prev.start_utc.isoformat(),
+                cur.start_utc.isoformat(),
+            )
+            break
+
+    return normalized[:max_quarters], gap_indices
 
 
 def build_plan(
@@ -296,6 +387,7 @@ def build_plan(
     calibration_cfg: CalibrationConfig | None = None,
     tariff_cfg: TariffConfig | None = None,
     day_reference_slots: list[PriceSlot] | None = None,
+    cached_full_day_prices: list[float] | None = None,
     prev_mode: BatteryMode | None = None,
     ev_charging: bool = False,
     balancing_soft: bool = False,
@@ -314,7 +406,9 @@ def build_plan(
       (and 100% during balancing) so Modbus `42011` acts as a crash safety net.
     """
     ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    slots = price_slots[: planner_cfg.horizon_quarters]
+    slots, gap_filled_indices = _normalize_contiguous_slots(
+        price_slots, max_quarters=planner_cfg.horizon_quarters
+    )
     if not slots:
         return PlanResult(
             generated_at=ts_now,
@@ -368,6 +462,7 @@ def build_plan(
     terminal_value = _compute_terminal_value(
         slots,
         reference_slots=ref_slots,
+        cached_full_day_prices=cached_full_day_prices,
         tz_name=tz_name,
         degradation=deg,
         min_arbitrage_margin=planner_cfg.min_arbitrage_margin_eur,
@@ -569,6 +664,8 @@ def build_plan(
     #   - already continuing an active LADEN block (`prev_mode == LADEN` at t=0),
     #   - balancing_hard or balancing_soft taper is active, or
     #   - buy price is genuinely negative spot (`p_buy < fixed_buy_floor`).
+    # Never merges contiguous LADEN runs across forward-filled EPEX gaps.
+    suppressed_laden_slots: set[int] = set()
     min_chg_q = planner_cfg.min_charge_block_quarters
     if min_chg_q > 1 and not balancing_hard:
         t = 0
@@ -577,7 +674,12 @@ def build_plan(
                 t += 1
                 continue
             end_t = t
-            while end_t + 1 < n and raw_modes[end_t + 1] == BatteryMode.LADEN:
+            while (
+                end_t + 1 < n
+                and raw_modes[end_t + 1] == BatteryMode.LADEN
+                and end_t not in gap_filled_indices
+                and (end_t + 1) not in gap_filled_indices
+            ):
                 end_t += 1
             run_len = end_t - t + 1
             is_continuing_laden = (t == 0 and prev_mode == BatteryMode.LADEN)
@@ -587,14 +689,16 @@ def build_plan(
                 for k in range(t, end_t + 1):
                     raw_modes[k] = BatteryMode.EV_PAUZE if (ev_charging and k == 0) else BatteryMode.NEUTRAAL
                     raw_charge_w[k] = 0
+                    suppressed_laden_slots.add(k)
             t = end_t + 1
 
     # Second pass: unmask PV-masked NEUTRAAL quarters (`net_load < mode_threshold_kwh` and `pv_pred > 0`).
-    # In ONTLADEN (self-consumption + AstraMeter), excess PV is STILL absorbed for free, while real
-    # evening/appliance spikes above flat P25 base_load get covered instead of drawing expensive grid power.
+    # Never flips suppressed LADEN spikes into ONTLADEN.
     pv_unmasked_slots: set[int] = set()
     for t in range(n):
         if raw_modes[t] != BatteryMode.NEUTRAAL:
+            continue
+        if t in suppressed_laden_slots:
             continue
         if not (net_loads_kwh[t] < thresh and pv_pred_w_list[t] > 0.0):
             continue
@@ -626,8 +730,10 @@ def build_plan(
             raw_modes[t] = BatteryMode.ONTLADEN
             pv_unmasked_slots.add(t)
 
-    # Pass 2.5: Slot-0 cutoff hysteresis on NEUTRAAL <-> ONTLADEN (protects Modbus register 44003
-    # from micro-price chatter without ever overriding EV-PAUZE, LADEN, balancing_hard, or min_soc).
+    # Pass 2.5: Clean slot-0 cutoff hysteresis on NEUTRAAL <-> ONTLADEN.
+    # Only compares genuine economic boundary slots strictly BEFORE the next LADEN block or
+    # empty battery (`expected_soc <= min_soc + 0.5`), excluding PV-unmasked, PV-surplus,
+    # suppressed LADEN, and EV-PAUZE slots. Skips hysteresis completely if inverted (`max(NE) >= min(ON)`).
     hysteresis_held_t0 = False
     hyst = planner_cfg.mode_hysteresis_eur
     if (
@@ -635,21 +741,42 @@ def build_plan(
         and prev_mode in {BatteryMode.NEUTRAAL, BatteryMode.ONTLADEN}
         and raw_modes[0] in {BatteryMode.NEUTRAAL, BatteryMode.ONTLADEN}
         and raw_modes[0] != prev_mode
+        and 0 not in suppressed_laden_slots
         and not ev_charging
         and not balancing_hard
         and current_soc_pct > battery_cfg.min_soc_pct + 0.5
     ):
         lookahead_end = min(n, 49)  # next 12 hours
-        on_prices = [buy_prices[k] for k in range(1, lookahead_end) if raw_modes[k] == BatteryMode.ONTLADEN]
-        ne_prices = [buy_prices[k] for k in range(1, lookahead_end) if raw_modes[k] == BatteryMode.NEUTRAAL]
-        if on_prices and ne_prices:
+        on_prices: list[float] = []
+        ne_prices: list[float] = []
+        for k in range(1, lookahead_end):
+            if raw_modes[k] == BatteryMode.LADEN:
+                break
+            soc_before_k = expected_socs[k - 1]
+            if soc_before_k <= battery_cfg.min_soc_pct + 0.5:
+                break
+            if (
+                raw_modes[k] == BatteryMode.EV_PAUZE
+                or k in pv_unmasked_slots
+                or k in suppressed_laden_slots
+                or float(c_pv[k]) >= thresh
+            ):
+                if expected_socs[k] <= battery_cfg.min_soc_pct + 0.5:
+                    break
+                continue
+            if raw_modes[k] == BatteryMode.ONTLADEN:
+                on_prices.append(buy_prices[k])
+            elif raw_modes[k] == BatteryMode.NEUTRAAL:
+                ne_prices.append(buy_prices[k])
+            if expected_socs[k] <= battery_cfg.min_soc_pct + 0.5:
+                break
+
+        if on_prices and ne_prices and max(ne_prices) < min(on_prices):
             cutoff = 0.5 * (min(on_prices) + max(ne_prices))
-        else:
-            cutoff = terminal_value + deg
-        if abs(buy_prices[0] - cutoff) < hyst:
-            raw_modes[0] = prev_mode
-            pv_unmasked_slots.discard(0)
-            hysteresis_held_t0 = True
+            if abs(buy_prices[0] - cutoff) < hyst:
+                raw_modes[0] = prev_mode
+                pv_unmasked_slots.discard(0)
+                hysteresis_held_t0 = True
 
     # Third pass: compute end-of-contiguous-LADEN-block target_soc_pct (for Modbus 42011)
     # and generate clear Dutch reason strings for the /schedule widget.

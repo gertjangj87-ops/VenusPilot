@@ -249,6 +249,10 @@ class QuarterAccumulator:
         )
 
 
+class OverrideConflictError(Exception):
+    """Raised when a manual LADEN override conflicts with active EV grid-charge protection."""
+
+
 @dataclass
 class ManualOverride:
     mode: BatteryMode
@@ -278,11 +282,19 @@ class VenusPilotEngine:
 
         self.tz = ZoneInfo(settings.location.timezone)
 
-        # Live runtime state
+        # Live runtime state (restore persisted active_mode across restarts so mid-block LADEN isn't suppressed)
         self.latest_telemetry: ModbusTelemetry | None = None
         self.latest_p1: dict[str, Any] | None = None
         self.latest_plan: PlanResult | None = None
-        self.active_mode: BatteryMode = BatteryMode.NEUTRAAL
+        persisted_mode_raw = self.storage.get_state_text("active_mode")
+        restored_mode = BatteryMode.NEUTRAAL
+        if persisted_mode_raw:
+            cleaned_mode = persisted_mode_raw.removeprefix("SHADOW:").strip()
+            try:
+                restored_mode = BatteryMode(cleaned_mode)
+            except ValueError:
+                restored_mode = BatteryMode.NEUTRAAL
+        self.active_mode: BatteryMode = restored_mode
         self.ev_charging: bool = bool(self.storage.get_state_num("ev_charging", 0.0))
         self.ev_charging_since: datetime | None = _parse_iso(
             self.storage.get_state_text("ev_charging_since")
@@ -338,8 +350,8 @@ class VenusPilotEngine:
         self._p1_stale_since_mono: float | None = None
         self._p1_stale_alerted: bool = False
         self._balanced_today: bool = False
-        self._last_insights_day: str | None = None
-        self._last_calibration_day: str | None = None
+        self._last_insights_day: str | None = self.storage.get_state_text("last_insights_day")
+        self._last_calibration_day: str | None = self.storage.get_state_text("last_calibration_day")
         self._stop_event = asyncio.Event()
         self._tasks: list[asyncio.Task[None]] = []
 
@@ -683,10 +695,12 @@ class VenusPilotEngine:
         duration_minutes: int = 60,
         charge_power_w: int | None = None,
         target_soc_pct: int | None = None,
+        force: bool = False,
     ) -> dict[str, Any]:
         async with self._plan_lock:
             self.modbus.reset_drift_circuit_breaker()
-            if mode.upper() == "AUTO":
+            upper_mode = mode.strip().upper()
+            if upper_mode == "AUTO":
                 self.override = None
                 logger.info("Manual override cleared -> returning to AUTO")
                 await self._replan_and_apply_locked()
@@ -697,13 +711,40 @@ class VenusPilotEngine:
                     "ev_charging_active": self.ev_charging,
                 }
 
-            parsed_mode = BatteryMode(mode.upper())
+            if upper_mode == BatteryMode.EV_PAUZE.value:
+                raise ValueError("EV-PAUZE cannot be set via /api/override; use POST /api/ev")
+
+            parsed_mode = BatteryMode(upper_mode)
+            if (
+                parsed_mode == BatteryMode.LADEN
+                and self.settings.planner.ev_block_grid_charging
+                and self.ev_charging
+            ):
+                if not force:
+                    raise OverrideConflictError(
+                        "Cannot override to LADEN while EV is charging and ev_block_grid_charging=true "
+                        "(pass force=true to bypass fuse protection)"
+                    )
+                logger.warning(
+                    "FORCED manual override LADEN accepted while EV is charging and ev_block_grid_charging=true!"
+                )
+
             until = datetime.now(timezone.utc) + timedelta(minutes=max(1, duration_minutes))
+            eff_charge_w = (
+                self.settings.battery.max_charge_w
+                if charge_power_w is None
+                else int(charge_power_w)
+            )
+            eff_target_soc = (
+                int(self.settings.battery.max_soc_pct)
+                if target_soc_pct is None
+                else int(target_soc_pct)
+            )
             self.override = ManualOverride(
                 mode=parsed_mode,
                 until_utc=until,
-                charge_power_w=charge_power_w or self.settings.battery.max_charge_w,
-                target_soc_pct=target_soc_pct or int(self.settings.battery.max_soc_pct),
+                charge_power_w=eff_charge_w,
+                target_soc_pct=eff_target_soc,
             )
             if self.ev_charging:
                 logger.warning(
@@ -953,6 +994,21 @@ class VenusPilotEngine:
                     self._price_slots = slots
                     self._tomorrow_available = tomorrow_ok
                     self._prices_fetched_at = now_utc
+                    # Cache latest full local calendar day (>=92q) in SQLite for incomplete-day v_end fallback
+                    by_day: dict[str, list[float]] = {}
+                    for s in slots:
+                        d_key = s.start_utc.astimezone(self.tz).strftime("%Y-%m-%d")
+                        by_day.setdefault(d_key, []).append(s.buy_eur_kwh)
+                    full_days = [d for d in sorted(by_day.keys()) if len(by_day[d]) >= 92]
+                    if full_days:
+                        try:
+                            await asyncio.to_thread(
+                                self.storage.save_last_full_day_prices,
+                                by_day[full_days[-1]],
+                                now_utc=now_utc,
+                            )
+                        except sqlite3.Error as db_exc:
+                            logger.error("SQLite error caching full-day EPEX prices: %s", db_exc)
                     logger.info(
                         "Fetched %d EPEX 15m slots (tomorrow_available=%s)",
                         len(slots),
@@ -1022,25 +1078,47 @@ class VenusPilotEngine:
         )
 
         prev_plan = self.latest_plan
-        plan = await asyncio.to_thread(
-            build_plan,
-            price_slots=active_prices,
-            pv_forecast=self._pv_forecast,
-            current_soc_pct=current_soc,
-            calibration=cal,
-            battery_cfg=self.settings.battery,
-            planner_cfg=self.settings.planner,
-            calibration_cfg=self.settings.calibration,
-            tariff_cfg=self.settings.tariff,
-            day_reference_slots=self._price_slots,
-            prev_mode=self.active_mode,
-            ev_charging=self.ev_charging,
-            balancing_soft=soft_bal,
-            balancing_hard=hard_bal,
-            tomorrow_available=self._tomorrow_available,
-            tz_name=self.settings.location.timezone,
-            now_utc=now_utc,
-        )
+        cached_full_day = await asyncio.to_thread(self.storage.load_last_full_day_prices)
+        try:
+            plan = await asyncio.to_thread(
+                build_plan,
+                price_slots=active_prices,
+                pv_forecast=self._pv_forecast,
+                current_soc_pct=current_soc,
+                calibration=cal,
+                battery_cfg=self.settings.battery,
+                planner_cfg=self.settings.planner,
+                calibration_cfg=self.settings.calibration,
+                tariff_cfg=self.settings.tariff,
+                day_reference_slots=self._price_slots,
+                cached_full_day_prices=cached_full_day,
+                prev_mode=self.active_mode,
+                ev_charging=self.ev_charging,
+                balancing_soft=soft_bal,
+                balancing_hard=hard_bal,
+                tomorrow_available=self._tomorrow_available,
+                tz_name=self.settings.location.timezone,
+                now_utc=now_utc,
+            )
+        except (RuntimeError, ValueError) as exc:
+            logger.error(
+                "LP planner failed (%s); falling back safely to ONTLADEN (self-consumption)",
+                exc,
+            )
+            await self._apply_command(
+                ModeCommand(
+                    mode=BatteryMode.ONTLADEN,
+                    reason="Fallback — LP-planner fout",
+                )
+            )
+            self.last_plan_at = now_utc
+            self._last_plan_at_mono = time.monotonic()
+            await self.push_homey_state()
+            await self.homey.send_alert(
+                "planner_error",
+                f"VenusPilot: LP-planner fout ({exc}); veilig teruggeschakeld naar ONTLADEN.",
+            )
+            return None
         if (
             prev_plan is not None
             and not prev_plan.tomorrow_available
@@ -1479,6 +1557,12 @@ class VenusPilotEngine:
                     and self._last_insights_day != today_key
                 ):
                     self._last_insights_day = today_key
+                    try:
+                        await asyncio.to_thread(
+                            self.storage.set_state, "last_insights_day", value_text=today_key
+                        )
+                    except sqlite3.Error as exc:
+                        logger.error("SQLite error saving last_insights_day: %s", exc)
                     await self._safe_run("daily_insights_sync", self.sync_homey_insights)
 
                 if (
@@ -1487,6 +1571,12 @@ class VenusPilotEngine:
                     and self._last_calibration_day != today_key
                 ):
                     self._last_calibration_day = today_key
+                    try:
+                        await asyncio.to_thread(
+                            self.storage.set_state, "last_calibration_day", value_text=today_key
+                        )
+                    except sqlite3.Error as exc:
+                        logger.error("SQLite error saving last_calibration_day: %s", exc)
                     await self._safe_run("daily_calibration", self.run_daily_calibration)
 
                 try:

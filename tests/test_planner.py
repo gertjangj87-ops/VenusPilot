@@ -307,8 +307,8 @@ def test_negative_epex_without_sell_clamp_incentivizes_pv_absorption() -> None:
     t0 = datetime(2026, 12, 19, 11, 0, tzinfo=timezone.utc)
 
     # Spot = -0.10 -> sell = -0.08 (< 0!), buy = +0.0055.
-    # Later evening spot = 0.00 -> buy = +0.1265 (net discharge value = 0.1265 - 0.06 = 0.0665).
-    slots = _make_slots([-0.10] * 8 + [0.00] * 16, start=t0)
+    # Later evening spot = +0.02 -> buy = +0.1507 (net discharge value = 0.0907 > storm-day v_end 0.0665).
+    slots = _make_slots([-0.10] * 8 + [0.02] * 16, start=t0)
     assert slots[0].sell_eur_kwh == pytest.approx(-0.08, abs=1e-9)
     assert slots[0].buy_eur_kwh == pytest.approx(tariff.buy_price(-0.10), abs=1e-9)
 
@@ -857,3 +857,172 @@ def test_planner_per_slot_load_profile_charges_more_for_avondpiek_and_middag_air
     # With 1300 W airco: only 100 W PV surplus left -> MUST grid-charge in cheap midday dip!
     assert sum(s.charge_grid_kwh for s in plan_airco.slots[:20]) > 2.0
     assert plan_airco.slots[0].base_load_w == 1300.0
+
+
+def test_pass25_hysteresis_immune_to_empty_battery_and_pv_unmasked_cutoff_inversion() -> None:
+    """SIL-4 #1: Empty-battery 0.48 NEUTRAAL & PV-unmasked 0.23 ONTLADEN must NOT poison Pass 2.5 cutoff."""
+    from venuspilot.config import CalibrationConfig
+
+    batt = BatteryConfig()
+    ccfg = CalibrationConfig()
+    t0 = datetime(2027, 1, 10, 12, 0, tzinfo=timezone.utc)
+    cal = CalibrationSnapshot(
+        base_load_w=400.0,
+        pv_factor=0.85,
+        measured_rte=0.80,
+        load_profile_w={b.name: 800.0 for b in ccfg.load_profile_blocks},
+    )
+    buy_seq = [0.355] + [0.23] * 4 + [0.35] * 4 + [0.48] * 28 + [0.20] * 12
+    pv_map = {}
+    slots = []
+    for i, b in enumerate(buy_seq):
+        st = t0 + timedelta(minutes=15 * i)
+        spot = (b - 0.1265) / 1.21
+        slots.append(PriceSlot(st, st + timedelta(minutes=15), spot, b, spot + 0.02))
+        if 1 <= i <= 4:
+            pv_map[st] = PvForecastSlot(st, 2500.0)
+
+    plan = build_plan(
+        price_slots=slots,
+        pv_forecast=pv_map,
+        current_soc_pct=98.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(mode_hysteresis_eur=0.015),
+        calibration_cfg=ccfg,
+        prev_mode=BatteryMode.NEUTRAAL,
+        now_utc=t0,
+    )
+    # Without poisoned cutoff=0.355, slot[0] MUST follow LP choice ONTLADEN (not falsely held in NEUTRAAL!)
+    assert plan.slots[0].mode == BatteryMode.ONTLADEN
+
+
+def test_v_end_storm_day_stays_positive_and_uses_cached_full_day_fallback() -> None:
+    """SIL-4 #2: Storm day (avg=0.05) stays > 0 via fixed_buy_floor; incomplete day uses cached full-day prices."""
+    from venuspilot.planner import _compute_terminal_value
+
+    t0 = datetime(2027, 1, 10, 0, 0, tzinfo=timezone.utc)
+    storm_slots = [
+        PriceSlot(t0 + timedelta(minutes=15 * i), t0 + timedelta(minutes=15 * (i + 1)), -0.063, 0.05, -0.043)
+        for i in range(96)
+    ]
+    v_storm = _compute_terminal_value(
+        storm_slots,
+        reference_slots=storm_slots,
+        tz_name="Europe/Amsterdam",
+        degradation=0.06,
+        min_arbitrage_margin=0.02,
+        rte=0.80,
+        fixed_buy_floor=0.1265,
+    )
+    # max(0.05, 0.1265) - 0.06 = 0.0665 > 0.0!
+    assert v_storm == pytest.approx(0.0665, abs=1e-4)
+
+    # Incomplete horizon (16 evening slots at 0.40) uses cached full-day prices (avg 0.25) when provided
+    short_evening = [
+        PriceSlot(t0 + timedelta(minutes=15 * i), t0 + timedelta(minutes=15 * (i + 1)), 0.23, 0.40, 0.25)
+        for i in range(16)
+    ]
+    v_cached = _compute_terminal_value(
+        short_evening,
+        reference_slots=short_evening,
+        cached_full_day_prices=[0.25] * 96,
+        tz_name="Europe/Amsterdam",
+        degradation=0.06,
+        min_arbitrage_margin=0.02,
+        rte=0.80,
+        fixed_buy_floor=0.1265,
+    )
+    assert v_cached == pytest.approx(0.19, abs=1e-4)
+
+
+def test_suppressed_laden_spike_never_flipped_to_ontladen_by_pass2_or_pass25() -> None:
+    """SIL-4 #3: Suppressed 1-quarter LADEN at t=0 MUST stay NEUTRAAL (never flipped to ONTLADEN)."""
+    from venuspilot.config import CalibrationConfig
+
+    t0 = datetime(2027, 1, 10, 12, 0, tzinfo=timezone.utc)
+    ccfg = CalibrationConfig()
+    buy_l = [0.18] + [0.25] * 4 + [0.50] * 24
+    pv_m = {t0: PvForecastSlot(t0, 412.0)}
+    slots = [
+        PriceSlot(
+            t0 + timedelta(minutes=15 * i),
+            t0 + timedelta(minutes=15 * (i + 1)),
+            (b - 0.1265) / 1.21,
+            b,
+            (b - 0.1265) / 1.21 + 0.02,
+        )
+        for i, b in enumerate(buy_l)
+    ]
+    cal = CalibrationSnapshot(
+        base_load_w=400.0,
+        pv_factor=0.85,
+        measured_rte=0.80,
+        load_profile_w={b.name: 400.0 for b in ccfg.load_profile_blocks},
+    )
+    plan = build_plan(
+        price_slots=slots,
+        pv_forecast=pv_m,
+        current_soc_pct=96.0,
+        calibration=cal,
+        battery_cfg=BatteryConfig(),
+        planner_cfg=PlannerConfig(min_charge_block_quarters=2),
+        calibration_cfg=ccfg,
+        prev_mode=BatteryMode.NEUTRAAL,
+        now_utc=t0,
+    )
+    assert plan.slots[0].charge_grid_kwh > 0.05
+    assert plan.slots[0].mode == BatteryMode.NEUTRAAL
+
+
+def test_epex_gaps_forward_fill_small_truncate_large_and_drop_non_finite() -> None:
+    """SIL-4 #4: 1-2q gaps forward-filled (not merged across gap); >=3q gap truncates horizon; NaN dropped."""
+    t0 = datetime(2027, 1, 10, 12, 0, tzinfo=timezone.utc)
+    tariff = TariffConfig()
+
+    # Missing slot at +30m (1q gap between +15m and +45m) -> forward-filled to 4 contiguous slots
+    small_gap = [
+        PriceSlot(t0 + timedelta(minutes=m), t0 + timedelta(minutes=m + 15), 0.10, tariff.buy_price(0.10), tariff.sell_price(0.10))
+        for m in (0, 15, 45)
+    ]
+    cal = CalibrationSnapshot(base_load_w=400.0, pv_factor=0.85, measured_rte=0.80)
+    plan_small = build_plan(
+        price_slots=small_gap,
+        pv_forecast={},
+        current_soc_pct=50.0,
+        calibration=cal,
+        battery_cfg=BatteryConfig(),
+        planner_cfg=PlannerConfig(),
+        now_utc=t0,
+    )
+    assert len(plan_small.slots) == 4
+    assert plan_small.slots[2].start_utc == t0 + timedelta(minutes=30)
+
+    # Large 90-min gap after +15m -> truncates cleanly at 2 slots before the gap!
+    large_gap = [
+        PriceSlot(t0 + timedelta(minutes=m), t0 + timedelta(minutes=m + 15), 0.10, tariff.buy_price(0.10), tariff.sell_price(0.10))
+        for m in (0, 15, 105, 120)
+    ]
+    plan_large = build_plan(
+        price_slots=large_gap,
+        pv_forecast={},
+        current_soc_pct=50.0,
+        calibration=cal,
+        battery_cfg=BatteryConfig(),
+        planner_cfg=PlannerConfig(),
+        now_utc=t0,
+    )
+    assert len(plan_large.slots) == 2
+
+    # Non-finite NaN slot dropped cleanly without linprog crash
+    nan_slot = PriceSlot(t0, t0 + timedelta(minutes=15), float("nan"), float("nan"), float("nan"))
+    plan_nan = build_plan(
+        price_slots=[nan_slot] + small_gap[:2],
+        pv_forecast={},
+        current_soc_pct=50.0,
+        calibration=cal,
+        battery_cfg=BatteryConfig(),
+        planner_cfg=PlannerConfig(),
+        now_utc=t0,
+    )
+    assert len(plan_nan.slots) == 2

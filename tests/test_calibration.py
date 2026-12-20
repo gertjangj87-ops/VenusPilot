@@ -507,3 +507,58 @@ def test_measured_rte_skips_active_charge_or_glitched_soc_and_allows_post_balanc
     assert upd is True
     assert rte == pytest.approx(0.802, abs=1e-4)
     storage.close()
+
+
+def test_config_drift_clamps_profile_syncs_renamed_night_and_preserves_ev_week_block(caplog) -> None:
+    """SIL-4 #5: Loaded profile clamped to new max_w; renamed nacht->slaap syncs base_load_w; EV week keeps prior block."""
+    from zoneinfo import ZoneInfo
+
+    st = Storage(":memory:")
+    # Seed old profile with `nacht` and high `avondpiek=1400 W`
+    st.save_load_profile(
+        {"nacht": 410.0, "ochtend": 1100.0, "middag": 1400.0, "avondpiek": 1400.0, "late_avond": 900.0},
+        calibrated_blocks=["nacht", "ochtend", "middag", "avondpiek", "late_avond"],
+    )
+    st.set_state("base_load_w", value_num=410.0)
+
+    # 1. User renames `nacht -> slaap` and tightens `max_w=800`
+    new_cfg = CalibrationConfig(
+        load_profile_blocks=[
+            LoadProfileBlockConfig(name="slaap", start_hour=0, end_hour=7, default_w=350.0, min_w=200.0, max_w=600.0),
+            LoadProfileBlockConfig(name="ochtend", start_hour=7, end_hour=12, default_w=400.0, min_w=200.0, max_w=800.0),
+            LoadProfileBlockConfig(name="middag", start_hour=12, end_hour=17, default_w=400.0, min_w=200.0, max_w=800.0),
+            LoadProfileBlockConfig(name="avondpiek", start_hour=17, end_hour=21, default_w=500.0, min_w=200.0, max_w=800.0),
+            LoadProfileBlockConfig(name="late_avond", start_hour=21, end_hour=24, default_w=400.0, min_w=200.0, max_w=700.0),
+        ]
+    )
+    snap = st.load_calibration(new_cfg)
+    assert snap.load_profile_w["slaap"] == 350.0
+    assert snap.base_load_w == 350.0  # Synced with renamed night block (NOT stale 410!)
+    assert snap.load_profile_w["ochtend"] == 800.0
+    assert snap.load_profile_w["middag"] == 800.0
+    assert snap.load_profile_w["avondpiek"] == 800.0
+    assert snap.load_profile_w["late_avond"] == 700.0
+
+    # 2. EV-heavy week: 5 of 7 days have ev_charging=True during avondpiek (< 3 valid days)
+    # Previously calibrated avondpiek (800 W) MUST be preserved with WARNING instead of dropping to slaap (380 W)!
+    tz = ZoneInfo("Europe/Amsterdam")
+    now_utc = datetime(2027, 1, 15, 3, 15, tzinfo=tz).astimezone(timezone.utc)
+    for d in range(7):
+        day = datetime(2027, 1, 8 + d, 0, 0, tzinfo=tz)
+        for q in range(96):
+            slot_loc = day + timedelta(minutes=15 * q)
+            hr = slot_loc.hour
+            is_ev = (17 <= hr < 21) and (d < 5)  # 5/7 EV evenings -> only 2 valid days!
+            st.upsert_telemetry_15m(
+                slot_loc.astimezone(timezone.utc),
+                grid_avg_w=380.0 if hr < 7 else 500.0,
+                batt_ac_avg_w=0.0,
+                pv_actual_w=0.0,
+                ev_charging=is_ev,
+            )
+    with caplog.at_level("WARNING", logger="venuspilot.calibration"):
+        prof = calibrate_load_profile_w(st, new_cfg, tz_name="Europe/Amsterdam", now_utc=now_utc)
+    assert prof["slaap"] == pytest.approx(380.0, abs=0.5)
+    assert prof["avondpiek"] == pytest.approx(800.0, abs=0.5)  # Preserved, NOT dropped to 380 W!
+    assert any("preserving previous calibrated value" in r.message for r in caplog.records)
+    st.close()

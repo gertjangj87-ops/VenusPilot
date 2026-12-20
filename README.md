@@ -81,8 +81,9 @@ Controleer:
 ### 4. Homey Flows
 
 1. **EV-laadpaal → VenusPilot:**
-   - *ALS* laadpaal start → `POST http://<proxmox-ip>:8080/api/ev` met header `X-API-Key: <WEBHOOK_SECRET>` (of query-param `?token=<WEBHOOK_SECRET>`) en JSON-body `{"charging": true}` (schakelt direct `<1s` naar `EV-PAUZE`).
-   - *ALS* laadpaal stopt → `POST http://<proxmox-ip>:8080/api/ev` met dezelfde `X-API-Key` / `?token=` en body `{"charging": false}` (laat na 45s persistente debounce weer los).
+   - *ALS* laadpaal start → `POST http://<proxmox-ip>:8080/api/ev` met header `X-API-Key: <WEBHOOK_SECRET>` en JSON-body `{"charging": true}` (schakelt direct `<1s` naar `EV-PAUZE`; query-param `?token=` is bewust verwijderd om log-lekken te voorkomen).
+   - *ALS* laadpaal stopt → `POST http://<proxmox-ip>:8080/api/ev` met dezelfde `X-API-Key`-header en body `{"charging": false}` (laat na 45s persistente debounce weer los).
+   - *(Aanbevolen)* Vul `homey.ev_device_id` in `config/config.yaml` in zodat VenusPilot ook gemiste EV-*starts* (elke 180s) én gemiste EV-*stops* (elke 600s) zelfstandig opvangt.
 2. **Pushmeldingen (Homey Pro 2023+ / Self-Hosted):**
    - VenusPilot roept `GET http://<homey-ip>/webhook?event=venuspilot_alert&tag=<bericht>` aan.
    - *ALS* Logic Webhook `venuspilot_alert` ontvangen → stuur pushmelding met tag.

@@ -648,3 +648,117 @@ async def test_watchdog_sigterm_on_stall_ignores_offline_marstek_and_minimizes_s
         assert len(ckpt) == 3
     finally:
         await engine.stop()
+
+
+def test_api_security_hardening_x_api_key_only_nan_409_conflict_zero_w_and_no_xss() -> None:
+    """SIL-4 #19 & #20: Reject ?token=, reject NaN/EV-PAUZE, 409 on LADEN+ev_block, keep 0W, zero innerHTML."""
+    settings = Settings()
+    settings.modbus.dry_run = True
+    settings.api.webhook_secret = "top-secret-key"
+    settings.planner.ev_block_grid_charging = True
+
+    engine = _seed_engine(settings)
+    app = create_app(engine, manage_lifecycle=False)
+    client = TestClient(app)
+
+    # 1. Query-param ?token= is REMOVED -> MUST return 401!
+    assert client.post("/api/ev?token=top-secret-key", json={"charging": True}).status_code == 401
+
+    # 2. NaN power_w MUST be rejected (422) so /api/status can never crash with 500!
+    resp_nan = client.post(
+        "/api/ev",
+        headers={"X-API-Key": "top-secret-key", "Content-Type": "application/json"},
+        content=b'{"charging": true, "power_w": NaN}',
+    )
+    assert resp_nan.status_code == 422
+    assert client.get("/api/status").status_code == 200
+
+    # 3. Engage EV charging via X-API-Key header
+    assert client.post("/api/ev", headers={"X-API-Key": "top-secret-key"}, json={"charging": True}).status_code == 200
+
+    # 4. Override EV-PAUZE rejected (422)
+    assert client.post(
+        "/api/override",
+        headers={"X-API-Key": "top-secret-key"},
+        json={"mode": "EV-PAUZE", "duration_minutes": 30},
+    ).status_code == 422
+
+    # 5. Override LADEN while ev_block_grid_charging=True & ev_charging=True -> HTTP 409 Conflict!
+    resp_409 = client.post(
+        "/api/override",
+        headers={"X-API-Key": "top-secret-key"},
+        json={"mode": "LADEN", "duration_minutes": 30, "charge_power_w": 0},
+    )
+    assert resp_409.status_code == 409
+
+    # 6. With explicit force=True and charge_power_w=0 -> 200 AND preserves 0 W (NOT 800 W!)
+    resp_force = client.post(
+        "/api/override",
+        headers={"X-API-Key": "top-secret-key"},
+        json={"mode": "LADEN", "duration_minutes": 30, "charge_power_w": 0, "force": True},
+    )
+    assert resp_force.status_code == 200
+    assert engine.override is not None
+    assert engine.override.charge_power_w == 0
+
+    # 7. /schedule widget MUST NOT contain any innerHTML DOM-XSS sinks!
+    widget_html = client.get("/schedule").text
+    assert "innerHTML" not in widget_html
+    engine.storage.close()
+
+
+@pytest.mark.asyncio
+async def test_engine_restores_active_mode_daily_markers_and_handles_linprog_failure(tmp_path, monkeypatch) -> None:
+    """SIL-4 #3, #4, #6: Boot restores active_mode + daily markers; linprog error falls back safely to ONTLADEN."""
+    db_file = tmp_path / "restore.db"
+    st = Storage(db_file)
+    st.set_state("active_mode", value_text="SHADOW:LADEN")
+    st.set_state("last_insights_day", value_text="2027-03-28")
+    st.set_state("last_calibration_day", value_text="2027-03-28")
+    st.close()
+
+    settings = Settings()
+    settings.storage.db_path = str(db_file)
+    settings.modbus.dry_run = True
+    settings.homey.base_url = "http://192.168.1.10"
+    settings.homey.alert_webhook_event = "venuspilot_alert"
+
+    engine = VenusPilotEngine(settings)
+    assert engine.active_mode == BatteryMode.LADEN
+    assert engine._last_insights_day == "2027-03-28"
+    assert engine._last_calibration_day == "2027-03-28"
+
+    now_q = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    now_q = now_q.replace(minute=(now_q.minute // 15) * 15)
+    engine._price_slots = [
+        PriceSlot(
+            start_utc=now_q + timedelta(minutes=15 * i),
+            end_utc=now_q + timedelta(minutes=15 * (i + 1)),
+            spot_eur_kwh=0.15,
+            buy_eur_kwh=settings.tariff.buy_price(0.15),
+            sell_eur_kwh=settings.tariff.sell_price(0.15),
+        )
+        for i in range(8)
+    ]
+
+    async def _noop_refresh(*, force: bool = False) -> None:
+        return None
+
+    def _boom_plan(**_kwargs):
+        raise RuntimeError("HiGHS numerical failure")
+
+    monkeypatch.setattr(engine, "_refresh_external_forecasts", _noop_refresh)
+    monkeypatch.setattr("venuspilot.scheduler.build_plan", _boom_plan)
+
+    with respx.mock:
+        alert_route = respx.get("http://192.168.1.10/webhook").mock(
+            return_value=httpx.Response(200, json={"ok": True})
+        )
+        try:
+            res = await engine.replan_and_apply()
+            assert res is None
+            assert engine.active_mode == BatteryMode.ONTLADEN
+            assert engine.last_plan_at is not None
+            assert alert_route.call_count == 1
+        finally:
+            await engine.stop()

@@ -859,11 +859,12 @@ def default_scenarios() -> list[ScenarioSpec]:
         ),
         ScenarioSpec(
             key="zomer_airco",
-            title="7. Zomer hittegolf + airco — Middag-airco (+900 W, dagen 21–30)",
+            title="7. Zomer hittegolf + airco — Deels bewolkte PV + middag-airco (+900 W, dagen 21–30)",
             description=(
-                "Identiek aan Zomer, maar met een 10-daagse hittegolf (dagen 21–30) waarin een airco "
-                "tussen 12:00 en 17:00 `+900 W` verbruikt. Test dat het 5-dagdelenprofiel `middag` na ~3–4 dagen "
-                "automatisch opschuift zonder de nacht- of PV-factor te vervuilen."
+                "Zomer met bescheidener/deels bewolkte PV (`1,6 kW` piek, `cloud_mean=0,55`) en een 10-daagse "
+                "hittegolf (dagen 21–30) waarin een airco tussen 12:00 en 17:00 `+900 W` verbruikt en het "
+                "middag-PV-overschot daadwerkelijk opeet. Test dat `middag` na ~3–4 dagen opschuift en "
+                "VenusPilot tijdig goedkoop uit het net bijlaadt."
             ),
             start_date_local=(2027, 7, 1),
             seed=202,
@@ -875,10 +876,10 @@ def default_scenarios() -> list[ScenarioSpec]:
             spot_noise=0.007,
             negative_day_prob=0.45,
             negative_depth=0.12,
-            pv_peak_kw=3.7,
+            pv_peak_kw=1.6,
             sunrise_h=5.5,
             sunset_h=21.75,
-            cloud_mean=0.78,
+            cloud_mean=0.55,
             true_base_load_w=340.0,
             airco_heatwave_days=(20, 29),
             airco_power_w=900.0,

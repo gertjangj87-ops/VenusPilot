@@ -164,6 +164,9 @@ def calibrate_load_profile_w(
         if expected_q > 0 and (len(vals) / expected_q) >= cfg.load_profile_min_day_coverage:
             daily_means[blk_name].append(float(np.mean(vals)))
 
+    prev_profile = storage.load_load_profile(cfg)
+    prev_calibrated = storage.load_calibrated_block_names()
+
     night_blk = cfg.night_block
     night_means = daily_means.get(night_blk.name, [])
     if len(night_means) >= cfg.load_profile_min_days:
@@ -172,6 +175,16 @@ def calibrate_load_profile_w(
             1,
         )
         night_calibrated = True
+    elif night_blk.name in prev_calibrated:
+        night_val = round(_clamp(prev_profile[night_blk.name], night_blk.min_w, night_blk.max_w), 1)
+        night_calibrated = True
+        logger.warning(
+            "Block %r had only %d/%d valid days; keeping previous calibrated value %.1f W",
+            night_blk.name,
+            len(night_means),
+            cfg.load_profile_min_days,
+            night_val,
+        )
     else:
         existing_night = storage.get_state_row("base_load_w")
         if existing_night is not None and existing_night["value_num"] is not None:
@@ -185,14 +198,38 @@ def calibrate_load_profile_w(
             night_calibrated = False
 
     profile: dict[str, float] = {}
+    new_calibrated: set[str] = set(prev_calibrated)
+    if night_calibrated:
+        new_calibrated.add(night_blk.name)
     summary_parts: list[str] = []
     for blk in cfg.load_profile_blocks:
         means = daily_means.get(blk.name, [])
         if len(means) >= cfg.load_profile_min_days:
             val = round(_clamp(float(np.median(means)), blk.min_w, blk.max_w), 1)
+            new_calibrated.add(blk.name)
             src = f"p50({len(means)}d)"
+        elif blk.name in prev_calibrated:
+            # Prefer previously calibrated value for this exact block (e.g. EV-heavy week in avondpiek!)
+            val = round(_clamp(prev_profile[blk.name], blk.min_w, blk.max_w), 1)
+            logger.warning(
+                "Block %r had only %d/%d valid days; preserving previous calibrated value %.1f W",
+                blk.name,
+                len(means),
+                cfg.load_profile_min_days,
+                val,
+            )
+            src = f"prev({len(means)}d)"
         elif night_calibrated:
             val = round(_clamp(night_val, blk.min_w, blk.max_w), 1)
+            if blk.name != night_blk.name:
+                logger.warning(
+                    "Block %r had only %d/%d valid days (no prior calibration); falling back to %r=%.1f W",
+                    blk.name,
+                    len(means),
+                    cfg.load_profile_min_days,
+                    night_blk.name,
+                    val,
+                )
             src = f"fb:{night_blk.name}({len(means)}d)"
         else:
             val = round(float(blk.default_w), 1)
@@ -200,7 +237,13 @@ def calibrate_load_profile_w(
         profile[blk.name] = val
         summary_parts.append(f"{blk.name}={val:.0f}W[{src}]")
 
-    storage.save_load_profile(profile, now_utc=ts_now)
+    # Keep only calibrated names that still exist in current config blocks
+    valid_names = {b.name for b in cfg.load_profile_blocks}
+    storage.save_load_profile(
+        profile,
+        calibrated_blocks=sorted(new_calibrated & valid_names),
+        now_utc=ts_now,
+    )
     if night_calibrated:
         storage.set_state("base_load_w", value_num=profile[night_blk.name], now_utc=ts_now)
 

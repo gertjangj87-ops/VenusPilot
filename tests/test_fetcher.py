@@ -192,3 +192,61 @@ async def test_fetch_epex_include_past_today_and_dst_transitions(caplog) -> None
         counts = validate_daily_quarter_counts(autumn_slots, tz_name="Europe/Amsterdam")
     assert counts["2027-10-31"] == 100
     assert not [r for r in caplog.records if "EPEX slot count" in r.message]
+
+
+@pytest.mark.asyncio
+async def test_energyzero_skips_corrupt_nan_null_entries_and_open_meteo_ignores_inf() -> None:
+    """SIL-4 #4: Individual null/''/NaN/Inf entries are skipped instead of crashing or dropping valid feed."""
+    t0 = datetime(2027, 1, 10, 12, 0, tzinfo=timezone.utc)
+    payload = {
+        "interval": "RESPONSE_INTERVAL_QUARTER",
+        "base": [
+            {"start": "2027-01-10T12:00:00Z", "end": "2027-01-10T12:15:00Z", "price": {"value": "0.10"}},
+            {"start": "2027-01-10T12:15:00Z", "end": "2027-01-10T12:30:00Z", "price": {"value": None}},
+            {"start": "2027-01-10T12:30:00Z", "end": "2027-01-10T12:45:00Z", "price": {"value": ""}},
+            {"start": "2027-01-10T12:45:00Z", "end": "2027-01-10T13:00:00Z", "price": {"value": "NaN"}},
+            {"start": "2027-01-10T13:00:00Z", "end": "2027-01-10T13:15:00Z", "price": {"value": "Infinity"}},
+            {"start": "2027-01-10T13:15:00Z", "end": "2027-01-10T13:30:00Z", "price": {"value": "0.15"}},
+        ],
+    }
+    slots = parse_energyzero_public_response(payload, TariffConfig())
+    assert len(slots) == 2
+    assert slots[0].start_utc == t0
+    assert slots[1].start_utc == t0 + timedelta(minutes=75)
+
+    # Open-Meteo Inf/NaN/None GTI values safely coerced to 0.0 (never inf!)
+    om_payload = {
+        "minutely_15": {
+            "time": ["2027-01-10T12:00", "2027-01-10T12:15", "2027-01-10T12:30"],
+            "global_tilted_irradiance": [None, "NaN", "Infinity"],
+        }
+    }
+    with respx.mock:
+        respx.get(OPEN_METEO_URL).mock(return_value=httpx.Response(200, json=om_payload))
+        fc = await fetch_pv_forecast(LocationConfig(), [PvPlaneConfig(kwp=4.0)])
+    assert all(slot.raw_w == 0.0 for slot in fc.values())
+
+
+@pytest.mark.asyncio
+async def test_homey_insights_parses_epoch_ms_and_warns_on_unexpected_unit(caplog) -> None:
+    """SIL-4 #21: Supports integer epoch-ms timestamps and warns if Homey Insights unit != 'W'."""
+    t1_ms = int(datetime(2027, 1, 10, 10, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    t2_ms = int(datetime(2027, 1, 10, 11, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    quarters = _expand_insights_to_quarters([{"t": t1_ms, "v": 450.0}, {"t": t2_ms, "v": 520.0}])
+    assert len(quarters) == 8
+    assert quarters[0] == (datetime(2027, 1, 10, 10, 0, tzinfo=timezone.utc), 450.0)
+    assert quarters[4] == (datetime(2027, 1, 10, 11, 0, tzinfo=timezone.utc), 520.0)
+
+    cfg = HomeyConfig(base_url="http://192.168.1.10", api_key="tok")
+    with respx.mock, caplog.at_level("WARNING", logger="venuspilot.fetcher"):
+        respx.get(
+            "http://192.168.1.10/api/manager/insights/log/homey%3Adevice%3A1/meter_power/entry"
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={"unit": "kWh", "values": [{"t": t1_ms, "v": 1234.5}]},
+            )
+        )
+        rows = await fetch_homey_insights_7d(cfg, "homey:device:1", "meter_power")
+    assert len(rows) == 1
+    assert any("unexpected unit='kWh'" in r.message for r in caplog.records)

@@ -3,28 +3,60 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import hmac
+import math
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from venuspilot.scheduler import VenusPilotEngine
+from venuspilot.scheduler import OverrideConflictError, VenusPilotEngine
 
 _STATIC_DIR = Path(__file__).parent / "static"
+_ALLOWED_OVERRIDE_MODES = frozenset({"AUTO", "LADEN", "NEUTRAAL", "ONTLADEN"})
 
 
 class EvWebhookPayload(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     charging: bool
-    power_w: float | None = None
+    power_w: float | None = Field(default=None, allow_inf_nan=False)
 
 
 class OverridePayload(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     mode: str = Field(..., description="AUTO | LADEN | NEUTRAAL | ONTLADEN")
     duration_minutes: int = Field(default=60, ge=1, le=1440)
     charge_power_w: int | None = Field(default=None, ge=0, le=2500)
     target_soc_pct: int | None = Field(default=None, ge=10, le=100)
+    force: bool = False
+
+    @field_validator("mode")
+    @classmethod
+    def _validate_mode(cls, val: str) -> str:
+        norm = val.strip().upper()
+        if norm not in _ALLOWED_OVERRIDE_MODES:
+            raise ValueError(
+                f"Unsupported override mode {val!r}; allowed: AUTO, LADEN, NEUTRAAL, ONTLADEN"
+            )
+        return norm
+
+
+def _sanitize_json_value(obj: Any) -> Any:
+    """Replace non-finite floats (NaN/Inf) and exceptions so 422 JSON serialization never crashes."""
+    if isinstance(obj, float):
+        return str(obj) if not math.isfinite(obj) else obj
+    if isinstance(obj, BaseException):
+        return str(obj)
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_value(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_value(v) for v in obj]
+    return obj
 
 
 def create_app(
@@ -46,9 +78,12 @@ def create_app(
 
     app = FastAPI(title="VenusPilot", version="0.1.0", lifespan=lifespan)
 
+    @app.exception_handler(RequestValidationError)
+    async def _validation_exception_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        return JSONResponse(status_code=422, content={"detail": _sanitize_json_value(exc.errors())})
+
     async def verify_secret(
         x_api_key: str | None = Header(default=None),
-        token: str | None = Query(default=None),
     ) -> None:
         secret = engine.settings.api.webhook_secret
         if not secret:
@@ -58,9 +93,8 @@ def create_app(
                     detail="WEBHOOK_SECRET must be configured in live mode (DRY_RUN=false)",
                 )
             return
-        supplied = x_api_key or token
-        if supplied != secret:
-            raise HTTPException(status_code=401, detail="Invalid or missing webhook secret")
+        if not x_api_key or not hmac.compare_digest(x_api_key, secret):
+            raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header")
 
     @app.get("/health")
     async def health() -> JSONResponse:
@@ -100,7 +134,10 @@ def create_app(
                 duration_minutes=payload.duration_minutes,
                 charge_power_w=payload.charge_power_w,
                 target_soc_pct=payload.target_soc_pct,
+                force=payload.force,
             )
+        except OverrideConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
@@ -313,11 +314,34 @@ class Storage:
             return default
         return str(row["value_text"])
 
-    def save_load_profile(self, profile: dict[str, float], *, now_utc: datetime | None = None) -> None:
-        self.set_state("load_profile_w", value_text=json.dumps(profile), now_utc=now_utc)
+    def save_load_profile(
+        self,
+        profile: dict[str, float],
+        *,
+        calibrated_blocks: list[str] | None = None,
+        now_utc: datetime | None = None,
+    ) -> None:
+        items: list[tuple[str, float | None, str | None]] = [
+            ("load_profile_w", None, json.dumps(profile)),
+        ]
+        if calibrated_blocks is not None:
+            items.append(("load_profile_calibrated_blocks", None, json.dumps(sorted(set(calibrated_blocks)))))
+        self.set_states_atomic(items, now_utc=now_utc)
+
+    def load_calibrated_block_names(self) -> set[str]:
+        raw = self.get_state_text("load_profile_calibrated_blocks")
+        if not raw:
+            return set()
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return {str(x) for x in parsed}
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+        return set()
 
     def load_load_profile(self, cfg: CalibrationConfig) -> dict[str, float]:
-        """Load persisted 5-block load profile JSON, filling any missing blocks from config defaults."""
+        """Load persisted 5-block load profile JSON, clamped to current config `[min_w, max_w]`."""
         profile = cfg.default_load_profile()
         raw = self.get_state_text("load_profile_w")
         if raw:
@@ -326,18 +350,32 @@ class Storage:
                 if isinstance(parsed, dict):
                     for blk in cfg.load_profile_blocks:
                         if blk.name in parsed and parsed[blk.name] is not None:
-                            profile[blk.name] = float(parsed[blk.name])
+                            val = float(parsed[blk.name])
+                            if math.isfinite(val):
+                                profile[blk.name] = round(max(blk.min_w, min(blk.max_w, val)), 1)
             except (json.JSONDecodeError, TypeError, ValueError):
                 logger.warning("Corrupt load_profile_w JSON in calibration_state; using defaults")
         return profile
 
     def load_calibration(self, cfg: CalibrationConfig) -> CalibrationSnapshot:
         profile = self.load_load_profile(cfg)
-        night_name = cfg.night_block.name
-        base_load_w = self.get_state_num("base_load_w", profile[night_name])
-        if self.get_state_row("load_profile_w") is None and self.get_state_row("base_load_w") is not None:
+        night_blk = cfg.night_block
+        night_name = night_blk.name
+        has_profile_json = self.get_state_row("load_profile_w") is not None
+        legacy_base_row = self.get_state_row("base_load_w")
+
+        if has_profile_json:
+            # Always keep `base_load_w` synchronized with the configured night/first block
+            # (prevents desync when user renames `nacht` -> `slaap` or tightens min_w/max_w!)
+            base_load_w = profile[night_name]
+        elif legacy_base_row is not None and legacy_base_row["value_num"] is not None:
             # Backwards compatibility if only legacy `base_load_w` was seeded
+            raw_legacy = float(legacy_base_row["value_num"])
+            base_load_w = round(max(night_blk.min_w, min(night_blk.max_w, raw_legacy)), 1)
             profile[night_name] = base_load_w
+        else:
+            base_load_w = profile[night_name]
+
         anchor_soc_row = self.get_state_row("rte_anchor_soc")
         anchor_chg_row = self.get_state_row("rte_anchor_chg_kwh")
         anchor_dis_row = self.get_state_row("rte_anchor_dis_kwh")
@@ -358,6 +396,31 @@ class Storage:
             if anchor_dis_row and anchor_dis_row["value_num"] is not None
             else None,
         )
+
+    def save_last_full_day_prices(
+        self,
+        buy_prices: list[float],
+        *,
+        now_utc: datetime | None = None,
+    ) -> None:
+        """Persist the latest full calendar day's buy prices (>=92q) for drift-free `v_end` fallback."""
+        clean = [round(float(p), 5) for p in buy_prices if math.isfinite(float(p))]
+        if len(clean) >= 92:
+            self.set_state("last_full_day_buy_prices", value_text=json.dumps(clean), now_utc=now_utc)
+
+    def load_last_full_day_prices(self) -> list[float] | None:
+        raw = self.get_state_text("last_full_day_buy_prices")
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                vals = [float(x) for x in parsed if math.isfinite(float(x))]
+                if len(vals) >= 92:
+                    return vals
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+        return None
 
     def save_last_plan(self, plan_dict: dict[str, Any], *, now_utc: datetime | None = None) -> None:
         self.set_state("last_plan_json", value_text=json.dumps(plan_dict), now_utc=now_utc)

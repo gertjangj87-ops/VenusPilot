@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -109,11 +110,24 @@ def parse_energyzero_public_response(
         )
 
     raw_slots: list[tuple[datetime, datetime, float]] = []
+    skipped = 0
     for item in base_entries:
-        start_utc = _parse_iso_utc(item["start"])
-        end_utc = _parse_iso_utc(item["end"])
-        spot = float(item["price"]["value"])
+        try:
+            start_utc = _parse_iso_utc(item["start"])
+            end_utc = _parse_iso_utc(item["end"])
+            spot = float(item["price"]["value"])
+        except (KeyError, TypeError, ValueError):
+            skipped += 1
+            continue
+        if not math.isfinite(spot):
+            skipped += 1
+            continue
         raw_slots.append((start_utc, end_utc, spot))
+
+    if skipped > 0:
+        logger.warning("Skipped %d corrupt/non-finite EnergyZero public price entries", skipped)
+    if not raw_slots:
+        raise ValueError("EnergyZero public payload contained zero valid finite price entries")
 
     return _expand_to_quarters(raw_slots, tariff)
 
@@ -128,11 +142,24 @@ def parse_energyzero_legacy_response(
         raise ValueError("EnergyZero legacy payload missing 'Prices'")
 
     raw_slots: list[tuple[datetime, datetime, float]] = []
+    skipped = 0
     for item in entries:
-        start_utc = _parse_iso_utc(item["readingDate"])
-        end_utc = start_utc + timedelta(hours=1)
-        spot = float(item["price"])
+        try:
+            start_utc = _parse_iso_utc(item["readingDate"])
+            end_utc = start_utc + timedelta(hours=1)
+            spot = float(item["price"])
+        except (KeyError, TypeError, ValueError):
+            skipped += 1
+            continue
+        if not math.isfinite(spot):
+            skipped += 1
+            continue
         raw_slots.append((start_utc, end_utc, spot))
+
+    if skipped > 0:
+        logger.warning("Skipped %d corrupt/non-finite EnergyZero legacy price entries", skipped)
+    if not raw_slots:
+        raise ValueError("EnergyZero legacy payload contained zero valid finite price entries")
 
     return _expand_to_quarters(raw_slots, tariff)
 
@@ -286,8 +313,22 @@ async def fetch_pv_forecast(
             times = data.get("time", [])
             gti_vals = data.get("global_tilted_irradiance", [])
             for raw_t, raw_gti in zip(times, gti_vals):
-                dt = _align_open_meteo_quarter_start(_parse_iso_utc(raw_t))
-                gti = max(0.0, float(raw_gti)) if raw_gti is not None else 0.0
+                try:
+                    dt = _align_open_meteo_quarter_start(_parse_iso_utc(raw_t))
+                except (TypeError, ValueError):
+                    continue
+                if raw_gti is None:
+                    gti = 0.0
+                else:
+                    try:
+                        parsed_gti = float(raw_gti)
+                    except (TypeError, ValueError):
+                        parsed_gti = 0.0
+                    if not math.isfinite(parsed_gti):
+                        logger.warning("Ignoring non-finite Open-Meteo GTI=%r at %s", raw_gti, raw_t)
+                        gti = 0.0
+                    else:
+                        gti = max(0.0, parsed_gti)
                 # GTI is W/m^2, STC is 1000 W/m^2 -> raw_w = (gti / 1000) * (kwp * 1000)
                 totals[dt] += gti * plane.kwp
 
@@ -300,9 +341,28 @@ async def fetch_pv_forecast(
             await http.aclose()
 
 
+def _parse_insights_timestamp(t_raw: Any) -> datetime:
+    """Parse Homey Insights timestamp (ISO-8601 string OR integer/float epoch ms or s)."""
+    if isinstance(t_raw, (int, float)) and not isinstance(t_raw, bool):
+        if not math.isfinite(float(t_raw)):
+            raise ValueError(f"Non-finite epoch timestamp: {t_raw!r}")
+        ts_val = float(t_raw)
+        if ts_val > 1e11:  # Epoch milliseconds (e.g. 1700000000000)
+            ts_val /= 1000.0
+        return datetime.fromtimestamp(ts_val, tz=timezone.utc)
+    text = str(t_raw).strip()
+    if text.isdigit():
+        ts_val = float(text)
+        if ts_val > 1e11:
+            ts_val /= 1000.0
+        return datetime.fromtimestamp(ts_val, tz=timezone.utc)
+    return _parse_iso_utc(text)
+
+
 def _expand_insights_to_quarters(entries: list[dict[str, Any]]) -> list[tuple[datetime, float]]:
     """Convert Homey Insights `{t, v}` points into 15-min `(slot_start_utc, avg_w)` tuples.
 
+    Supports both ISO-8601 strings and epoch-millisecond integers for `t`.
     If Homey returns 1-hour resolution (typical for `last7Days`), each hour point is
     expanded into its 4 constituent 15-minute slots. If sub-15-min points exist,
     they are averaged per 15-minute bucket.
@@ -314,8 +374,12 @@ def _expand_insights_to_quarters(entries: list[dict[str, Any]]) -> list[tuple[da
         if t_raw is None or v_raw is None:
             continue
         try:
-            parsed.append((_parse_iso_utc(str(t_raw)), float(v_raw)))
-        except (TypeError, ValueError):
+            dt = _parse_insights_timestamp(t_raw)
+            val = float(v_raw)
+            if not math.isfinite(val):
+                continue
+            parsed.append((dt, val))
+        except (TypeError, ValueError, OSError, OverflowError):
             continue
 
     if not parsed:
@@ -373,7 +437,18 @@ async def fetch_homey_insights_7d(
         resp = await http.get(url, headers=headers, params={"resolution": "last7Days"})
         resp.raise_for_status()
         body = resp.json()
-        values = body.get("values", []) if isinstance(body, dict) else []
+        if isinstance(body, dict):
+            unit = body.get("unit") if body.get("unit") is not None else body.get("units")
+            if isinstance(unit, str) and unit.strip() and unit.strip().lower() not in {"w", "watt", "watts"}:
+                logger.warning(
+                    "Homey Insights log %s/%s reported unexpected unit=%r (expected 'W') — verify capability ID!",
+                    uri,
+                    log_id,
+                    unit,
+                )
+            values = body.get("values", [])
+        else:
+            values = []
         return _expand_insights_to_quarters(values)
     finally:
         if owns_client:

@@ -1,26 +1,17 @@
 # syntax=docker/dockerfile:1
-FROM python:3.12-slim AS builder
-
-WORKDIR /build
-RUN pip install --no-cache-dir --upgrade pip build wheel
-
-COPY pyproject.toml README.md requirements.lock ./
-COPY src ./src
-
-RUN pip wheel --no-cache-dir --wheel-dir /wheels -r requirements.lock \
-    && pip wheel --no-cache-dir --no-deps --wheel-dir /wheels .
-
-# ---- Runtime stage ----
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app/src \
     TZ=Europe/Amsterdam
 
 WORKDIR /app
 
-COPY --from=builder /wheels /wheels
-RUN pip install --no-cache-dir /wheels/*.whl && rm -rf /wheels
+COPY requirements.lock ./
+RUN pip install --no-cache-dir --require-hashes --no-deps -r requirements.lock
+
+COPY src ./src
 
 RUN useradd --create-home --shell /bin/bash venuspilot \
     && mkdir -p /data /app/config \

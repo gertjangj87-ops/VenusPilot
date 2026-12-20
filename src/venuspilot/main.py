@@ -24,6 +24,7 @@ def run() -> None:
         host=settings.api.host,
         port=settings.api.port,
         log_level=settings.log_level.lower(),
+        access_log=False,
     )
 
 
