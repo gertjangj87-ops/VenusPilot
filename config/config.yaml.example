@@ -32,7 +32,9 @@ battery:
   # Aparte vermogenslimieten voor laden en ontladen (in Watts, stappen van 50 W)
   max_charge_w: 800
   max_discharge_w: 800
-  # Batterij-afschrijving per ONTLADEN kWh (€/kWh)
+  # Batterij-afschrijving per ONTLADEN kWh (€/kWh).
+  # Default 0.06 is conservatief; bij ~200-260 cycli/jaar speelt LFP-kalenderveroudering mee en
+  # kun je na Shadow Mode (via `cli.py regret --deg 0.03`) overwegen dit naar 0.02-0.04 te verlagen.
   degradation_eur_per_kwh: 0.06
   power_step_w: 50
 
@@ -40,6 +42,7 @@ battery:
 #   Inkoop (all-in) = (1 + vat_rate) * epex_bare + buy_markup_eur_kwh + energy_tax_eur_kwh
 #                   = 1.21 * epex_bare + 0.1265
 #   Teruglevering   = epex_bare + sell_bonus_eur_kwh  (zonder btw, zonder EB, ook negatief!)
+# Check begin januari 2027 je definitieve tarievenbrief voor actuele EB en inkoopvergoeding.
 tariff:
   vat_rate: 0.21
   buy_markup_eur_kwh: 0.0200    # Inkoopvergoeding (incl. btw)
@@ -205,3 +208,5 @@ api:
 storage:
   db_path: "/data/venuspilot.db"
   retention_days: 90
+  backup_dir: ""                # Leeg = automatisch `<db_dir>/backups` (/data/backups)
+  backup_retention_days: 7      # Aantal bewaarde dagelijkse SQLite-backups (03:20 lokaal)

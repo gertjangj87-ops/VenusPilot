@@ -142,6 +142,13 @@ Met het CLI-rapport zie je direct per dag de bruto en netto besparing (na `€ 0
 docker compose run --rm venuspilot python -m venuspilot.cli report --days 7
 ```
 
+Na enkele dagen Shadow Mode of live draaien kun je met een offline *regret*-analyse op je echte `telemetry_15m`-data direct zien hoeveel euro VenusPilot overlaat ten opzichte van een theoretisch *perfect-foresight* LP-orakel (en optioneel testen wat een lagere afschrijvingsdrempel zoals `--deg 0.03` doet):
+
+```bash
+docker compose run --rm venuspilot python -m venuspilot.cli regret --days 14
+docker compose run --rm venuspilot python -m venuspilot.cli regret --days 14 --deg 0.03
+```
+
 Dagelijkse backups komen automatisch om `03:20` in `/data/backups/venuspilot-YYYY-MM-DD.db` (laatste 7 dagen bewaard).
 
 ## Lokaal ontwikkelen en testen

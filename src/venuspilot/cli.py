@@ -1,4 +1,4 @@
-"""CLI diagnostics for VenusPilot (`probe-modbus` & `plan-once`)."""
+"""CLI diagnostics for VenusPilot (`probe-modbus`, `probe-homey`, `plan-once`, `report`, `regret`)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import logging
 from datetime import datetime, timezone
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -30,6 +31,8 @@ from venuspilot.modbus import (
 )
 from venuspilot.models import CalibrationSnapshot
 from venuspilot.planner import build_plan
+from venuspilot.regret import render_regret_report, run_regret_analysis
+from venuspilot.scheduler import floor_quarter
 from venuspilot.storage import Storage
 
 
@@ -84,6 +87,7 @@ async def _cmd_probe_modbus(
             try:
                 async with driver._lock:
                     await driver._ensure_connected()
+                    await driver._write_reg(REG_FORCE_MODE, FORCE_MODE_STOP)
                     await driver._write_reg(REG_RS485_CONTROL, RS485_DISABLE)
                     await driver._write_reg(REG_USER_WORK_MODE, WORK_MODE_SELF_CONSUMPTION)
                     await driver._write_reg(REG_MAX_DISCHARGE_W, 0)
@@ -138,6 +142,7 @@ async def _cmd_probe_modbus(
                     print("  Test B: 42020 -> 42011 -> 42010=1 -> 42000=0x55AA ...")
                     async with driver._lock:
                         await driver._ensure_connected()
+                        await driver._write_reg(REG_FORCE_MODE, FORCE_MODE_STOP)
                         await driver._write_reg(REG_RS485_CONTROL, RS485_DISABLE)
                         await driver._write_reg(REG_FORCE_CHARGE_W, 100)
                         await driver._write_reg(REG_TARGET_SOC, safe_target_soc)
@@ -174,9 +179,14 @@ async def _cmd_plan_once(*, config_path: str | None, soc_pct: float, ev: bool) -
     tz = ZoneInfo(settings.location.timezone)
     now_utc = datetime.now(timezone.utc)
 
-    prices, tomorrow_ok = await fetch_epex_prices(
-        settings.tariff, now_utc=now_utc, tz_name=settings.location.timezone
+    all_prices, tomorrow_ok = await fetch_epex_prices(
+        settings.tariff,
+        now_utc=now_utc,
+        tz_name=settings.location.timezone,
+        include_past_today=True,
     )
+    current_q = floor_quarter(now_utc)
+    active_prices = [s for s in all_prices if s.start_utc >= current_q]
     pv = await fetch_pv_forecast(settings.location, settings.pv_planes)
     cal = CalibrationSnapshot(
         base_load_w=settings.calibration.night_block.default_w,
@@ -185,7 +195,7 @@ async def _cmd_plan_once(*, config_path: str | None, soc_pct: float, ev: bool) -
         load_profile_w=settings.calibration.default_load_profile(),
     )
     plan = build_plan(
-        price_slots=prices,
+        price_slots=active_prices,
         pv_forecast=pv,
         current_soc_pct=soc_pct,
         calibration=cal,
@@ -193,6 +203,7 @@ async def _cmd_plan_once(*, config_path: str | None, soc_pct: float, ev: bool) -
         planner_cfg=settings.planner,
         calibration_cfg=settings.calibration,
         tariff_cfg=settings.tariff,
+        day_reference_slots=all_prices,
         ev_charging=ev,
         tomorrow_available=tomorrow_ok,
         tz_name=settings.location.timezone,
@@ -234,7 +245,7 @@ async def _cmd_probe_homey(*, config_path: str | None) -> int:
     async with httpx.AsyncClient(timeout=10.0) as client:
         # 1. Read-only check on Bearer token + AVD device capabilities
         if h.avd_device_id:
-            url = f"{base}/api/manager/devices/device/{h.avd_device_id}"
+            url = f"{base}/api/manager/devices/device/{quote(h.avd_device_id, safe='')}"
             try:
                 resp = await client.get(url, headers=headers)
                 resp.raise_for_status()
@@ -387,6 +398,22 @@ def _cmd_report(*, config_path: str | None, days: int) -> int:
         storage.close()
 
 
+def _cmd_regret(*, config_path: str | None, days: int, deg: float | None) -> int:
+    settings = load_settings(config_path)
+    storage = Storage(settings.storage.db_path)
+    try:
+        report = run_regret_analysis(
+            storage,
+            settings,
+            days=days,
+            degradation_override=deg,
+        )
+        print(render_regret_report(report, days=days))
+        return 0
+    finally:
+        storage.close()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="venuspilot-cli", description="VenusPilot diagnostics CLI")
     parser.add_argument("--config", default=None, help="Pad naar config.yaml")
@@ -419,6 +446,18 @@ def main() -> None:
     )
     p_report.add_argument("--days", type=int, default=7, help="Aantal recente dagen (default: 7)")
 
+    p_regret = sub.add_parser(
+        "regret",
+        help="Offline regret-analyse op telemetry_15m vs. domme zelfconsumptie en perfect-foresight LP-orakel",
+    )
+    p_regret.add_argument("--days", type=int, default=14, help="Aantal afgeronde dagen (default: 14)")
+    p_regret.add_argument(
+        "--deg",
+        type=float,
+        default=None,
+        help="Optionele override voor afschrijving (€/kWh ontladen, bijv. 0.03 voor gevoeligheidscheck)",
+    )
+
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
 
@@ -439,6 +478,9 @@ def main() -> None:
         raise SystemExit(rc)
     if args.command == "report":
         rc = _cmd_report(config_path=args.config, days=max(1, args.days))
+        raise SystemExit(rc)
+    if args.command == "regret":
+        rc = _cmd_regret(config_path=args.config, days=max(1, args.days), deg=args.deg)
         raise SystemExit(rc)
 
 

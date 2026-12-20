@@ -1,0 +1,165 @@
+"""Unit tests for offline regret analysis (`src/venuspilot/regret.py`)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from venuspilot.config import Settings
+from venuspilot.models import BatteryMode
+from venuspilot.regret import render_regret_report, run_regret_analysis
+from venuspilot.storage import Storage
+
+
+def _seed_day_telemetry(
+    storage: Storage,
+    *,
+    day_local: datetime,
+    settings: Settings,
+    with_live_battery: bool = False,
+) -> None:
+    """Insert 96 realistic winter-spread quarters (cheap night, expensive evening, daytime PV)."""
+    tariff = settings.tariff
+    soc = 20.0
+    for q in range(96):
+        dt_local = day_local + timedelta(minutes=15 * q)
+        dt_utc = dt_local.astimezone(timezone.utc)
+        hr = dt_local.hour
+
+        if 1 <= hr < 5:
+            spot = 0.04
+            planned = BatteryMode.LADEN
+        elif 17 <= hr < 21:
+            spot = 0.35
+            planned = BatteryMode.ONTLADEN
+        else:
+            spot = 0.16
+            planned = BatteryMode.NEUTRAAL
+
+        pv_raw = 800.0 if 10 <= hr < 15 else 0.0
+        pv_actual = 720.0 if 10 <= hr < 15 else 0.0  # true_pv_factor = 0.90 vs default 0.85
+        house_w = 700.0 if 17 <= hr < 21 else 400.0
+
+        batt_w = 0.0
+        soc_start = soc
+        if with_live_battery:
+            if planned == BatteryMode.LADEN and soc < 95.0:
+                batt_w = 800.0
+                soc = min(100.0, soc + 3.0)
+            elif planned == BatteryMode.ONTLADEN and soc > 14.0:
+                batt_w = -min(house_w, 800.0)
+                soc = max(12.0, soc - 3.0)
+        grid_w = house_w - pv_actual + batt_w
+
+        storage.upsert_telemetry_15m(
+            dt_utc,
+            grid_avg_w=grid_w,
+            pv_actual_w=pv_actual,
+            pv_forecast_raw_w=pv_raw,
+            batt_ac_avg_w=batt_w,
+            soc_start_pct=soc_start,
+            soc_end_pct=soc,
+            ev_charging=(hr == 22),
+            price_buy_eur=tariff.buy_price(spot),
+            price_sell_eur=tariff.sell_price(spot),
+            planned_mode=planned.value,
+            actual_mode=f"SHADOW:{planned.value}" if not with_live_battery else planned.value,
+        )
+
+
+def test_regret_empty_db_returns_none_and_renders_hint() -> None:
+    st = Storage(":memory:")
+    try:
+        settings = Settings()
+        rep = run_regret_analysis(
+            st, settings, days=7, now_utc=datetime(2027, 1, 15, 12, 0, tzinfo=timezone.utc)
+        )
+        assert rep is None
+        text = render_regret_report(rep, days=7)
+        assert "Onvoldoende complete dagen" in text
+    finally:
+        st.close()
+
+
+def test_regret_shadow_mode_compares_dumb_planned_and_oracle_and_skips_partial_day() -> None:
+    tz = ZoneInfo("Europe/Amsterdam")
+    st = Storage(":memory:")
+    settings = Settings()
+    try:
+        # 2 full days + 1 partial outage day (only 10 quarters -> MUST be skipped!)
+        _seed_day_telemetry(st, day_local=datetime(2027, 1, 11, 0, 0, tzinfo=tz), settings=settings)
+        _seed_day_telemetry(st, day_local=datetime(2027, 1, 12, 0, 0, tzinfo=tz), settings=settings)
+        for q in range(10):
+            dt_utc = (datetime(2027, 1, 13, 0, 0, tzinfo=tz) + timedelta(minutes=15 * q)).astimezone(
+                timezone.utc
+            )
+            st.upsert_telemetry_15m(
+                dt_utc,
+                grid_avg_w=400.0,
+                pv_actual_w=0.0,
+                pv_forecast_raw_w=0.0,
+                price_buy_eur=0.25,
+                price_sell_eur=0.10,
+                planned_mode="NEUTRAAL",
+            )
+
+        now_utc = datetime(2027, 1, 14, 10, 0, tzinfo=tz).astimezone(timezone.utc)
+        rep = run_regret_analysis(st, settings, days=7, now_utc=now_utc)
+        assert rep is not None
+        assert rep.days_analyzed == 2
+        assert rep.days_skipped == 1
+        assert rep.quarters_analyzed == 192
+        assert rep.live_actual is None  # Shadow mode: batt_ac_avg_w == 0 everywhere
+
+        # Oracle >= VenusPilot planned > Dumb self-consumption on winter arbitrage days
+        assert rep.oracle.net_savings_eur >= rep.planned.net_savings_eur - 0.02
+        assert rep.planned.net_savings_eur > rep.dumb.net_savings_eur
+        assert rep.regret_planned_net_eur >= -0.02
+
+        # PV bias diagnostic: actual 720 W vs predicted 800 * 0.85 = 680 W -> bias +40 W, MAE 40 W
+        assert rep.pv_mae_w == pytest.approx(40.0, abs=0.5)
+        assert rep.pv_bias_w == pytest.approx(40.0, abs=0.5)
+        assert rep.block_load_actual_w["avondpiek"] == pytest.approx(700.0, abs=1.0)
+        assert rep.block_load_actual_w["nacht"] == pytest.approx(400.0, abs=1.0)
+
+        # Lower degradation override (0.03 vs 0.06) increases oracle net savings cleanly
+        rep_low_deg = run_regret_analysis(
+            st, settings, days=7, degradation_override=0.03, now_utc=now_utc
+        )
+        assert rep_low_deg is not None
+        assert rep_low_deg.oracle.net_savings_eur > rep.oracle.net_savings_eur
+
+        rendered = render_regret_report(rep, days=7)
+        assert "1. Alleen AstraMeter" in rendered
+        assert "2. VenusPilot (geplande standen)" in rendered
+        assert "4. Perfect-foresight LP-orakel" in rendered
+        assert "3. VenusPilot (live gemeten)" not in rendered
+    finally:
+        st.close()
+
+
+def test_regret_live_mode_includes_actual_metered_battery_row() -> None:
+    tz = ZoneInfo("Europe/Amsterdam")
+    st = Storage(":memory:")
+    settings = Settings()
+    try:
+        _seed_day_telemetry(
+            st,
+            day_local=datetime(2027, 1, 12, 0, 0, tzinfo=tz),
+            settings=settings,
+            with_live_battery=True,
+        )
+        now_utc = datetime(2027, 1, 13, 10, 0, tzinfo=tz).astimezone(timezone.utc)
+        rep = run_regret_analysis(st, settings, days=7, now_utc=now_utc)
+        assert rep is not None
+        assert rep.live_actual is not None
+        assert rep.live_actual.charged_kwh > 0.0
+        assert rep.live_actual.discharged_kwh > 0.0
+        assert rep.regret_live_net_eur is not None
+        rendered = render_regret_report(rep, days=7)
+        assert "3. VenusPilot (live gemeten)" in rendered
+        assert "Live gemeten regret" in rendered
+    finally:
+        st.close()

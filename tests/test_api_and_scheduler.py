@@ -166,17 +166,39 @@ async def test_homey_local_api_pushes_7_avd_fields_and_dedupes_alerts() -> None:
         assert put_route.call_count == 7
         assert put_route.calls[0].request.headers["Authorization"] == "Bearer homey-bearer-token"
 
-        t0 = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
-        assert await client.send_alert("modbus_outage", "Down", now_utc=t0) is True
+        assert await client.send_alert("modbus_outage", "Down", now_mono=1000.0) is True
         # Second alert within cooldown is suppressed
-        assert await client.send_alert("modbus_outage", "Still down", now_utc=t0 + timedelta(minutes=5)) is False
+        assert await client.send_alert("modbus_outage", "Still down", now_mono=1300.0) is False
         # Recovery bypasses cooldown
-        assert await client.send_alert("modbus_outage", "Back up", bypass_cooldown=True, now_utc=t0 + timedelta(minutes=6)) is True
+        assert await client.send_alert("modbus_outage", "Back up", bypass_cooldown=True, now_mono=1360.0) is True
         assert alert_route.call_count == 2
         # Homey Pro 2023+ /webhook sends event+tag query params without requiring Authorization header
         assert "Authorization" not in alert_route.calls[0].request.headers
         assert alert_route.calls[0].request.url.params["event"] == "venuspilot_alert"
         assert alert_route.calls[0].request.url.params["tag"] == "Down"
+
+    # Verify AVD device_id and capability IDs with special chars are properly URL-encoded
+    cfg_enc = HomeyConfig(
+        base_url="http://192.168.1.10",
+        api_key="tok",
+        avd_device_id="avd/dev#1",
+    )
+    with respx.mock(assert_all_called=True) as mock_enc:
+        enc_route = mock_enc.put(
+            url__regex=r"http://192\.168\.1\.10/api/manager/devices/device/avd%2Fdev%231/capability/.*"
+        ).mock(return_value=httpx.Response(200, json={"ok": True}))
+        enc_client = HomeyClient(cfg_enc)
+        ok_enc = await enc_client.push_avd_state(
+            soc_pct=50.0,
+            power_w=0,
+            mode_label="NEUTRAAL",
+            base_load_w=400.0,
+            pv_factor=0.85,
+            rte_pct=80.0,
+            savings_today_eur=0.0,
+        )
+        assert ok_enc is True
+        assert enc_route.call_count == 7
 
 
 @pytest.mark.asyncio

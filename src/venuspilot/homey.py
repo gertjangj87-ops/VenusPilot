@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -76,14 +77,14 @@ class HomeyClient:
         ]
 
         base = self.cfg.base_url.rstrip("/")
-        dev_id = self.cfg.avd_device_id
+        dev_id = quote(self.cfg.avd_device_id, safe="")
         http, owns = await self._get_http()
         all_ok = True
         try:
             for cap_id, value in updates:
                 if not cap_id:
                     continue
-                url = f"{base}/api/manager/devices/device/{dev_id}/capability/{cap_id}"
+                url = f"{base}/api/manager/devices/device/{dev_id}/capability/{quote(cap_id, safe='')}"
                 try:
                     resp = await http.put(url, headers=self._headers(), json={"value": value})
                     resp.raise_for_status()
@@ -102,7 +103,7 @@ class HomeyClient:
         message: str,
         *,
         bypass_cooldown: bool = False,
-        now_utc: datetime | None = None,
+        now_utc: datetime | None = None,  # noqa: ARG002 - kept for backwards signature compatibility
         now_mono: float | None = None,
     ) -> bool:
         """Send an alert to Homey Logic Webhook (Homey Pro 2023+ / Self-Hosted) with monotonic cooldown.
@@ -121,13 +122,8 @@ class HomeyClient:
             logger.warning("Alert [%s] (Homey API key missing for legacy path): %s", alert_key, message)
             return False
 
-        # Use monotonic clock in live runtime (immune to NTP jumps); fall back to injected `now_utc` timestamp in tests
-        if now_mono is not None:
-            ts_mono = now_mono
-        elif now_utc is not None:
-            ts_mono = now_utc.astimezone(timezone.utc).timestamp()
-        else:
-            ts_mono = time.monotonic()
+        # Strictly monotonic clock (no epoch-mixing fallback)
+        ts_mono = now_mono if now_mono is not None else time.monotonic()
 
         last_sent = self._last_alert_mono.get(alert_key)
         if not bypass_cooldown and last_sent is not None:

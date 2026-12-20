@@ -1,0 +1,539 @@
+"""Offline regret analysis on real SQLite `telemetry_15m` data.
+
+Compares what VenusPilot achieved (both simulated planned modes — useful already in
+Shadow Mode — and actual metered `batt_ac_avg_w` when running live) against:
+  1. Dumb 24/7 self-consumption (AstraMeter only, always ONTLADEN)
+  2. Perfect-foresight LP oracle (`_solve_lp` with exact actual house load, actual PV,
+     and actual EPEX prices over the full period, respecting EV-PAUZE discharge blocks)
+
+Read-only diagnostic tool with zero impact on the 24/7 live controller.
+"""
+
+from __future__ import annotations
+
+import math
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import numpy as np
+
+from venuspilot.calibration import _finite_float
+from venuspilot.config import BatteryConfig, CalibrationConfig, Settings
+from venuspilot.models import BatteryMode
+from venuspilot.planner import _solve_lp
+from venuspilot.storage import Storage, _parse_iso
+
+_QUARTER_HOURS = 0.25
+
+
+@dataclass
+class _QuarterPoint:
+    slot_start_utc: datetime
+    local_day: str
+    local_hour: int
+    buy_eur: float
+    sell_eur: float
+    house_load_w: float
+    pv_actual_w: float
+    pv_forecast_raw_w: float | None
+    batt_ac_actual_w: float | None
+    soc_start_pct: float | None
+    soc_end_pct: float | None
+    ev_charging: bool
+    planned_mode: BatteryMode
+
+
+@dataclass
+class StrategyTotals:
+    gross_savings_eur: float
+    net_savings_eur: float
+    charged_kwh: float
+    discharged_kwh: float
+    end_soc_pct: float
+
+
+@dataclass
+class RegretReport:
+    days_requested: int
+    days_analyzed: int
+    days_skipped: int
+    quarters_analyzed: int
+    degradation_eur_per_kwh: float
+    rte_used: float
+    start_soc_pct: float
+    terminal_value_eur_kwh: float
+    dumb: StrategyTotals
+    planned: StrategyTotals
+    oracle: StrategyTotals
+    live_actual: StrategyTotals | None
+    regret_planned_net_eur: float
+    regret_live_net_eur: float | None
+    oracle_capture_pct: float | None
+    pv_mae_w: float | None
+    pv_bias_w: float | None
+    block_load_actual_w: dict[str, float] = field(default_factory=dict)
+    block_load_profile_w: dict[str, float] = field(default_factory=dict)
+
+
+def _parse_mode(raw: str | None) -> BatteryMode:
+    if not raw:
+        return BatteryMode.ONTLADEN
+    cleaned = raw.removeprefix("SHADOW:").strip().upper()
+    try:
+        return BatteryMode(cleaned)
+    except ValueError:
+        return BatteryMode.ONTLADEN
+
+
+def _extract_quarter_points(
+    rows: list[dict[str, Any]],
+    *,
+    tz: ZoneInfo,
+) -> tuple[list[_QuarterPoint], int, int]:
+    """Reconstruct valid actual house load & PV per quarter grouped by local day.
+
+    Keeps local days with >= 72 valid quarters (~75% coverage) so partial/outage days
+    do not skew the regret comparison.
+    """
+    by_day: dict[str, list[_QuarterPoint]] = defaultdict(list)
+
+    for row in rows:
+        ts_str = row.get("slot_start")
+        dt_utc = _parse_iso(ts_str) if isinstance(ts_str, str) else None
+        if dt_utc is None:
+            continue
+        buy = _finite_float(row.get("price_buy_eur"))
+        sell = _finite_float(row.get("price_sell_eur"))
+        grid_w = _finite_float(row.get("grid_avg_w"))
+        if buy is None or sell is None or grid_w is None:
+            continue
+
+        dt_local = dt_utc.astimezone(tz)
+        local_day = dt_local.strftime("%Y-%m-%d")
+        local_hr = dt_local.hour
+
+        pv_raw = _finite_float(row.get("pv_forecast_raw_w"))
+        pv_act = _finite_float(row.get("pv_actual_w"))
+        if pv_act is None:
+            # Treat missing PV as 0 W at night (00:00-05:00 local or raw forecast < 20 W)
+            if (pv_raw is not None and pv_raw < 20.0) or (0 <= local_hr < 5):
+                pv_act_eff = 0.0
+            else:
+                # Daytime missing pv_actual -> skip quarter (cannot reconstruct true house load)
+                continue
+        else:
+            pv_act_eff = max(0.0, pv_act)
+
+        batt_w = _finite_float(row.get("batt_ac_avg_w"))
+        batt_eff = batt_w if batt_w is not None else 0.0
+        house_w = max(0.0, grid_w + pv_act_eff - batt_eff)
+
+        soc_start = _finite_float(row.get("soc_start_pct"))
+        soc_end = _finite_float(row.get("soc_end_pct"))
+        planned_raw = row.get("planned_mode") or row.get("actual_mode")
+        mode = _parse_mode(planned_raw if isinstance(planned_raw, str) else None)
+
+        by_day[local_day].append(
+            _QuarterPoint(
+                slot_start_utc=dt_utc,
+                local_day=local_day,
+                local_hour=local_hr,
+                buy_eur=buy,
+                sell_eur=sell,
+                house_load_w=house_w,
+                pv_actual_w=pv_act_eff,
+                pv_forecast_raw_w=pv_raw,
+                batt_ac_actual_w=batt_w,
+                soc_start_pct=soc_start,
+                soc_end_pct=soc_end,
+                ev_charging=bool(row.get("ev_charging")),
+                planned_mode=mode,
+            )
+        )
+
+    valid_points: list[_QuarterPoint] = []
+    days_analyzed = 0
+    days_skipped = 0
+    for day in sorted(by_day.keys()):
+        pts = sorted(by_day[day], key=lambda p: p.slot_start_utc)
+        if len(pts) >= 72:
+            days_analyzed += 1
+            valid_points.extend(pts)
+        else:
+            days_skipped += 1
+
+    return valid_points, days_analyzed, days_skipped
+
+
+def _simulate_modes(
+    points: list[_QuarterPoint],
+    *,
+    modes: list[BatteryMode],
+    battery_cfg: BatteryConfig,
+    rte: float,
+    degradation: float,
+    start_soc_pct: float,
+    terminal_value: float,
+) -> StrategyTotals:
+    """Replay a sequence of BatteryMode commands on actual house load & PV."""
+    e_max = battery_cfg.usable_capacity_kwh
+    e_init = battery_cfg.soc_to_usable_kwh(start_soc_pct)
+    e = e_init
+    max_chg_kwh = (battery_cfg.max_charge_w / 1000.0) * _QUARTER_HOURS
+    max_dis_kwh = (battery_cfg.max_discharge_w / 1000.0) * _QUARTER_HOURS
+
+    gross_savings = 0.0
+    total_chg = 0.0
+    total_dis = 0.0
+
+    for pt, mode in zip(points, modes, strict=True):
+        load_kwh = (pt.house_load_w / 1000.0) * _QUARTER_HOURS
+        pv_kwh = (pt.pv_actual_w / 1000.0) * _QUARTER_HOURS
+        net_load = max(0.0, load_kwh - pv_kwh)
+        pv_surplus = max(0.0, pv_kwh - load_kwh)
+
+        c_grid = 0.0
+        c_pv = 0.0
+        dis = 0.0
+        room_ac_in = max(0.0, (e_max - e) / rte)
+
+        if mode == BatteryMode.LADEN:
+            total_in = min(max_chg_kwh, room_ac_in)
+            c_pv = min(pv_surplus, total_in)
+            c_grid = max(0.0, total_in - c_pv)
+        elif mode == BatteryMode.ONTLADEN:
+            if pv_surplus > 0.0:
+                c_pv = min(pv_surplus, max_chg_kwh, room_ac_in)
+            elif net_load > 0.0:
+                dis = min(net_load, max_dis_kwh, e)
+        else:
+            # NEUTRAAL or EV-PAUZE: blocks discharging, still absorbs PV surplus
+            if pv_surplus > 0.0:
+                c_pv = min(pv_surplus, max_chg_kwh, room_ac_in)
+
+        e = max(0.0, min(e_max, e + rte * (c_grid + c_pv) - dis))
+        total_chg += c_grid + c_pv
+        total_dis += dis
+        # Exact bill savings vs no battery (same convention as planner LP objective)
+        gross_savings += dis * pt.buy_eur - c_grid * pt.buy_eur - c_pv * pt.sell_eur
+
+    # Value change in stored energy at identical terminal value for fair comparison
+    gross_adj = gross_savings + (e - e_init) * terminal_value
+    net_adj = gross_adj - total_dis * degradation
+    return StrategyTotals(
+        gross_savings_eur=round(gross_adj, 2),
+        net_savings_eur=round(net_adj, 2),
+        charged_kwh=round(total_chg, 2),
+        discharged_kwh=round(total_dis, 2),
+        end_soc_pct=round(battery_cfg.usable_kwh_to_soc(e), 1),
+    )
+
+
+def _compute_live_actual_totals(
+    points: list[_QuarterPoint],
+    *,
+    battery_cfg: BatteryConfig,
+    degradation: float,
+    start_soc_pct: float,
+    terminal_value: float,
+) -> StrategyTotals | None:
+    """Compute actual realized savings directly from metered `batt_ac_avg_w` (live mode only)."""
+    if not points:
+        return None
+    active_samples = [p for p in points if p.batt_ac_actual_w is not None and abs(p.batt_ac_actual_w) >= 25.0]
+    if not active_samples:
+        return None
+
+    gross = 0.0
+    total_chg = 0.0
+    total_dis = 0.0
+    last_soc = start_soc_pct
+
+    for pt in points:
+        if pt.soc_end_pct is not None:
+            last_soc = pt.soc_end_pct
+        if pt.batt_ac_actual_w is None:
+            continue
+        batt_w = pt.batt_ac_actual_w
+        if batt_w < 0.0:
+            dis = abs(batt_w) * _QUARTER_HOURS / 1000.0
+            total_dis += dis
+            gross += dis * pt.buy_eur
+        elif batt_w > 0.0:
+            chg = batt_w * _QUARTER_HOURS / 1000.0
+            total_chg += chg
+            pv_surplus_kwh = max(0.0, (pt.pv_actual_w - pt.house_load_w) * _QUARTER_HOURS / 1000.0)
+            c_pv = min(chg, pv_surplus_kwh)
+            c_grid = max(0.0, chg - c_pv)
+            gross -= c_grid * pt.buy_eur + c_pv * pt.sell_eur
+
+    e_init = battery_cfg.soc_to_usable_kwh(start_soc_pct)
+    e_end = battery_cfg.soc_to_usable_kwh(last_soc)
+    gross_adj = gross + (e_end - e_init) * terminal_value
+    net_adj = gross_adj - total_dis * degradation
+    return StrategyTotals(
+        gross_savings_eur=round(gross_adj, 2),
+        net_savings_eur=round(net_adj, 2),
+        charged_kwh=round(total_chg, 2),
+        discharged_kwh=round(total_dis, 2),
+        end_soc_pct=round(last_soc, 1),
+    )
+
+
+def run_regret_analysis(
+    storage: Storage,
+    settings: Settings,
+    *,
+    days: int = 14,
+    degradation_override: float | None = None,
+    now_utc: datetime | None = None,
+) -> RegretReport | None:
+    """Run offline regret analysis against a perfect-foresight LP oracle over recent completed days."""
+    tz = ZoneInfo(settings.location.timezone)
+    ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    local_today = ts_now.astimezone(tz).date()
+    end_local = datetime(local_today.year, local_today.month, local_today.day, 0, 0, 0, tzinfo=tz)
+    start_local = end_local - timedelta(days=max(1, days))
+
+    rows = storage.get_telemetry_range(
+        start_local.astimezone(timezone.utc),
+        end_local.astimezone(timezone.utc),
+    )
+    points, days_analyzed, days_skipped = _extract_quarter_points(rows, tz=tz)
+    if not points:
+        return None
+
+    cal = storage.load_calibration(settings.calibration)
+    batt = settings.battery
+    rte = cal.measured_rte
+    deg = (
+        float(degradation_override)
+        if degradation_override is not None
+        else float(batt.degradation_eur_per_kwh)
+    )
+
+    first_soc = next((p.soc_start_pct for p in points if p.soc_start_pct is not None), 50.0)
+    start_soc_pct = max(batt.min_soc_pct, min(batt.max_soc_pct, first_soc))
+    avg_buy = float(np.mean([p.buy_eur for p in points]))
+    terminal_value = max(0.0, avg_buy - deg)
+
+    # 1. Dumb 24/7 self-consumption (AstraMeter only)
+    dumb_totals = _simulate_modes(
+        points,
+        modes=[BatteryMode.ONTLADEN] * len(points),
+        battery_cfg=batt,
+        rte=rte,
+        degradation=deg,
+        start_soc_pct=start_soc_pct,
+        terminal_value=terminal_value,
+    )
+
+    # 2. VenusPilot logged planned modes replayed on exact actual load & PV (works in Shadow Mode too!)
+    planned_totals = _simulate_modes(
+        points,
+        modes=[p.planned_mode for p in points],
+        battery_cfg=batt,
+        rte=rte,
+        degradation=deg,
+        start_soc_pct=start_soc_pct,
+        terminal_value=terminal_value,
+    )
+
+    # 3. Live metered battery savings (only populated when real batt_ac_avg_w != 0)
+    live_totals = _compute_live_actual_totals(
+        points,
+        battery_cfg=batt,
+        degradation=deg,
+        start_soc_pct=start_soc_pct,
+        terminal_value=terminal_value,
+    )
+
+    # 4. Perfect-foresight LP oracle on exact actual house load, actual PV, and actual EPEX prices
+    buy_prices = [p.buy_eur for p in points]
+    sell_prices = [p.sell_eur for p in points]
+    net_loads = [
+        max(0.0, (p.house_load_w - p.pv_actual_w) * _QUARTER_HOURS / 1000.0)
+        for p in points
+    ]
+    pv_surpluses = [
+        max(0.0, (p.pv_actual_w - p.house_load_w) * _QUARTER_HOURS / 1000.0)
+        for p in points
+    ]
+    ev_blocked_dis = {idx for idx, p in enumerate(points) if p.ev_charging}
+    ev_blocked_chg = ev_blocked_dis if settings.planner.ev_block_grid_charging else None
+
+    e_init = batt.soc_to_usable_kwh(start_soc_pct)
+    c_grid, c_pv, dis, e_next = _solve_lp(
+        buy_prices=buy_prices,
+        sell_prices=sell_prices,
+        net_loads_kwh=net_loads,
+        pv_surpluses_kwh=pv_surpluses,
+        e_init=e_init,
+        e_max=batt.usable_capacity_kwh,
+        max_chg_kwh=(batt.max_charge_w / 1000.0) * _QUARTER_HOURS,
+        max_dis_kwh=(batt.max_discharge_w / 1000.0) * _QUARTER_HOURS,
+        rte=rte,
+        degradation=deg,
+        min_arbitrage_margin=0.0,
+        tie_breaker=1e-6,
+        terminal_value=terminal_value,
+        blocked_grid_charge_slots=ev_blocked_chg,
+        blocked_discharge_slots=ev_blocked_dis or None,
+    )
+
+    oracle_gross_raw = float(
+        np.sum(dis * np.array(buy_prices) - c_grid * np.array(buy_prices) - c_pv * np.array(sell_prices))
+    )
+    oracle_end_e = float(e_next[-1])
+    oracle_chg = float(np.sum(c_grid + c_pv))
+    oracle_dis = float(np.sum(dis))
+    oracle_gross = oracle_gross_raw + (oracle_end_e - e_init) * terminal_value
+    oracle_net = oracle_gross - oracle_dis * deg
+    oracle_totals = StrategyTotals(
+        gross_savings_eur=round(oracle_gross, 2),
+        net_savings_eur=round(oracle_net, 2),
+        charged_kwh=round(oracle_chg, 2),
+        discharged_kwh=round(oracle_dis, 2),
+        end_soc_pct=round(batt.usable_kwh_to_soc(oracle_end_e), 1),
+    )
+
+    # Diagnostic breakdown: PV forecast accuracy & actual vs profile load per block (excl. EV)
+    pv_errs: list[float] = []
+    for p in points:
+        if p.pv_forecast_raw_w is not None and (p.pv_forecast_raw_w > 20.0 or p.pv_actual_w > 20.0):
+            pred_w = max(0.0, p.pv_forecast_raw_w * cal.pv_factor)
+            pv_errs.append(p.pv_actual_w - pred_w)
+    pv_mae_w = round(float(np.mean(np.abs(pv_errs))), 1) if pv_errs else None
+    pv_bias_w = round(float(np.mean(pv_errs)), 1) if pv_errs else None
+
+    cal_cfg: CalibrationConfig = settings.calibration
+    by_block: dict[str, list[float]] = defaultdict(list)
+    for p in points:
+        if p.ev_charging:
+            continue
+        blk = cal_cfg.block_for_hour(p.local_hour)
+        by_block[blk.name].append(p.house_load_w)
+    block_actual = {
+        blk.name: round(float(np.mean(by_block[blk.name])), 0)
+        for blk in cal_cfg.load_profile_blocks
+        if by_block.get(blk.name)
+    }
+    block_profile = {
+        blk.name: round(float(cal.load_profile_w.get(blk.name, blk.default_w)), 0)
+        for blk in cal_cfg.load_profile_blocks
+    }
+
+    regret_planned = round(oracle_totals.net_savings_eur - planned_totals.net_savings_eur, 2)
+    regret_live = (
+        round(oracle_totals.net_savings_eur - live_totals.net_savings_eur, 2)
+        if live_totals is not None
+        else None
+    )
+    capture_pct = (
+        round((planned_totals.net_savings_eur / oracle_totals.net_savings_eur) * 100.0, 1)
+        if oracle_totals.net_savings_eur > 0.05
+        else None
+    )
+
+    return RegretReport(
+        days_requested=days,
+        days_analyzed=days_analyzed,
+        days_skipped=days_skipped,
+        quarters_analyzed=len(points),
+        degradation_eur_per_kwh=deg,
+        rte_used=rte,
+        start_soc_pct=round(start_soc_pct, 1),
+        terminal_value_eur_kwh=round(terminal_value, 4),
+        dumb=dumb_totals,
+        planned=planned_totals,
+        oracle=oracle_totals,
+        live_actual=live_totals,
+        regret_planned_net_eur=regret_planned,
+        regret_live_net_eur=regret_live,
+        oracle_capture_pct=capture_pct,
+        pv_mae_w=pv_mae_w,
+        pv_bias_w=pv_bias_w,
+        block_load_actual_w=block_actual,
+        block_load_profile_w=block_profile,
+    )
+
+
+def render_regret_report(report: RegretReport | None, *, days: int = 14) -> str:
+    """Format a RegretReport as a crisp Dutch ASCII diagnostic table."""
+    if report is None:
+        return (
+            f"=== VenusPilot Regret-analyse (laatste {days} dagen) ===\n"
+            "  Onvoldoende complete dagen in telemetry_15m (min. 1 dag met >= 72 geldige kwartieren\n"
+            "  met grid_avg_w, prijzen en PV-data vereist). Draai eerst enkele dagen Shadow Mode of live."
+        )
+
+    lines: list[str] = [
+        f"=== VenusPilot Offline Regret-analyse ({report.days_analyzed} volledige dagen / "
+        f"{report.quarters_analyzed} kwartieren; overgeslagen: {report.days_skipped} d) ===",
+        f"  Parameters: afschrijving € {report.degradation_eur_per_kwh:.2f}/kWh | "
+        f"RTE {report.rte_used * 100.0:.1f}% | start-SoC {report.start_soc_pct:.0f}% | "
+        f"v_end € {report.terminal_value_eur_kwh:.3f}/kWh",
+        "",
+        f"{'Strategie':<34} | {'Bruto (€)':>9} | {'Netto (€)':>9} | {'Chg kWh':>7} | {'Dis kWh':>7} | {'Eind-SoC':>8}",
+        "-" * 88,
+    ]
+
+    def _row(label: str, st: StrategyTotals) -> str:
+        return (
+            f"{label:<34} | {st.gross_savings_eur:>+9.2f} | {st.net_savings_eur:>+9.2f} | "
+            f"{st.charged_kwh:>7.1f} | {st.discharged_kwh:>7.1f} | {st.end_soc_pct:>7.1f}%"
+        )
+
+    lines.append(_row("1. Alleen AstraMeter (dom 24/7)", report.dumb))
+    lines.append(_row("2. VenusPilot (geplande standen)", report.planned))
+    if report.live_actual is not None:
+        lines.append(_row("3. VenusPilot (live gemeten)", report.live_actual))
+    lines.append(_row("4. Perfect-foresight LP-orakel", report.oracle))
+    lines.append("-" * 88)
+
+    per_day_regret = report.regret_planned_net_eur / max(1, report.days_analyzed)
+    vp_vs_dumb = report.planned.net_savings_eur - report.dumb.net_savings_eur
+    cap_str = f" ({report.oracle_capture_pct:.1f}% van orakel)" if report.oracle_capture_pct is not None else ""
+    lines.append(
+        f"  Netto meerwaarde vs. dom   : € {vp_vs_dumb:+.2f} over {report.days_analyzed}d "
+        f"(€ {vp_vs_dumb / max(1, report.days_analyzed):+.2f}/dag)"
+    )
+    lines.append(
+        f"  Netto regret vs. orakel    : € {report.regret_planned_net_eur:.2f} over {report.days_analyzed}d "
+        f"(€ {per_day_regret:.2f}/dag){cap_str}"
+    )
+    if report.regret_live_net_eur is not None:
+        lines.append(
+            f"  Live gemeten regret        : € {report.regret_live_net_eur:.2f} over {report.days_analyzed}d "
+            f"(€ {report.regret_live_net_eur / max(1, report.days_analyzed):.2f}/dag)"
+        )
+
+    lines.append("")
+    lines.append("Diagnose (oorzaken van eventuele regret):")
+    if report.pv_mae_w is not None and report.pv_bias_w is not None:
+        lines.append(
+            f"  PV-voorspelling (daglicht) : MAE {report.pv_mae_w:.0f} W | bias {report.pv_bias_w:+.0f} W "
+            "(+ = meer echte zon dan voorspeld)"
+        )
+    else:
+        lines.append("  PV-voorspelling (daglicht) : onvoldoende gepaarde daglichtkwartieren")
+
+    if report.block_load_actual_w:
+        parts = [
+            f"{name}: echt {actual:.0f}W vs profiel {report.block_load_profile_w.get(name, 0.0):.0f}W"
+            for name, actual in report.block_load_actual_w.items()
+        ]
+        lines.append("  Huisverbruik per dagdeel   : " + " | ".join(parts))
+
+    if math.isfinite(per_day_regret) and per_day_regret <= 0.10:
+        lines.append(
+            "  Conclusie                  : Regret <= € 0,10/dag — het 5-dagdelen LP zit al dicht bij het plafond."
+        )
+    else:
+        lines.append(
+            "  Conclusie                  : Regret > € 0,10/dag — check bovenstaande PV-bias en dagdeel-afwijkingen."
+        )
+    return "\n".join(lines)

@@ -384,6 +384,7 @@ VenusPilot gebruikt **SQLite in WAL-mode** (`journal_mode=WAL`, `synchronous=NOR
 - **Dagelijkse SQLite-backup (`03:20` lokaal):** draait op een worker-thread via een aparte verbinding met `PRAGMA query_only = ON` (zonder de hoofd-`RLock` te blokkeren), schrijft eerst naar `.tmp`, vervangt atomair via `os.replace()` naar `/data/backups/venuspilot-YYYY-MM-DD.db`, ruimt `.tmp` bij fouten op en bewaart standaard de nieuwste 7 backups.
 - **CLI-rapportage en diagnose (`cli.py`):**
   - `python -m venuspilot.cli report --days 7`: toont per dag en als totaal/gemiddelde de bruto en netto besparing (na `€ 0,06/kWh`), geladen/ontladen kWh, echte Modbus-writes, BMS-glitches, P1-stale-seconden en actuele kalibratie.
+  - `python -m venuspilot.cli regret --days 14 [--deg 0.03]`: offline *regret*-analyse op echte `telemetry_15m`-data (werkt zowel in Shadow Mode als live). Vergelijkt domme 24/7 zelfconsumptie en VenusPilot tegen een *perfect-foresight* LP-orakel op jouw werkelijke huislast en PV-opwek, inclusief PV-voorspelfout en dagdeel-afwijkingen.
   - `python -m venuspilot.cli probe-modbus`: controleert live de verbinding, schaalfactoren van `33000–33003`, `44003 = 0` (`--test-neutral`) en de `42000`/`42010`-volgorde (`--test-charge-order`).
   - `python -m venuspilot.cli probe-homey`: read-only check van Bearer token, Insights-log en AVD-device.
 
