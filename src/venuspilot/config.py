@@ -320,7 +320,7 @@ class HomeyConfig(BaseModel):
     alert_webhook_event: str = "venuspilot_alert"
     alert_cooldown_s: int = Field(default=1800, ge=60)
     homey_power_invert_sign: bool = False
-    # Optionele EV-laadpaal polling-fallback (vangt zowel gemiste EV-stops als gemiste EV-starts op)
+    # Optional EV charger polling fallback (catches both missed EV stops and missed EV starts)
     ev_device_id: str = ""
     ev_power_capability: str = "measure_power"
     ev_active_threshold_w: float = Field(default=500.0, ge=0.0)
