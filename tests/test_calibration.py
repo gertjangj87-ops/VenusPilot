@@ -235,10 +235,21 @@ def test_load_profile_dst_spring_and_autumn_transitions() -> None:
 
 
 def test_pv_factor_requires_80pct_daylight_coverage() -> None:
-    """Item 15: < 80% daylight coverage skips pv_factor update; >= 80% updates normally."""
+    """Item 15 + 1B.4: requires >=60% full-day forecast coverage AND >=80% daylight pv_actual coverage."""
+    from zoneinfo import ZoneInfo
+
     storage = Storage(":memory:")
     cfg = CalibrationConfig()  # start=0.85, min_coverage=0.80
+    tz = ZoneInfo("Europe/Amsterdam")
+    day_start = datetime(2026, 12, 18, 0, 0, tzinfo=tz)
     base_t = datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
+
+    # Seed full-day night forecast (0 W) so partial-day guard passes
+    for q in range(96):
+        storage.upsert_telemetry_15m(
+            (day_start + timedelta(minutes=15 * q)).astimezone(timezone.utc),
+            pv_forecast_raw_w=0.0,
+        )
 
     # 10 daylight slots, only 5 have pv_actual_w (50% < 80% coverage) -> MUST skip!
     for i in range(10):
@@ -266,11 +277,21 @@ def test_pv_factor_requires_80pct_daylight_coverage() -> None:
 
 
 def test_pv_factor_ewma_alpha_010_and_daily_summary_pv_columns() -> None:
+    from zoneinfo import ZoneInfo
+
     storage = Storage(":memory:")
     cfg = CalibrationConfig()  # start=0.85, alpha=0.10, clamp [0.50, 1.30]
+    tz = ZoneInfo("Europe/Amsterdam")
+    day_start = datetime(2026, 12, 18, 0, 0, tzinfo=tz)
 
-    # Yesterday = 2026-12-18 (CET starts 2026-12-17T23:00Z). Add 8 sunny quarters:
-    # raw = 1000 W (total 2.0 kWh), actual = 1000 W (ratio = 1.00)
+    # Seed full day (night = 0 W) so >=60% full-day forecast coverage passes
+    for q in range(96):
+        storage.upsert_telemetry_15m(
+            (day_start + timedelta(minutes=15 * q)).astimezone(timezone.utc),
+            pv_forecast_raw_w=0.0,
+        )
+
+    # Add 8 sunny quarters: raw = 1000 W (total 2.0 kWh), actual = 1000 W (ratio = 1.00)
     base_t = datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
     for i in range(8):
         storage.upsert_telemetry_15m(
@@ -313,9 +334,16 @@ def test_measured_rte_fixed_anchor_requires_both_7d_and_15kwh() -> None:
     batt_cfg = BatteryConfig()     # usable=4.70 across 12..100 (88%)
     t0 = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
 
-    # 1. Initialize anchor at t0, SoC=50%, chg=100, dis=80
+    # 1. Initialize anchor at t0, SoC=50%, chg=100, dis=80 (idle ac_power_w=0)
     rte, updated = calibrate_measured_rte(
-        storage, cal_cfg, batt_cfg, current_soc_pct=50.0, current_chg_kwh=100.0, current_dis_kwh=80.0, now_utc=t0
+        storage,
+        cal_cfg,
+        batt_cfg,
+        current_soc_pct=50.0,
+        current_chg_kwh=100.0,
+        current_dis_kwh=80.0,
+        ac_power_w=0,
+        now_utc=t0,
     )
     assert updated is False
     assert rte == 0.80
@@ -328,6 +356,7 @@ def test_measured_rte_fixed_anchor_requires_both_7d_and_15kwh() -> None:
         current_soc_pct=50.0,
         current_chg_kwh=120.0,
         current_dis_kwh=97.0,
+        ac_power_w=0,
         now_utc=t0 + timedelta(days=5),
     )
     assert updated is False
@@ -341,6 +370,7 @@ def test_measured_rte_fixed_anchor_requires_both_7d_and_15kwh() -> None:
         current_soc_pct=50.0,
         current_chg_kwh=110.0,
         current_dis_kwh=88.5,
+        ac_power_w=0,
         now_utc=t0 + timedelta(days=8),
     )
     assert updated is False
@@ -356,6 +386,7 @@ def test_measured_rte_fixed_anchor_requires_both_7d_and_15kwh() -> None:
         current_soc_pct=72.0,
         current_chg_kwh=120.0,
         current_dis_kwh=80.0 + 15.625,
+        ac_power_w=0,
         now_utc=t_upd,
     )
     assert updated is True
@@ -377,13 +408,27 @@ def test_measured_rte_resets_anchor_on_rollback_or_implausible_rte() -> None:
 
     # Seed anchor
     calibrate_measured_rte(
-        storage, cal_cfg, batt_cfg, current_soc_pct=50.0, current_chg_kwh=100.0, current_dis_kwh=80.0, now_utc=t0
+        storage,
+        cal_cfg,
+        batt_cfg,
+        current_soc_pct=50.0,
+        current_chg_kwh=100.0,
+        current_dis_kwh=80.0,
+        ac_power_w=0,
+        now_utc=t0,
     )
 
     # delta_chg == 0.0 must NOT reset anchor
     t1 = t0 + timedelta(days=2)
     rte, upd = calibrate_measured_rte(
-        storage, cal_cfg, batt_cfg, current_soc_pct=50.0, current_chg_kwh=100.0, current_dis_kwh=80.0, now_utc=t1
+        storage,
+        cal_cfg,
+        batt_cfg,
+        current_soc_pct=50.0,
+        current_chg_kwh=100.0,
+        current_dis_kwh=80.0,
+        ac_power_w=0,
+        now_utc=t1,
     )
     assert upd is False and rte == 0.80
     assert storage.load_calibration(cal_cfg).rte_anchor_ts == t0
@@ -391,7 +436,14 @@ def test_measured_rte_resets_anchor_on_rollback_or_implausible_rte() -> None:
     # Negative counter rollback -> resets anchor without updating measured_rte
     t2 = t0 + timedelta(days=3)
     rte, upd = calibrate_measured_rte(
-        storage, cal_cfg, batt_cfg, current_soc_pct=60.0, current_chg_kwh=5.0, current_dis_kwh=4.0, now_utc=t2
+        storage,
+        cal_cfg,
+        batt_cfg,
+        current_soc_pct=60.0,
+        current_chg_kwh=5.0,
+        current_dis_kwh=4.0,
+        ac_power_w=0,
+        now_utc=t2,
     )
     assert upd is False and rte == 0.80
     assert storage.load_calibration(cal_cfg).rte_anchor_ts == t2
@@ -400,7 +452,14 @@ def test_measured_rte_resets_anchor_on_rollback_or_implausible_rte() -> None:
     # Implausible window raw_rte = 1.15 (> 1.00) after 8d and 20 kWh -> resets anchor, keeps measured_rte=0.80
     t3 = t2 + timedelta(days=8)
     rte, upd = calibrate_measured_rte(
-        storage, cal_cfg, batt_cfg, current_soc_pct=60.0, current_chg_kwh=25.0, current_dis_kwh=27.0, now_utc=t3
+        storage,
+        cal_cfg,
+        batt_cfg,
+        current_soc_pct=60.0,
+        current_chg_kwh=25.0,
+        current_dis_kwh=27.0,
+        ac_power_w=0,
+        now_utc=t3,
     )
     assert upd is False and rte == 0.80
     assert storage.load_calibration(cal_cfg).rte_anchor_ts == t3
@@ -562,3 +621,97 @@ def test_config_drift_clamps_profile_syncs_renamed_night_and_preserves_ev_week_b
     assert prof["avondpiek"] == pytest.approx(800.0, abs=0.5)  # Preserved, NOT dropped to 380 W!
     assert any("preserving previous calibrated value" in r.message for r in caplog.records)
     st.close()
+
+
+def test_calibration_1b_nan_guards_pv_fail_closed_rte_guards_and_savings_null_grid() -> None:
+    """Commit 1B: NaN/Inf guards, 00:00-05:00 PV-null rule, legacy base_load_w fallback, partial-day PV, RTE & savings."""
+    from zoneinfo import ZoneInfo
+
+    from venuspilot.calibration import _clamp, compute_savings_eur
+
+    # 1. _clamp rejects NaN / Inf explicitly (never silently returns hi!)
+    with pytest.raises(ValueError):
+        _clamp(float("nan"), 0.0, 1.0)
+    with pytest.raises(ValueError):
+        _clamp(float("inf"), 0.0, 1.0)
+
+    # 2. compute_savings_eur: grid_avg_w=None during LADEN conservatively counts full c_kwh as c_grid (NOT free PV!)
+    sav_none_grid, chg_kwh, _ = compute_savings_eur(
+        [
+            {"batt_ac_avg_w": 800.0, "grid_avg_w": None, "price_buy_eur": 0.30, "price_sell_eur": 0.05},
+            {"batt_ac_avg_w": float("nan"), "grid_avg_w": 800.0, "price_buy_eur": 0.30, "price_sell_eur": 0.05},
+        ]
+    )
+    assert chg_kwh == pytest.approx(0.20, abs=1e-4)
+    assert sav_none_grid == pytest.approx(-0.20 * 0.30, abs=1e-4)
+
+    # 3. calibrate_load_profile_w: pv_actual=None & pv_raw=None fails closed outside 00:00-05:00,
+    #    while 00:00-05:00 (20/28 = 71% >= 60%) still calibrates nacht!
+    tz = ZoneInfo("Europe/Amsterdam")
+    st = Storage(":memory:")
+    cfg = CalibrationConfig()
+    now_june = datetime(2027, 6, 15, 3, 15, tzinfo=tz).astimezone(timezone.utc)
+    for d in range(4):
+        day = datetime(2027, 6, 11 + d, 0, 0, tzinfo=tz)
+        for q in range(96):
+            t = (day + timedelta(minutes=15 * q)).astimezone(timezone.utc)
+            hr = (day + timedelta(minutes=15 * q)).hour
+            # 00:00-05:00 = 360 W, 05:00-07:00 = 100 W (would drag nacht down if not skipped!), midday = 150 W
+            w = 360.0 if hr < 5 else (100.0 if hr < 7 else 150.0)
+            st.upsert_telemetry_15m(t, grid_avg_w=w, batt_ac_avg_w=0.0, pv_actual_w=None, pv_forecast_raw_w=None)
+    prof = calibrate_load_profile_w(st, cfg, tz_name="Europe/Amsterdam", now_utc=now_june)
+    assert prof["nacht"] == pytest.approx(360.0, abs=0.5)  # 05:00-07:00 (100 W) skipped!
+    # Daytime blocks skipped (fail-closed) -> fall back to calibrated nacht=360 W (NOT 150 W!)
+    assert prof["middag"] == pytest.approx(360.0, abs=0.5)
+    st.close()
+
+    # 4. Legacy base_load_w fallback keeps night_calibrated=False -> avondpiek keeps default 600 W!
+    st_leg = Storage(":memory:")
+    st_leg.set_state("base_load_w", value_num=390.0)
+    prof_leg = calibrate_load_profile_w(st_leg, cfg, tz_name="Europe/Amsterdam", now_utc=now_june)
+    assert prof_leg["nacht"] == 390.0
+    assert prof_leg["avondpiek"] == 600.0  # NOT collapsed to 390 W!
+    st_leg.close()
+
+    # 5. calibrate_pv_factor_for_day: partial-day outage (12/96 morning slots) skips; paired pv_error_kwh exact!
+    st_pv = Storage(":memory:")
+    base_t = datetime(2026, 12, 18, 9, 0, tzinfo=timezone.utc)
+    for i in range(12):
+        st_pv.upsert_telemetry_15m(base_t + timedelta(minutes=15 * i), pv_forecast_raw_w=1000.0, pv_actual_w=1200.0)
+    f_partial, _, _, _ = calibrate_pv_factor_for_day(st_pv, cfg, "2026-12-18", tz_name="Europe/Amsterdam")
+    assert f_partial == pytest.approx(0.85, abs=1e-6)  # Skipped due to 12/96 < 60% full-day coverage!
+    # Fill rest of day with night=0 W + 1 missing daylight pv_actual -> paired error ignores the unpaired slot
+    day_start = datetime(2026, 12, 18, 0, 0, tzinfo=tz)
+    for q in range(96):
+        slot_utc = (day_start + timedelta(minutes=15 * q)).astimezone(timezone.utc)
+        if not (base_t <= slot_utc < base_t + timedelta(minutes=15 * 13)):
+            st_pv.upsert_telemetry_15m(slot_utc, pv_forecast_raw_w=0.0)
+    st_pv.upsert_telemetry_15m(base_t + timedelta(minutes=15 * 12), pv_forecast_raw_w=2000.0, pv_actual_w=None)
+    f_ok, pred_all, act_all, err_paired = calibrate_pv_factor_for_day(st_pv, cfg, "2026-12-18", tz_name="Europe/Amsterdam")
+    assert f_ok > 0.85
+    # Paired raw = 12*0.25 = 3.0 kWh, paired actual = 12*0.30 = 3.6 kWh -> paired err = 3.6 - 3.0*0.85 = +1.05 kWh
+    assert pred_all == pytest.approx(3.5 * 0.85, abs=1e-3)
+    assert act_all == pytest.approx(3.6, abs=1e-3)
+    assert err_paired == pytest.approx(3.6 - 3.0 * 0.85, abs=1e-3)
+    st_pv.close()
+
+    # 6. calibrate_measured_rte: ac_power_w=None is NOT calm; force_post_balance does NOT bypass soc_is_clean=False; NaN skipped
+    st_rte = Storage(":memory:")
+    batt_cfg = BatteryConfig()
+    t0 = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+    assert calibrate_measured_rte(
+        st_rte, cfg, batt_cfg, current_soc_pct=50.0, current_chg_kwh=10.0, current_dis_kwh=8.0, ac_power_w=None, now_utc=t0
+    ) == (0.80, False)
+    assert st_rte.load_calibration(cfg).rte_anchor_ts is None
+
+    assert calibrate_measured_rte(
+        st_rte, cfg, batt_cfg, current_soc_pct=50.0, current_chg_kwh=10.0, current_dis_kwh=8.0,
+        ac_power_w=0, soc_is_clean=False, force_post_balance=True, now_utc=t0
+    ) == (0.80, False)
+    assert st_rte.load_calibration(cfg).rte_anchor_ts is None
+
+    assert calibrate_measured_rte(
+        st_rte, cfg, batt_cfg, current_soc_pct=float("nan"), current_chg_kwh=10.0, current_dis_kwh=8.0,
+        ac_power_w=0, soc_is_clean=True, now_utc=t0
+    ) == (0.80, False)
+    st_rte.close()

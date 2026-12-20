@@ -319,6 +319,7 @@ class Storage:
         profile: dict[str, float],
         *,
         calibrated_blocks: list[str] | None = None,
+        base_load_w: float | None = None,
         now_utc: datetime | None = None,
     ) -> None:
         items: list[tuple[str, float | None, str | None]] = [
@@ -326,6 +327,8 @@ class Storage:
         ]
         if calibrated_blocks is not None:
             items.append(("load_profile_calibrated_blocks", None, json.dumps(sorted(set(calibrated_blocks)))))
+        if base_load_w is not None:
+            items.append(("base_load_w", float(base_load_w), None))
         self.set_states_atomic(items, now_utc=now_utc)
 
     def load_calibrated_block_names(self) -> set[str]:

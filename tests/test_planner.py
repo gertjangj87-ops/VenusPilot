@@ -1026,3 +1026,132 @@ def test_epex_gaps_forward_fill_small_truncate_large_and_drop_non_finite() -> No
         now_utc=t0,
     )
     assert len(plan_nan.slots) == 2
+
+
+def test_planner_1c_export_fail_closed_soft_balance_negative_pv_skewed_ts_and_input_validation() -> None:
+    """Commit 1C: fail-closed export arbitrage, soft-balance sell_price ranking, ±5s snap, ref dedup/NaN, hard-balance peaks."""
+    import math
+
+    from pydantic import ValidationError
+
+    from venuspilot.planner import (
+        _compute_terminal_value,
+        _identify_peak_slots,
+        _normalize_contiguous_slots,
+        _pick_soft_balance_slot,
+    )
+
+    # 1. allow_grid_export_arbitrage=True MUST fail closed in PlannerConfig!
+    with pytest.raises(ValidationError, match="Export arbitrage is not yet implemented"):
+        PlannerConfig(allow_grid_export_arbitrage=True)
+
+    # 2. _pick_soft_balance_slot: prioritizes solar slots at negative export prices & excludes blocked slots!
+    # Slot 0..3 blocked; slot 4..5 have negative spot (-0.10 -> buy=+0.0055, sell=-0.08) WITH solar surplus;
+    # slot 6..7 have same negative spot WITHOUT solar surplus -> solar slots MUST rank cheaper (-0.08 < +0.0055)!
+    buy = [0.0055] * 8
+    sell = [-0.08] * 8
+    pv_surp = [0.0, 0.0, 0.0, 0.0, 0.20, 0.20, 0.0, 0.0]
+    chosen = _pick_soft_balance_slot(
+        buy, sell, pv_surp, e_init=4.40, e_max=4.70, max_chg_kwh=0.20, rte=0.80,
+        blocked_grid_charge_slots={0, 1, 2, 3},
+    )
+    assert chosen == 5  # Picks slots 4 & 5 (solar negative export), skips blocked 0..3!
+
+    # 3. _normalize_contiguous_slots: snaps ±3s timestamps, drops skewed 12:07 timestamps without truncating!
+    t0 = datetime(2027, 1, 10, 12, 0, tzinfo=timezone.utc)
+    tariff = TariffConfig()
+    mixed = [
+        PriceSlot(t0 + timedelta(seconds=2), t0 + timedelta(minutes=15, seconds=2), 0.10, tariff.buy_price(0.10), tariff.sell_price(0.10)),
+        PriceSlot(t0 + timedelta(minutes=7), t0 + timedelta(minutes=22), 0.99, tariff.buy_price(0.99), tariff.sell_price(0.99)),  # skewed -> dropped!
+        PriceSlot(t0 + timedelta(minutes=15) - timedelta(seconds=3), t0 + timedelta(minutes=30), 0.12, tariff.buy_price(0.12), tariff.sell_price(0.12)),
+        PriceSlot(t0 + timedelta(minutes=30), t0 + timedelta(minutes=45), 0.14, tariff.buy_price(0.14), tariff.sell_price(0.14)),
+    ]
+    norm, gaps = _normalize_contiguous_slots(mixed, max_quarters=144)
+    assert [s.start_utc for s in norm] == [t0, t0 + timedelta(minutes=15), t0 + timedelta(minutes=30)]
+    assert gaps == set()
+
+    # 4. day_reference_slots dedup/NaN sanitization + single-slot horizon peak detection + NaN cached prices
+    day_start = datetime(2027, 1, 10, 0, 0, tzinfo=timezone.utc)
+    full_ref = _make_slots([0.10] * 72 + [0.40] * 24, start=day_start)
+    # Inject duplicates and NaN rows into reference_slots and cached_full_day_prices
+    dirty_ref = full_ref + [full_ref[0]] * 20 + [
+        PriceSlot(day_start + timedelta(hours=25), day_start + timedelta(hours=25, minutes=15), float("nan"), float("nan"), float("nan"))
+    ]
+    single_peak_slot = [full_ref[80]]  # 1-slot horizon at 0.40 EUR peak!
+    peaks = _identify_peak_slots(single_peak_slot, reference_slots=dirty_ref)
+    assert peaks == {0}
+    v_end = _compute_terminal_value(
+        single_peak_slot,
+        reference_slots=dirty_ref,
+        cached_full_day_prices=[float("nan")] * 10 + [0.25] * 96,
+        tz_name="Europe/Amsterdam",
+        degradation=0.06,
+        min_arbitrage_margin=0.02,
+        rte=0.80,
+        fixed_buy_floor=0.1265,
+    )
+    assert math.isfinite(v_end) and v_end > 0.0
+
+    # 5. balancing_hard: peaks AFTER completion are NOT discharge-blocked; max_charge_w=0 doesn't pretend done
+    # Start near full (96% -> needs 2 non-peak charge slots to hit 100%), then expensive evening peak at slots 4..7
+    hb_slots = _make_slots([0.05] * 4 + [0.50] * 8 + [0.10] * 84, start=day_start)
+    cal = CalibrationSnapshot(base_load_w=600.0, pv_factor=0.85, measured_rte=0.80)
+    plan_hb = build_plan(
+        price_slots=hb_slots,
+        pv_forecast={},
+        current_soc_pct=96.0,
+        calibration=cal,
+        battery_cfg=BatteryConfig(),
+        planner_cfg=PlannerConfig(),
+        day_reference_slots=hb_slots,
+        balancing_hard=True,
+        now_utc=day_start,
+    )
+    # Slots 4..11 are expensive peaks AFTER balance completed around slot 1 -> MUST be allowed to ONTLADEN!
+    assert any(s.mode == BatteryMode.ONTLADEN for s in plan_hb.slots[4:12])
+
+    # max_charge_w == 0 at 50% SoC during balancing_hard MUST NOT force LADEN with 0 W!
+    plan_zero_chg = build_plan(
+        price_slots=hb_slots[:12],
+        pv_forecast={},
+        current_soc_pct=50.0,
+        calibration=cal,
+        battery_cfg=BatteryConfig(max_charge_w=0),
+        planner_cfg=PlannerConfig(),
+        day_reference_slots=hb_slots,
+        balancing_hard=True,
+        now_utc=day_start,
+    )
+    assert plan_zero_chg.slots[0].mode == BatteryMode.NEUTRAAL
+
+    # 6. build_plan input validation: rejects NaN SoC & invalid RTE (< 0.5), coerces NaN raw_pv -> 0.0
+    with pytest.raises(ValueError, match="current_soc_pct"):
+        build_plan(
+            price_slots=hb_slots[:4],
+            pv_forecast={},
+            current_soc_pct=float("nan"),
+            calibration=cal,
+            battery_cfg=BatteryConfig(),
+            planner_cfg=PlannerConfig(),
+            now_utc=day_start,
+        )
+    with pytest.raises(ValueError, match="measured_rte"):
+        build_plan(
+            price_slots=hb_slots[:4],
+            pv_forecast={},
+            current_soc_pct=50.0,
+            calibration=CalibrationSnapshot(base_load_w=400.0, pv_factor=0.85, measured_rte=0.0),
+            battery_cfg=BatteryConfig(),
+            planner_cfg=PlannerConfig(),
+            now_utc=day_start,
+        )
+    plan_nan_pv = build_plan(
+        price_slots=hb_slots[:4],
+        pv_forecast={hb_slots[0].start_utc: PvForecastSlot(start_utc=hb_slots[0].start_utc, raw_w=float("nan"))},
+        current_soc_pct=50.0,
+        calibration=cal,
+        battery_cfg=BatteryConfig(),
+        planner_cfg=PlannerConfig(),
+        now_utc=day_start,
+    )
+    assert plan_nan_pv.slots[0].pv_pred_w == 0.0

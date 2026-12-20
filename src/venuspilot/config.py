@@ -115,6 +115,14 @@ class PlannerConfig(BaseModel):
     ev_block_grid_charging: bool = False
     allow_grid_export_arbitrage: bool = False
 
+    @model_validator(mode="after")
+    def _validate_export_arbitrage(self) -> PlannerConfig:
+        if self.allow_grid_export_arbitrage:
+            raise ValueError(
+                "Export arbitrage is not yet implemented with split house/export discharge variables"
+            )
+        return self
+
 
 class LoadProfileBlockConfig(BaseModel):
     """Single local-time load profile block covering `[start_hour, end_hour)` without crossing midnight."""

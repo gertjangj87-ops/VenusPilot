@@ -11,7 +11,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from venuspilot.scheduler import OverrideConflictError, VenusPilotEngine
 
@@ -44,6 +44,12 @@ class OverridePayload(BaseModel):
                 f"Unsupported override mode {val!r}; allowed: AUTO, LADEN, NEUTRAAL, ONTLADEN"
             )
         return norm
+
+    @model_validator(mode="after")
+    def _validate_charge_power(self) -> OverridePayload:
+        if self.mode == "LADEN" and self.charge_power_w == 0:
+            raise ValueError("charge_power_w cannot be 0 when mode is LADEN; use NEUTRAAL instead")
+        return self
 
 
 def _sanitize_json_value(obj: Any) -> Any:

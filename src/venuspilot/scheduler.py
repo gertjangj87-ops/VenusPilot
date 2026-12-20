@@ -716,6 +716,8 @@ class VenusPilotEngine:
                 raise ValueError("EV-PAUZE cannot be set via /api/override; use POST /api/ev")
 
             parsed_mode = BatteryMode(upper_mode)
+            if parsed_mode == BatteryMode.LADEN and charge_power_w == 0:
+                raise ValueError("charge_power_w cannot be 0 when mode is LADEN; use NEUTRAAL instead")
             if (
                 parsed_mode == BatteryMode.LADEN
                 and self.settings.planner.ev_block_grid_charging

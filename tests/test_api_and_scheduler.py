@@ -683,28 +683,49 @@ def test_api_security_hardening_x_api_key_only_nan_409_conflict_zero_w_and_no_xs
         json={"mode": "EV-PAUZE", "duration_minutes": 30},
     ).status_code == 422
 
-    # 5. Override LADEN while ev_block_grid_charging=True & ev_charging=True -> HTTP 409 Conflict!
-    resp_409 = client.post(
+    # 5. Override LADEN with charge_power_w=0 MUST be rejected with HTTP 422 (contradictory; use NEUTRAAL!)
+    assert client.post(
         "/api/override",
         headers={"X-API-Key": "top-secret-key"},
         json={"mode": "LADEN", "duration_minutes": 30, "charge_power_w": 0},
+    ).status_code == 422
+    assert client.post(
+        "/api/override",
+        headers={"X-API-Key": "top-secret-key"},
+        json={"mode": "LADEN", "duration_minutes": 30, "charge_power_w": 0, "force": True},
+    ).status_code == 422
+
+    # 6. Override LADEN while ev_block_grid_charging=True & ev_charging=True -> HTTP 409 Conflict!
+    resp_409 = client.post(
+        "/api/override",
+        headers={"X-API-Key": "top-secret-key"},
+        json={"mode": "LADEN", "duration_minutes": 30, "charge_power_w": 400},
     )
     assert resp_409.status_code == 409
 
-    # 6. With explicit force=True and charge_power_w=0 -> 200 AND preserves 0 W end-to-end on reg 42020 (NOT 800 W!)
+    # 7. With explicit force=True and charge_power_w=400 -> 200 AND writes 400 W to reg 42020; None -> 800 W!
     from venuspilot.modbus import REG_FORCE_CHARGE_W
 
     resp_force = client.post(
         "/api/override",
         headers={"X-API-Key": "top-secret-key"},
-        json={"mode": "LADEN", "duration_minutes": 30, "charge_power_w": 0, "force": True},
+        json={"mode": "LADEN", "duration_minutes": 30, "charge_power_w": 400, "force": True},
     )
     assert resp_force.status_code == 200
     assert engine.override is not None
-    assert engine.override.charge_power_w == 0
-    assert engine.modbus._last_verified_registers[REG_FORCE_CHARGE_W] == 0
+    assert engine.override.charge_power_w == 400
+    assert engine.modbus._last_verified_registers[REG_FORCE_CHARGE_W] == 400
 
-    # 7. /schedule widget MUST NOT contain any innerHTML DOM-XSS sinks!
+    resp_default_w = client.post(
+        "/api/override",
+        headers={"X-API-Key": "top-secret-key"},
+        json={"mode": "LADEN", "duration_minutes": 30, "force": True},
+    )
+    assert resp_default_w.status_code == 200
+    assert engine.override.charge_power_w == 800
+    assert engine.modbus._last_verified_registers[REG_FORCE_CHARGE_W] == 800
+
+    # 8. /schedule widget MUST NOT contain any innerHTML DOM-XSS sinks!
     widget_html = client.get("/schedule").text
     assert "innerHTML" not in widget_html
     engine.storage.close()
@@ -823,3 +844,32 @@ async def test_replan_records_attempt_on_unexpected_sqlite_error_and_stop_awaits
     await engine.stop()
     assert pending_task.done()
     assert engine._ev_release_task is None
+
+
+@pytest.mark.asyncio
+async def test_ev_idle_poll_catches_homey_timeout_without_alert_spam(tmp_path) -> None:
+    """180s EV-idle poll catches httpx.TimeoutException cleanly with zero Homey alerts."""
+    settings = Settings()
+    settings.storage.db_path = str(tmp_path / "ev_idle_timeout.db")
+    settings.modbus.dry_run = True
+    settings.homey.base_url = "http://192.168.1.10"
+    settings.homey.api_key = "key"
+    settings.homey.ev_device_id = "ev-charger-1"
+    settings.homey.ev_idle_poll_interval_s = 180
+    engine = VenusPilotEngine(settings)
+
+    with respx.mock:
+        ev_route = respx.get("http://192.168.1.10/api/manager/devices/device/ev-charger-1").mock(
+            side_effect=httpx.ReadTimeout("Homey timed out")
+        )
+        alert_route = respx.get("http://192.168.1.10/webhook").mock(
+            return_value=httpx.Response(200, json={"ok": True})
+        )
+        try:
+            changed = await engine.check_ev_pause_safety(now_mono=1000.0)
+            assert changed is False
+            assert engine.ev_charging is False
+            assert ev_route.call_count == 1
+            assert alert_route.call_count == 0
+        finally:
+            await engine.stop()

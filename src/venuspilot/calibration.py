@@ -4,8 +4,10 @@ and daily mirror summary computation."""
 from __future__ import annotations
 
 import logging
+import math
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -17,7 +19,20 @@ from venuspilot.storage import Storage, _parse_iso
 logger = logging.getLogger("venuspilot.calibration")
 
 
+def _finite_float(val: Any) -> float | None:
+    """Convert `val` to float if present and finite (`not NaN/Inf`), else `None`."""
+    if val is None:
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
 def _clamp(val: float, lo: float, hi: float) -> float:
+    if not (math.isfinite(val) and math.isfinite(lo) and math.isfinite(hi)):
+        raise ValueError(f"_clamp requires finite numbers (got val={val!r}, lo={lo!r}, hi={hi!r})")
     return max(lo, min(hi, val))
 
 
@@ -27,6 +42,8 @@ def compute_savings_eur(rows: list[dict]) -> tuple[float, float, float]:
     Battery AC power sign convention: positive = charging, negative = discharging.
     - Grid-charged energy costs `price_buy_eur`.
     - Surplus PV absorbed by battery has opportunity cost `price_sell_eur`.
+    - If `grid_avg_w` is missing (`None`/non-finite) while charging, conservatively counts
+      the full charge energy as grid-charged (`c_grid = c_kwh`, never free PV).
     - Discharged energy avoids grid import at `price_buy_eur`.
     """
     savings = 0.0
@@ -34,25 +51,28 @@ def compute_savings_eur(rows: list[dict]) -> tuple[float, float, float]:
     discharged_kwh = 0.0
 
     for row in rows:
-        batt_w = row.get("batt_ac_avg_w")
-        p_buy = row.get("price_buy_eur")
-        p_sell = row.get("price_sell_eur")
-        if batt_w is None or p_buy is None:
+        batt_w = _finite_float(row.get("batt_ac_avg_w"))
+        p_buy_f = _finite_float(row.get("price_buy_eur"))
+        if batt_w is None or p_buy_f is None:
             continue
 
-        grid_w = float(row.get("grid_avg_w") or 0.0)
-        p_buy_f = float(p_buy)
-        p_sell_f = float(p_sell) if p_sell is not None else p_buy_f
+        p_sell_raw = _finite_float(row.get("price_sell_eur"))
+        p_sell_f = p_sell_raw if p_sell_raw is not None else p_buy_f
+        grid_w_f = _finite_float(row.get("grid_avg_w"))
 
         if batt_w > 0.0:
-            c_kwh = (float(batt_w) / 1000.0) * 0.25
+            c_kwh = (batt_w / 1000.0) * 0.25
             charged_kwh += c_kwh
-            grid_import_kwh = max(0.0, (grid_w / 1000.0) * 0.25)
-            c_grid = min(c_kwh, grid_import_kwh)
-            c_pv = max(0.0, c_kwh - c_grid)
+            if grid_w_f is None:
+                c_grid = c_kwh
+                c_pv = 0.0
+            else:
+                grid_import_kwh = max(0.0, (grid_w_f / 1000.0) * 0.25)
+                c_grid = min(c_kwh, grid_import_kwh)
+                c_pv = max(0.0, c_kwh - c_grid)
             savings -= c_grid * p_buy_f + c_pv * p_sell_f
         elif batt_w < 0.0:
-            d_kwh = (-float(batt_w) / 1000.0) * 0.25
+            d_kwh = (-batt_w / 1000.0) * 0.25
             discharged_kwh += d_kwh
             savings += d_kwh * p_buy_f
 
@@ -88,17 +108,19 @@ def calibrate_load_profile_w(
 
     Runs daily at 03:15 local over the last `load_profile_window_days` (7) completed local
     calendar days `[D-7 00:00, D 00:00)` in `tz_name`:
-      1. Filters valid quarters (`ev_charging == 0`, `grid_avg_w IS NOT NULL`, skips
+      1. Filters valid quarters (`ev_charging == 0`, finite `grid_avg_w`, skips
          `batt_ac_avg_w IS NULL` once Modbus exists or caps cold-start at `<= 2500 W`,
-         skips daytime `pv_actual_w IS NULL` when `pv_forecast_raw_w >= 20 W`, requires
+         skips `pv_actual_w IS NULL` whenever `pv_forecast_raw_w >= 20 W` OR when
+         `pv_forecast_raw_w IS NULL` outside `00:00–05:00` local time, requires
          `P_house >= 50 W`, does NOT cap at `max_discharge_w` so airco/cooking stay intact).
       2. Groups by `(local_date, block_name)` and computes arithmetic daily mean when
          valid quarter coverage >= `load_profile_min_day_coverage` (0.60) of that DST-exact day.
       3. Takes median (P50) across valid days once >= `load_profile_min_days` (3) exist,
          clamped to `[block.min_w, block.max_w]`.
-      4. Fallback when a block has < 3 valid days: calibrated `nacht` (clamped to block bounds),
-         or `block.default_w` if `nacht` itself is not yet calibrated.
-      5. Persists `load_profile_w` JSON and syncs `base_load_w` = `nacht` (Homey AVD / daily_summary).
+      4. Fallback when a block has < 3 valid days: preserves `prev_profile[blk.name]` if that
+         block was previously calibrated; otherwise falls back to calibrated `nacht` (clamped
+         to block bounds), or `block.default_w` if `nacht` itself is not yet calibrated.
+      5. Atomically persists `load_profile_w` JSON, calibrated block names, and `base_load_w` = `nacht`.
     """
     tz = ZoneInfo(tz_name)
     ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -124,9 +146,14 @@ def calibrate_load_profile_w(
     for row in rows:
         if row.get("ev_charging"):
             continue
-        grid_w = row.get("grid_avg_w")
+        grid_w = _finite_float(row.get("grid_avg_w"))
         if grid_w is None:
             continue
+
+        slot_dt = _parse_iso(row.get("slot_start"))
+        if slot_dt is None:
+            continue
+        dt_local = slot_dt.astimezone(tz)
 
         raw_batt = row.get("batt_ac_avg_w")
         if raw_batt is None:
@@ -134,26 +161,34 @@ def calibrate_load_profile_w(
                 continue
             batt_w = 0.0
         else:
-            batt_w = float(raw_batt)
-
-        pv_actual = row.get("pv_actual_w")
-        pv_raw = row.get("pv_forecast_raw_w")
-        if pv_actual is not None:
-            p_house = float(grid_w) + float(pv_actual) - batt_w
-        else:
-            if pv_raw is not None and float(pv_raw) >= 20.0:
+            batt_f = _finite_float(raw_batt)
+            if batt_f is None:
                 continue
-            p_house = float(grid_w) - batt_w
+            batt_w = batt_f
 
-        if p_house < 50.0:
+        raw_pv_actual = row.get("pv_actual_w")
+        raw_pv_fc = row.get("pv_forecast_raw_w")
+        if raw_pv_actual is not None:
+            pv_act_f = _finite_float(raw_pv_actual)
+            if pv_act_f is None:
+                continue
+            p_house = grid_w + pv_act_f - batt_w
+        else:
+            if raw_pv_fc is not None:
+                pv_fc_f = _finite_float(raw_pv_fc)
+                if pv_fc_f is None or pv_fc_f >= 20.0:
+                    continue
+            elif dt_local.hour >= 5:
+                # Fail-closed outside 00:00-05:00 local time when both pv_actual and pv_forecast are missing
+                # (keeps 00:00-05:00 = 20/28 = 71% >= 60% nacht coverage intact on cold-start Insights).
+                continue
+            p_house = grid_w - batt_w
+
+        if not math.isfinite(p_house) or p_house < 50.0:
             continue
         if raw_batt is None and p_house > 2500.0:
             continue
 
-        slot_dt = _parse_iso(row.get("slot_start"))
-        if slot_dt is None:
-            continue
-        dt_local = slot_dt.astimezone(tz)
         day_key = dt_local.strftime("%Y-%m-%d")
         blk = cfg.block_for_hour(dt_local.hour)
         grouped[(day_key, blk.name)].append(p_house)
@@ -187,15 +222,14 @@ def calibrate_load_profile_w(
         )
     else:
         existing_night = storage.get_state_row("base_load_w")
-        if existing_night is not None and existing_night["value_num"] is not None:
-            night_val = round(
-                _clamp(float(existing_night["value_num"]), night_blk.min_w, night_blk.max_w),
-                1,
-            )
-            night_calibrated = True
+        existing_val = _finite_float(existing_night["value_num"]) if existing_night is not None else None
+        if existing_val is not None:
+            night_val = round(_clamp(existing_val, night_blk.min_w, night_blk.max_w), 1)
         else:
             night_val = round(float(night_blk.default_w), 1)
-            night_calibrated = False
+        # Keep night_calibrated=False on legacy base_load_w fallback so uncalibrated daytime/evening
+        # blocks (e.g. avondpiek=600 W) retain their own defaults instead of collapsing to 400 W.
+        night_calibrated = False
 
     profile: dict[str, float] = {}
     new_calibrated: set[str] = set(prev_calibrated)
@@ -231,21 +265,23 @@ def calibrate_load_profile_w(
                     val,
                 )
             src = f"fb:{night_blk.name}({len(means)}d)"
+        elif blk.name == night_blk.name:
+            val = night_val
+            src = f"default({len(means)}d)"
         else:
             val = round(float(blk.default_w), 1)
             src = f"default({len(means)}d)"
         profile[blk.name] = val
         summary_parts.append(f"{blk.name}={val:.0f}W[{src}]")
 
-    # Keep only calibrated names that still exist in current config blocks
+    # Keep only calibrated names that still exist in current config blocks; persist atomically
     valid_names = {b.name for b in cfg.load_profile_blocks}
     storage.save_load_profile(
         profile,
         calibrated_blocks=sorted(new_calibrated & valid_names),
+        base_load_w=profile[night_blk.name] if night_calibrated else None,
         now_utc=ts_now,
     )
-    if night_calibrated:
-        storage.set_state("base_load_w", value_num=profile[night_blk.name], now_utc=ts_now)
 
     logger.info("Calibrated load_profile_w: %s", ", ".join(summary_parts))
     return profile
@@ -275,45 +311,69 @@ def calibrate_pv_factor_for_day(
     """Update daily EWMA `pv_factor` over `day_str` (typically run at 03:15 over yesterday).
 
     Returns `(new_pv_factor, pv_pred_kwh, pv_actual_kwh, pv_error_kwh)`.
-    Uses alpha=0.10 and clamps to [0.50, 1.30].
+    `pv_pred_kwh` and `pv_actual_kwh` are the full-day totals, while `pv_error_kwh` is
+    computed over **paired** slots (`paired_actual_kwh - paired_raw_kwh * old_factor`) so
+    missing `pv_actual_w` rows never bias the error downward.
+    Requires both >= 60% full-day forecast slot coverage (DST-exact) and >= `pv_factor_min_coverage`
+    (80%) daylight `pv_actual_w` coverage. Uses alpha=0.10 and clamps to [0.50, 1.30].
     """
     tz = ZoneInfo(tz_name)
     year, month, day = (int(part) for part in day_str.split("-"))
+    local_day = date(year, month, day)
     local_start = datetime(year, month, day, 0, 0, 0, tzinfo=tz)
     local_end = local_start + timedelta(days=1)
+    expected_day_slots = sum(_expected_quarters_for_day(local_day, cfg, tz).values())
 
     rows = storage.get_telemetry_range(
         local_start.astimezone(timezone.utc),
         local_end.astimezone(timezone.utc),
     )
 
-    old_factor = storage.get_state_num("pv_factor", cfg.pv_factor_default)
+    old_factor_raw = _finite_float(storage.get_state_num("pv_factor", cfg.pv_factor_default))
+    old_factor = (
+        _clamp(old_factor_raw, cfg.pv_factor_min, cfg.pv_factor_max)
+        if old_factor_raw is not None
+        else cfg.pv_factor_default
+    )
     raw_kwh = 0.0
     actual_kwh = 0.0
     paired_raw_kwh = 0.0
     paired_actual_kwh = 0.0
+    forecast_slots = 0
     daylight_slots = 0
     covered_daylight_slots = 0
 
     for row in rows:
-        raw_w = row.get("pv_forecast_raw_w")
-        act_w = row.get("pv_actual_w")
-        if raw_w is not None:
-            raw_f = max(0.0, float(raw_w))
-            raw_kwh += raw_f * 0.25 / 1000.0
-            if raw_f > 20.0:
+        raw_f = _finite_float(row.get("pv_forecast_raw_w"))
+        act_f = _finite_float(row.get("pv_actual_w"))
+        if raw_f is not None:
+            forecast_slots += 1
+            raw_clamped = max(0.0, raw_f)
+            raw_kwh += raw_clamped * 0.25 / 1000.0
+            if raw_clamped > 20.0:
                 daylight_slots += 1
-                if act_w is not None:
+                if act_f is not None:
                     covered_daylight_slots += 1
-        if act_w is not None:
-            actual_kwh += max(0.0, float(act_w)) * 0.25 / 1000.0
-        if raw_w is not None and act_w is not None:
-            paired_raw_kwh += max(0.0, float(raw_w)) * 0.25 / 1000.0
-            paired_actual_kwh += max(0.0, float(act_w)) * 0.25 / 1000.0
+        if act_f is not None:
+            actual_kwh += max(0.0, act_f) * 0.25 / 1000.0
+        if raw_f is not None and act_f is not None:
+            paired_raw_kwh += max(0.0, raw_f) * 0.25 / 1000.0
+            paired_actual_kwh += max(0.0, act_f) * 0.25 / 1000.0
 
     pv_pred_kwh = round(raw_kwh * old_factor, 3)
     pv_actual_kwh = round(actual_kwh, 3)
-    pv_error_kwh = round(pv_actual_kwh - pv_pred_kwh, 3)
+    pv_error_kwh = round(paired_actual_kwh - paired_raw_kwh * old_factor, 3)
+
+    day_forecast_coverage = (forecast_slots / expected_day_slots) if expected_day_slots > 0 else 0.0
+    if day_forecast_coverage < 0.60:
+        logger.warning(
+            "Skipping pv_factor update for %s (partial-day forecast coverage %.0f%% < 60%%; %d/%d slots)",
+            day_str,
+            day_forecast_coverage * 100.0,
+            forecast_slots,
+            expected_day_slots,
+        )
+        return old_factor, pv_pred_kwh, pv_actual_kwh, pv_error_kwh
 
     coverage = (covered_daylight_slots / daylight_slots) if daylight_slots > 0 else 0.0
     if daylight_slots == 0 or coverage < cfg.pv_factor_min_coverage:
@@ -385,40 +445,59 @@ def calibrate_measured_rte(
     snap = storage.load_calibration(cal_cfg)
     old_rte = snap.measured_rte
 
-    anchor_ready = force_post_balance or (
-        soc_is_clean and (ac_power_w is None or abs(ac_power_w) <= 50)
+    soc_f = _finite_float(current_soc_pct)
+    chg_f = _finite_float(current_chg_kwh)
+    dis_f = _finite_float(current_dis_kwh)
+    ac_f = _finite_float(ac_power_w) if ac_power_w is not None else None
+    if soc_f is None or chg_f is None or dis_f is None or (ac_power_w is not None and ac_f is None):
+        logger.warning(
+            "Skipping measured_rte update due to non-finite telemetry (soc=%r, chg=%r, dis=%r, ac=%r)",
+            current_soc_pct,
+            current_chg_kwh,
+            current_dis_kwh,
+            ac_power_w,
+        )
+        return old_rte, False
+
+    # `force_post_balance` bypasses only the |AC| <= 50 W idle check, NEVER `soc_is_clean`.
+    # `ac_power_w is None` is NOT treated as calm (fail-closed).
+    anchor_ready = soc_is_clean and (
+        force_post_balance or (ac_f is not None and abs(ac_f) <= 50.0)
     )
     if not anchor_ready:
         return old_rte, False
 
-    def _set_anchor() -> None:
-        storage.set_states_atomic(
-            [
-                ("rte_anchor_ts", None, ts_now.strftime("%Y-%m-%dT%H:%M:%SZ")),
-                ("rte_anchor_soc", current_soc_pct, None),
-                ("rte_anchor_chg_kwh", current_chg_kwh, None),
-                ("rte_anchor_dis_kwh", current_dis_kwh, None),
-            ],
-            now_utc=ts_now,
-        )
+    def _anchor_items() -> list[tuple[str, float | None, str | None]]:
+        return [
+            ("rte_anchor_ts", None, ts_now.strftime("%Y-%m-%dT%H:%M:%SZ")),
+            ("rte_anchor_soc", soc_f, None),
+            ("rte_anchor_chg_kwh", chg_f, None),
+            ("rte_anchor_dis_kwh", dis_f, None),
+        ]
 
+    def _set_anchor() -> None:
+        storage.set_states_atomic(_anchor_items(), now_utc=ts_now)
+
+    anchor_soc = _finite_float(snap.rte_anchor_soc)
+    anchor_chg = _finite_float(snap.rte_anchor_chg_kwh)
+    anchor_dis = _finite_float(snap.rte_anchor_dis_kwh)
     if (
         snap.rte_anchor_ts is None
-        or snap.rte_anchor_soc is None
-        or snap.rte_anchor_chg_kwh is None
-        or snap.rte_anchor_dis_kwh is None
+        or anchor_soc is None
+        or anchor_chg is None
+        or anchor_dis is None
     ):
         _set_anchor()
         logger.info(
             "Initialized RTE anchor (soc=%.1f%%, chg=%.2f kWh, dis=%.2f kWh)",
-            current_soc_pct,
-            current_chg_kwh,
-            current_dis_kwh,
+            soc_f,
+            chg_f,
+            dis_f,
         )
         return old_rte, False
 
-    delta_chg = current_chg_kwh - snap.rte_anchor_chg_kwh
-    delta_dis = current_dis_kwh - snap.rte_anchor_dis_kwh
+    delta_chg = chg_f - anchor_chg
+    delta_dis = dis_f - anchor_dis
     # Strictly negative delta indicates a firmware/counter reset -> re-anchor without updating RTE.
     # (Do NOT reset when delta_chg == 0.0.)
     if delta_chg < 0.0 or delta_dis < 0.0:
@@ -431,12 +510,13 @@ def calibrate_measured_rte(
         return old_rte, False
 
     elapsed = ts_now - snap.rte_anchor_ts
-    if elapsed < timedelta(days=cal_cfg.rte_min_days) or delta_chg < cal_cfg.rte_min_charged_kwh:
+    min_chg = max(float(cal_cfg.rte_min_charged_kwh), 1e-6)
+    if elapsed < timedelta(days=cal_cfg.rte_min_days) or delta_chg < min_chg or delta_chg <= 0.0:
         return old_rte, False
 
-    delta_soc_kwh = batt_cfg.delta_soc_to_usable_kwh(current_soc_pct - snap.rte_anchor_soc)
+    delta_soc_kwh = batt_cfg.delta_soc_to_usable_kwh(soc_f - anchor_soc)
     raw_rte = (delta_dis + delta_soc_kwh) / delta_chg
-    if raw_rte < 0.50 or raw_rte > 1.00:
+    if not math.isfinite(raw_rte) or raw_rte < 0.50 or raw_rte > 1.00:
         logger.warning(
             "Implausible window RTE=%.3f outside [0.50, 1.00] (dChg=%.2f, dDis=%.2f, dSoC_kwh=%.3f); "
             "resetting RTE anchor without updating measured_rte",
@@ -456,8 +536,11 @@ def calibrate_measured_rte(
     )
     new_rte = round(new_rte, 4)
 
-    storage.set_state("measured_rte", value_num=new_rte, now_utc=ts_now)
-    _set_anchor()
+    # Persist `measured_rte` together with the new anchor in a single atomic transaction
+    storage.set_states_atomic(
+        [("measured_rte", new_rte, None), *_anchor_items()],
+        now_utc=ts_now,
+    )
     logger.info(
         "Calibrated measured_rte=%.4f (window_raw=%.4f, dChg=%.2f, dDis=%.2f, dSoC_kwh=%.3f, days=%.1f)",
         new_rte,
@@ -482,7 +565,12 @@ def build_daily_summary(
     balanced_full: bool = False,
     tz_name: str = "Europe/Amsterdam",
 ) -> DailySummary:
-    """Build and persist one mirror row in `daily_summary` for local calendar day `day_str`."""
+    """Build and persist one mirror row in `daily_summary` for local calendar day `day_str`.
+
+    Counts `mode_switches` from `actual_mode or planned_mode` (so Shadow Mode or unapplied
+    quarters still mirror transitions) and records the current `CalibrationSnapshot` as of
+    the `03:15` daily calibration run.
+    """
     tz = ZoneInfo(tz_name)
     year, month, day = (int(part) for part in day_str.split("-"))
     local_start = datetime(year, month, day, 0, 0, 0, tzinfo=tz)
@@ -504,6 +592,12 @@ def build_daily_summary(
             prev_mode = mode
 
     snap = storage.load_calibration(cal_cfg)
+    safe_pred = _finite_float(pv_pred_kwh) or 0.0
+    safe_actual = _finite_float(pv_actual_kwh) or 0.0
+    safe_error = _finite_float(pv_error_kwh) or 0.0
+    safe_uptime = _finite_float(modbus_uptime_pct)
+    if safe_uptime is None:
+        safe_uptime = 100.0
     summary = DailySummary(
         day=day_str,
         base_load_w=snap.base_load_w,
@@ -512,11 +606,11 @@ def build_daily_summary(
         charged_kwh=charged_kwh,
         discharged_kwh=discharged_kwh,
         savings_eur=savings_eur,
-        pv_pred_kwh=round(pv_pred_kwh, 3),
-        pv_actual_kwh=round(pv_actual_kwh, 3),
-        pv_error_kwh=round(pv_error_kwh, 3),
+        pv_pred_kwh=round(safe_pred, 3),
+        pv_actual_kwh=round(safe_actual, 3),
+        pv_error_kwh=round(safe_error, 3),
         mode_switches=mode_switches,
-        modbus_uptime_pct=round(modbus_uptime_pct, 1),
+        modbus_uptime_pct=round(_clamp(safe_uptime, 0.0, 100.0), 1),
         balanced_full=balanced_full,
     )
     storage.upsert_daily_summary(summary)

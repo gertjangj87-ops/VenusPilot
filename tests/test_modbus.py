@@ -643,16 +643,24 @@ async def test_modbus_real_loopback_reconnect_delay_zero_and_ctx_transport_keepa
 
 
 @pytest.mark.asyncio
-async def test_modbus_charge_power_zero_distinct_from_none() -> None:
-    """Explicit charge_power_w=0 MUST write 0 W to register 42020 (NOT overwrite to 800 W), while None uses max_charge_w."""
+async def test_modbus_charge_power_is_none_default_vs_explicit_value() -> None:
+    """Modbus driver preserves explicit charge_power_w (incl. 0 W via `is None` check) and defaults None -> max_charge_w."""
     fake = _FakeModbusClient()
     driver = MarstekModbusDriver(
         ModbusConfig(dry_run=False, readback_delay_s=0.0, inter_request_delay_ms=0),
         BatteryConfig(max_charge_w=800),
         client=fake,
     )
-    ok0, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.LADEN, charge_power_w=0, target_soc_pct=85))
-    assert ok0 is True
+    ok_explicit, _ = await driver.apply_mode(
+        ModeCommand(mode=BatteryMode.LADEN, charge_power_w=400, target_soc_pct=85)
+    )
+    assert ok_explicit is True
+    assert fake.regs[REG_FORCE_CHARGE_W] == 400
+
+    ok_zero, _ = await driver.apply_mode(
+        ModeCommand(mode=BatteryMode.LADEN, charge_power_w=0, target_soc_pct=85)
+    )
+    assert ok_zero is True
     assert fake.regs[REG_FORCE_CHARGE_W] == 0
 
     ok_default, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.LADEN, target_soc_pct=85))
