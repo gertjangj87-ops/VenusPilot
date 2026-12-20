@@ -43,11 +43,11 @@ Het geheel bestaat uit drie containers:
 2. **`astrameter`** (`network_mode: host`)
    Emuleert een virtuele Marstek CT002 over UDP op basis van `http://127.0.0.1:8081/api/p1`. De Marstek draait in *Zelfconsumptie* en regelt zelf in ongeveer 0,6 tot 1,0 seconde naar nul-op-de-meter.
 3. **`venuspilot`** (poort `8080` + SQLite WAL)
-   - Haalt 15-minuten EPEX-prijzen (96 per dag via EnergyZero Public v1) en Open-Meteo 15m GTI op.
-   - Berekent elk kwartier (`:00/:15/:30/:45 + 3s`) en bij EV-events het 36-uurs plan met SciPy HiGHS (lineaire programmering) in AC-ontlaadbare kWh (`0..4,70 kWh` over `12%..100%` SoC). Standaard ingesteld op 2027 Zonneplan-tarieven (`1.21 * epex + 0.1265` inkoop, `epex + 0.0200` teruglevering) en `€ 0,06/kWh` afschrijving per ontladen kWh.
-   - Stuurt de Marstek aan via Modbus TCP (`:502`) met `42011 TARGET_SOC` als vangnet, read-back controle, een BMS 0%-glitchfilter en 7–14-daagse 100%-celbalancering.
-   - Kalibreert het 5-dagdelenprofiel (`load_profile_w`, mediaan van 7 daggemiddelden), de fysieke `pv_factor` en de SoC-gecompenseerde `measured_rte` in SQLite (WAL, 3 tabellen).
-   - Pusht 7 waarden (waarbij `Base load` het nachtblok is) naar een Homey Advanced Virtual Device via een Homey Local API Key, en biedt `/schedule` aan als iframe voor het Homey Dashboard.
+   - Haalt 15-minuten EPEX-prijzen (96 per dag via EnergyZero Public v1) en Open-Meteo 15m GTI op, en cachet beide in SQLite zodat herstarts tijdens een tijdelijke API-storing gewoon kunnen doorplannen.
+   - Berekent elk kwartier (`:00/:15/:30/:45 + 3s`) en bij EV-events het 36-uurs plan met SciPy HiGHS (lineaire programmering) in AC-ontlaadbare kWh (`0..4,70 kWh` over `12%..100%` SoC). Standaard ingesteld op 2027 Zonneplan-tarieven (`1.21 * epex + 0.1265` inkoop, `epex + 0.0200` teruglevering) en `€ 0,06/kWh` afschrijving per ontladen kWh. (`allow_grid_export_arbitrage` is fail-closed geblokkeerd op 800 W.)
+   - Stuurt de Marstek aan via Modbus TCP (`:502`, met `reconnect_delay=0` en TCP-keepalives) met `42011 TARGET_SOC` als vangnet, read-back controle, drift circuit breaker, een BMS 0%-glitchfilter en 7–14-daagse 100%-celbalancering.
+   - Kalibreert het 5-dagdelenprofiel (`load_profile_w`, mediaan van 7 daggemiddelden), de fysieke `pv_factor` en de SoC-gecompenseerde `measured_rte` in SQLite (WAL, 3 tabellen), en maakt dagelijks om `03:20` een schone SQLite-backup (7 dagen bewaard).
+   - Pusht 7 waarden (waarbij `Base load` het nachtblok is) naar een Homey Advanced Virtual Device via een Homey Local API Key, en biedt `/schedule` aan als iframe voor het Homey Dashboard (1 request met SoC-lijn, 5-dagdelenprofiel, balans-status en actieve waarschuwingsbadges zoals `Modbus Circuit Breaker OPEN`).
 
 ## Documentatie
 
@@ -134,11 +134,25 @@ Zet `DRY_RUN=false` in `.env` en herstart alleen `venuspilot`. `p1-bridge` en `a
 docker compose up -d venuspilot
 ```
 
+### 6. Weekrapportage en beheer
+
+Met het CLI-rapport zie je direct per dag de bruto en netto besparing (na `€ 0,06/kWh` afschrijving), echte Modbus register-writes (EEPROM-slijtagecheck), onderdrukte BMS-glitches, P1-stale-seconden en de actuele kalibratie:
+
+```bash
+docker compose run --rm venuspilot python -m venuspilot.cli report --days 7
+```
+
+Dagelijkse backups komen automatisch om `03:20` in `/data/backups/venuspilot-YYYY-MM-DD.db` (laatste 7 dagen bewaard).
+
 ## Lokaal ontwikkelen en testen
+
+GitHub Actions (`.github/workflows/ci.yml`) draait bij elke push op `ubuntu-latest` (`linux/amd64`, Python 3.12) de strenge lockfile-installatie (`--require-hashes --no-deps`), `compileall`, `ruff check`, `config.yaml.example`-validatie, Markdown/LaTeX-controle en `pytest -v`.
 
 ```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
-pip install -e ".[dev]"
-pytest -v
+pip install --require-hashes --no-deps -r requirements.lock
+pip install pytest pytest-asyncio respx ruff
+PYTHONPATH=src pytest -v
+ruff check src tests scripts
 ```

@@ -11,18 +11,18 @@ Alle bedragen zijn gecorrigeerd voor het verschil in eind-SoC. **Netto besparing
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **1. Winter** | € -0.68 | € -1.16 | € 16.20 | **€ 11.38** | **+12.54 €** | 17.1 | 7.7 | 89.3 | 8.1 |
 | **2. Zomer** | € 24.38 | € 17.00 | € 23.75 | **€ 16.60** | **-0.41 €** | 25.4 | 4.1 | 0.0 | 148.9 |
-| **3. Lente met EV-laadsessies** | € 21.96 | € 15.49 | € 24.50 | **€ 17.63** | **+2.14 €** | 24.4 | 7.0 | 13.1 | 126.7 |
-| **4. Vlakke prijzen** | € 7.10 | € 3.22 | € 6.65 | **€ 2.84** | **-0.38 €** | 13.5 | 3.4 | 6.1 | 75.3 |
+| **3. Lente met EV-laadsessies** | € 21.96 | € 15.49 | € 24.52 | **€ 17.64** | **+2.15 €** | 24.4 | 6.9 | 13.1 | 126.8 |
+| **4. Vlakke prijzen** | € 7.10 | € 3.22 | € 6.55 | **€ 2.75** | **-0.47 €** | 13.5 | 3.7 | 6.3 | 75.0 |
 | **5. Extreem** | € -2.17 | € -2.37 | € 28.75 | **€ 23.17** | **+25.54 €** | 19.8 | 8.7 | 112.9 | 2.3 |
-| **6. Hard-balance stresstest** | € -1.61 | € -1.89 | € 23.84 | **€ 16.67** | **+18.56 €** | 25.5 | 12.0 | 141.9 | 5.7 |
-| **7. Zomer hittegolf + airco** | € 12.56 | € 9.02 | € 23.21 | **€ 17.62** | **+8.60 €** | 19.8 | 7.1 | 44.9 | 69.2 |
+| **6. Hard-balance stresstest** | € -1.61 | € -1.89 | € 23.76 | **€ 16.60** | **+18.49 €** | 25.4 | 12.0 | 141.5 | 5.7 |
+| **7. Zomer hittegolf + airco** | € 12.56 | € 9.02 | € 23.24 | **€ 17.63** | **+8.61 €** | 19.9 | 7.2 | 45.3 | 69.2 |
 
 ```mermaid
 xychart-beta
     title "Netto 30-dagen besparing (EUR, na 0.06/kWh slijtage): VenusPilot vs Domme Zelfconsumptie"
     x-axis ["winter", "zomer", "lente_ev", "vlak", "extreem", "hard_balance", "zomer_airco"]
     y-axis "Netto besparing (EUR)" -2.8 --> 26.6
-    bar [11.38, 16.60, 17.63, 2.84, 23.17, 16.67, 17.62]
+    bar [11.38, 16.60, 17.64, 2.75, 23.17, 16.60, 17.63]
     line [-1.16, 17.00, 15.49, 3.22, -2.37, -1.89, 9.02]
 ```
 *(Balken = VenusPilot netto besparing; lijn = Domme 24/7 zelfconsumptie netto besparing.)*
@@ -34,10 +34,10 @@ xychart-beta
 | **winter** | 16.5% | 68.6% | 14.9% | 0.0% | € 0.189 | € 0.441 | 3× / 0q | `435W` / `0.899` / `80.2%` (4 upd) |
 | **zomer** | 0.0% | 20.7% | 79.3% | 0.0% | — | € 0.263 | 4× / 0q | `351W` / `0.899` / `80.2%` (4 upd) |
 | **lente_ev** | 2.8% | 49.9% | 43.2% | 4.1% | € 0.086 | € 0.304 | 4× / 0q | `395W` / `0.901` / `80.2%` (4 upd) |
-| **vlak** | 1.5% | 82.4% | 16.2% | 0.0% | € 0.245 | € 0.291 | 3× / 0q | `400W` / `0.887` / `80.2%` (4 upd) |
+| **vlak** | 1.4% | 81.3% | 17.3% | 0.0% | € 0.245 | € 0.290 | 3× / 0q | `400W` / `0.887` / `80.2%` (4 upd) |
 | **extreem** | 20.6% | 59.4% | 18.0% | 2.0% | € 0.197 | € 0.561 | 3× / 0q | `449W` / `0.894` / `80.2%` (4 upd) |
-| **hard_balance** | 26.5% | 49.1% | 24.4% | 0.0% | € 0.218 | € 0.472 | 4× / 10q | `436W` / `0.898` / `80.2%` (4 upd) |
-| **zomer_airco** | 11.3% | 54.0% | 34.7% | 0.0% | € 0.074 | € 0.323 | 3× / 0q | `362W` / `0.899` / `80.2%` (4 upd) |
+| **hard_balance** | 26.4% | 49.3% | 24.4% | 0.0% | € 0.218 | € 0.472 | 4× / 10q | `436W` / `0.898` / `80.2%` (4 upd) |
+| **zomer_airco** | 11.4% | 53.6% | 35.0% | 0.0% | € 0.075 | € 0.323 | 3× / 0q | `362W` / `0.899` / `80.2%` (4 upd) |
 
 *(Werkelijke simulatie-waarheid voor kalibratie-check: `true_pv_factor = 0.900` vs start `0.850`, `true_rte = 81.0%` vs start `80.0%`, `nacht` basislast `340–430 W` afhankelijk van scenario.)*
 
@@ -48,10 +48,10 @@ xychart-beta
 | **winter** | 435 W | 520 W | 446 W | 861 W | 572 W |
 | **zomer** | 351 W | 432 W | 372 W | 1025 W | 460 W |
 | **lente_ev** | 395 W | 459 W | 402 W | 1076 W | 491 W |
-| **vlak** | 400 W | 480 W | 421 W | 1104 W | 512 W |
+| **vlak** | 400 W | 479 W | 421 W | 1104 W | 512 W |
 | **extreem** | 449 W | 543 W | 447 W | 869 W | 574 W |
 | **hard_balance** | 436 W | 514 W | 443 W | 905 W | 544 W |
-| **zomer_airco** | 362 W | 436 W | 1274 W | 1020 W | 469 W |
+| **zomer_airco** | 362 W | 434 W | 1274 W | 1020 W | 468 W |
 
 *(Hittegolf-check `zomer_airco`: `middag` klom na **4 dagen** hittegolf boven `1.000 W` en eindigde op `1274 W`, terwijl `nacht` schoon op `362 W` en `pv_factor` op `0.899` bleven.)*
 
@@ -117,9 +117,9 @@ Lange zonnige zomerdagen (4 kWp dak) met regelmatig negatieve middag-EPEX (terug
 
 Wisselvallig voorjaar met 12 EV-laadsessies van 7,4 kW (2–3 uur, vaak rond 18:00–20:00). Test EV-PAUZE én of base_load_w-kalibratie EV-pieken netjes uitsluit.
 
-- **Financieel (30d):** Energierekening zonder accu `€ 116.78` → Domme zelfconsumptie netto `€ 15.49` (`107.8 kWh` ontladen) → **VenusPilot netto `€ 17.63`** (`114.6 kWh` ontladen, verschil **`+2.14 €`**).
+- **Financieel (30d):** Energierekening zonder accu `€ 116.78` → Domme zelfconsumptie netto `€ 15.49` (`107.8 kWh` ontladen) → **VenusPilot netto `€ 17.64`** (`114.7 kWh` ontladen, verschil **`+2.15 €`**).
 - **EV-bescherming:** Domme zelfconsumptie pompte `21.62 kWh` uit de thuisaccu in de auto tijdens EV-sessies; VenusPilot blokkeerde dit volledig via `EV-PAUZE` (`0.00 kWh` ontladen tijdens EV).
-- **Schakelen & 13:15 horizon-sprong:** `7.0` moduswissels/dag (`209` totaal, waarvan `90` bij een prijsverschil `< € 0,015/kWh`); van de `30` dagelijkse 13:15-sprongen leidde `0` keer direct tot een moduswissel op dat kwartier.
+- **Schakelen & 13:15 horizon-sprong:** `6.9` moduswissels/dag (`207` totaal, waarvan `89` bij een prijsverschil `< € 0,015/kWh`); van de `30` dagelijkse 13:15-sprongen leidde `0` keer direct tot een moduswissel op dat kwartier.
 - **PV-maskering op avond-/dagpieken:** `1.2 kWh` aan werkelijke netafname bleef ongedekt in `NEUTRAAL` (bij `SoC > 30%`) omdat de verwachte PV boven het 5-dagdelenprofiel `load_profile_w` lag (waardoor de LP `net_load = 0` zag).
 - **Sanity checks:** Geen anomalieën (geen ontladen tijdens EV, laadprijs < ontlaadprijs).
 
@@ -147,8 +147,8 @@ Wisselvallig voorjaar met 12 EV-laadsessies van 7,4 kW (2–3 uur, vaak rond 18:
 
 30 dagen met zeer kleine EPEX-verschillen (~€ 0,04–0,06/kWh spread, ver onder RTE + € 0,06 + € 0,02 marge). Mag NIET verlieslatend netladen, maar moet PV-overschot wel benutten en 14d-balancering netjes uitvoeren.
 
-- **Financieel (30d):** Energierekening zonder accu `€ 70.09` → Domme zelfconsumptie netto `€ 3.22` (`64.7 kWh` ontladen) → **VenusPilot netto `€ 2.84`** (`63.5 kWh` ontladen, verschil **`-0.38 €`**).
-- **Schakelen & 13:15 horizon-sprong:** `3.4` moduswissels/dag (`101` totaal, waarvan `93` bij een prijsverschil `< € 0,015/kWh`); van de `30` dagelijkse 13:15-sprongen leidde `2` keer direct tot een moduswissel op dat kwartier.
+- **Financieel (30d):** Energierekening zonder accu `€ 70.09` → Domme zelfconsumptie netto `€ 3.22` (`64.7 kWh` ontladen) → **VenusPilot netto `€ 2.75`** (`63.3 kWh` ontladen, verschil **`-0.47 €`**).
+- **Schakelen & 13:15 horizon-sprong:** `3.7` moduswissels/dag (`111` totaal, waarvan `102` bij een prijsverschil `< € 0,015/kWh`); van de `30` dagelijkse 13:15-sprongen leidde `3` keer direct tot een moduswissel op dat kwartier.
 - **PV-maskering op avond-/dagpieken:** `3.1 kWh` aan werkelijke netafname bleef ongedekt in `NEUTRAAL` (bij `SoC > 30%`) omdat de verwachte PV boven het 5-dagdelenprofiel `load_profile_w` lag (waardoor de LP `net_load = 0` zag).
 - **Sanity checks:** Geen anomalieën (geen ontladen tijdens EV, laadprijs < ontlaadprijs).
 
@@ -168,7 +168,7 @@ Wisselvallig voorjaar met 12 EV-laadsessies van 7,4 kW (2–3 uur, vaak rond 18:
 | 16:00 | € 0.239 | € 0.113 | 388 | 389 | `NEUTRAAL` | +0 | 32% | Hold — accu bewaren voor duurdere uren (€ 0.30) |
 | 18:00 | € 0.267 | € 0.136 | 82 | 1058 | `NEUTRAAL` | +0 | 32% | Hold — accu bewaren voor duurdere uren (€ 0.30) |
 | 20:00 | € 0.274 | € 0.142 | 0 | 741 | `NEUTRAAL` | +0 | 32% | Hold — accu bewaren voor duurdere uren (€ 0.30) |
-| 22:00 | € 0.232 | € 0.107 | 0 | 552 | `LADEN` | +800 | 48% | Goedkoop netladen + 100%-balans (€ 0.23/kWh) |
+| 22:00 | € 0.232 | € 0.107 | 0 | 552 | `LADEN` | +800 | 35% | Goedkoop netladen + 100%-balans (€ 0.23/kWh) |
 
 </details>
 
@@ -205,8 +205,8 @@ Eerste 15 dagen zware wind met diep negatieve prijzen (tot € -0,20 kaal); laat
 
 Start op dag 14 zonder 100%-balancering bij 12% SoC met donkere decemberdagen en forse ochtend- en avondpieken. Test end-to-end dat `balancing_hard` pauzeert in `NEUTRAAL` op prijspieken en daarna hervat tot 100%-afronding.
 
-- **Financieel (30d):** Energierekening zonder accu `€ 129.80` → Domme zelfconsumptie netto `€ -1.89` (`4.6 kWh` ontladen) → **VenusPilot netto `€ 16.67`** (`119.6 kWh` ontladen, verschil **`+18.56 €`**).
-- **Schakelen & 13:15 horizon-sprong:** `12.0` moduswissels/dag (`360` totaal, waarvan `128` bij een prijsverschil `< € 0,015/kWh`); van de `30` dagelijkse 13:15-sprongen leidde `5` keer direct tot een moduswissel op dat kwartier.
+- **Financieel (30d):** Energierekening zonder accu `€ 129.80` → Domme zelfconsumptie netto `€ -1.89` (`4.6 kWh` ontladen) → **VenusPilot netto `€ 16.60`** (`119.3 kWh` ontladen, verschil **`+18.49 €`**).
+- **Schakelen & 13:15 horizon-sprong:** `12.0` moduswissels/dag (`359` totaal, waarvan `126` bij een prijsverschil `< € 0,015/kWh`); van de `30` dagelijkse 13:15-sprongen leidde `6` keer direct tot een moduswissel op dat kwartier.
 - **Sanity checks:** Geen anomalieën (geen ontladen tijdens EV, laadprijs < ontlaadprijs).
 
 <details>
@@ -233,9 +233,9 @@ Start op dag 14 zonder 100%-balancering bij 12% SoC met donkere decemberdagen en
 
 Zomer met bescheidener/deels bewolkte PV (`1,6 kW` piek, `cloud_mean=0,55`) en een 10-daagse hittegolf (dagen 21–30) waarin een airco tussen 12:00 en 17:00 `+900 W` verbruikt en het middag-PV-overschot daadwerkelijk opeet. Test dat `middag` na ~3–4 dagen opschuift en VenusPilot tijdig goedkoop uit het net bijlaadt.
 
-- **Financieel (30d):** Energierekening zonder accu `€ 61.27` → Domme zelfconsumptie netto `€ 9.02` (`59.1 kWh` ontladen) → **VenusPilot netto `€ 17.62`** (`93.2 kWh` ontladen, verschil **`+8.60 €`**).
-- **Eerlijke uitsplitsing meerwaarde:** van de totale **`+8.60 €`** netto meerwaarde komt **`+5.62 €`** al uit het maand-brede lagere PV-profiel (`1.6 kW`, `cloud_mean=0.55`, identieke run zónder airco) en **`+2.98 €`** uit het incrementele 10-daagse airco-effect (`+900 W` tussen 12:00–17:00).
-- **Schakelen & 13:15 horizon-sprong:** `7.1` moduswissels/dag (`212` totaal, waarvan `85` bij een prijsverschil `< € 0,015/kWh`); van de `30` dagelijkse 13:15-sprongen leidde `2` keer direct tot een moduswissel op dat kwartier.
+- **Financieel (30d):** Energierekening zonder accu `€ 61.27` → Domme zelfconsumptie netto `€ 9.02` (`59.1 kWh` ontladen) → **VenusPilot netto `€ 17.63`** (`93.5 kWh` ontladen, verschil **`+8.61 €`**).
+- **Eerlijke uitsplitsing meerwaarde:** van de totale **`+8.61 €`** netto meerwaarde komt **`+5.62 €`** al uit het maand-brede lagere PV-profiel (`1.6 kW`, `cloud_mean=0.55`, identieke run zónder airco) en **`+2.99 €`** uit het incrementele 10-daagse airco-effect (`+900 W` tussen 12:00–17:00).
+- **Schakelen & 13:15 horizon-sprong:** `7.2` moduswissels/dag (`216` totaal, waarvan `86` bij een prijsverschil `< € 0,015/kWh`); van de `30` dagelijkse 13:15-sprongen leidde `2` keer direct tot een moduswissel op dat kwartier.
 - **PV-maskering op avond-/dagpieken:** `5.7 kWh` aan werkelijke netafname bleef ongedekt in `NEUTRAAL` (bij `SoC > 30%`) omdat de verwachte PV boven het 5-dagdelenprofiel `load_profile_w` lag (waardoor de LP `net_load = 0` zag).
 - **Sanity checks:** Geen anomalieën (geen ontladen tijdens EV, laadprijs < ontlaadprijs).
 
@@ -244,18 +244,18 @@ Zomer met bescheidener/deels bewolkte PV (`1,6 kW` piek, `cloud_mean=0,55`) en e
 
 | Tijd | Inkoop | Terugl. | PV (W) | Huis+EV (W) | Modus | Accu (W) | SoC | Reden |
 | :---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | :--- |
-| 00:00 | € 0.257 | € 0.128 | 0 | 354 | `NEUTRAAL` | +0 | 44% | Hold — accu bewaren voor duurdere uren (€ 0.43) |
-| 02:00 | € 0.262 | € 0.132 | 0 | 276 | `NEUTRAAL` | +0 | 44% | Hold — accu bewaren voor duurdere uren (€ 0.43) |
-| 04:00 | € 0.263 | € 0.133 | 0 | 314 | `NEUTRAAL` | +0 | 44% | Hold — accu bewaren voor duurdere uren (€ 0.43) |
-| 06:00 | € 0.266 | € 0.135 | 26 | 369 | `NEUTRAAL` | +0 | 44% | Hold — accu bewaren voor duurdere uren (€ 0.43) |
-| 08:00 | € 0.304 | € 0.167 | 244 | 657 | `ONTLADEN` | -413 | 35% | Zelfconsumptie — duur kwartier (€ 0.30/kWh) |
-| 10:00 | € 0.235 | € 0.109 | 437 | 335 | `NEUTRAAL` | +103 | 21% | Hold — accu bewaren voor duurdere uren (€ 0.43) |
-| 12:00 | € 0.083 | € -0.016 | 507 | 1282 | `LADEN` | +800 | 34% | Negatieve EPEX-prijs (€ 0.08/kWh) — laden |
-| 14:00 | € 0.020 | € -0.068 | 715 | 1145 | `LADEN` | +800 | 58% | Negatieve EPEX-prijs (€ 0.02/kWh) — laden |
-| 16:00 | € 0.204 | € 0.084 | 627 | 1228 | `NEUTRAAL` | +0 | 74% | Hold — accu bewaren voor duurdere uren (€ 0.43) |
-| 18:00 | € 0.400 | € 0.246 | 372 | 882 | `ONTLADEN` | -510 | 64% | Zelfconsumptie — duur kwartier (€ 0.40/kWh) |
-| 20:00 | € 0.380 | € 0.229 | 168 | 688 | `ONTLADEN` | -519 | 43% | Zelfconsumptie — duur kwartier (€ 0.38/kWh) |
-| 22:00 | € 0.278 | € 0.145 | 0 | 434 | `ONTLADEN` | -434 | 19% | Zelfconsumptie — duur kwartier (€ 0.28/kWh) |
+| 00:00 | € 0.257 | € 0.128 | 0 | 354 | `NEUTRAAL` | +0 | 57% | Hold — accu bewaren voor duurdere uren (€ 0.43) |
+| 02:00 | € 0.262 | € 0.132 | 0 | 276 | `NEUTRAAL` | +0 | 57% | Hold — accu bewaren voor duurdere uren (€ 0.43) |
+| 04:00 | € 0.263 | € 0.133 | 0 | 314 | `NEUTRAAL` | +0 | 57% | Hold — accu bewaren voor duurdere uren (€ 0.43) |
+| 06:00 | € 0.266 | € 0.135 | 26 | 369 | `NEUTRAAL` | +0 | 57% | Hold — accu bewaren voor duurdere uren (€ 0.43) |
+| 08:00 | € 0.304 | € 0.167 | 244 | 657 | `ONTLADEN` | -413 | 51% | Zelfconsumptie — duur kwartier (€ 0.30/kWh) |
+| 10:00 | € 0.235 | € 0.109 | 437 | 335 | `NEUTRAAL` | +103 | 37% | Hold — accu bewaren voor duurdere uren (€ 0.43) |
+| 12:00 | € 0.083 | € -0.016 | 507 | 1282 | `LADEN` | +800 | 55% | Goedkoop netladen + 100%-balans (€ 0.08/kWh) |
+| 14:00 | € 0.020 | € -0.068 | 715 | 1145 | `LADEN` | +800 | 79% | Goedkoop netladen + 100%-balans (€ 0.02/kWh) |
+| 16:00 | € 0.204 | € 0.084 | 627 | 1228 | `NEUTRAAL` | +0 | 97% | Hold — accu bewaren voor duurdere uren (€ 0.43) |
+| 18:00 | € 0.400 | € 0.246 | 372 | 882 | `ONTLADEN` | -510 | 91% | Zelfconsumptie — duur kwartier (€ 0.40/kWh) |
+| 20:00 | € 0.380 | € 0.229 | 168 | 688 | `ONTLADEN` | -519 | 70% | Zelfconsumptie — duur kwartier (€ 0.38/kWh) |
+| 22:00 | € 0.278 | € 0.145 | 0 | 434 | `ONTLADEN` | -434 | 46% | Zelfconsumptie — duur kwartier (€ 0.28/kWh) |
 
 </details>
 
@@ -267,11 +267,11 @@ Zomer met bescheidener/deels bewolkte PV (`1,6 kW` piek, `cloud_mean=0,55`) en e
 ### Wat overtuigend werkt
 
 1. **Grote meerwaarde in winter & extreme markten:** In de winter (gem. netladen `€ 0.189` vs ontladen `€ 0.441`) en het extreme scenario (`€ 0.197` vs `€ 0.561`) levert VenusPilot respectievelijk **`+12.54 €`** en **`+25.54 €`** netto meerwaarde per maand op t.o.v. domme zelfconsumptie.
-2. **Anti-verlies bij vlakke prijzen (`min_arbitrage_margin_eur = 0.02`):** In het vlakke scenario werd in 30 dagen slechts `6.1 kWh` uit het net geladen (vrijwel uitsluitend de periodieke 100%-balancering), terwijl `75.3 kWh` PV-overschot wel werd opgeslagen.
+2. **Anti-verlies bij vlakke prijzen (`min_arbitrage_margin_eur = 0.02`):** In het vlakke scenario werd in 30 dagen slechts `6.3 kWh` uit het net geladen (vrijwel uitsluitend de periodieke 100%-balancering), terwijl `75.0 kWh` PV-overschot wel werd opgeslagen.
 3. **EV-bescherming werkt 100%:** In het lente-EV scenario voorkomt `EV-PAUZE` dat `21.6 kWh` uit de thuisaccu de auto in stroomt (`0.0 kWh` ontladen tijdens EV), en de gekalibreerde `base_load_w` blijft netjes schoon op `395 W` (waarheid: `370 W`).
 4. **Kalibratie-convergentie is strak en stabiel:** In alle scenario's convergeert `pv_factor` binnen 30 dagen van `0.850` naar `0.899`–`0.901` (waarheid `0.900`), volgt `base_load_w` nauwkeurig de echte basislast en beweegt `measured_rte` rustig richting de werkelijkheid (`81.0%`) zonder ruis.
 5. **Dag-14 hard-balance + piekpauze end-to-end bewezen:** In scenario `hard_balance` werd de dag-14 noodtrigger actief, pauzeerde `10q` in `NEUTRAAL` tijdens prijspieken (met behoud van voortgang) en rondde `4×` succesvol af op 100%.
-6. **Forse reductie van schakelruis & EEPROM-slijtage:** Met `mode_hysteresis_eur = 0.015` en `min_charge_block_quarters = 2` daalden de moduswissels sterk (Winter `7.7/dag`, Vlak `3.4/dag`, Zomer `4.1/dag`).
+6. **Forse reductie van schakelruis & EEPROM-slijtage:** Met `mode_hysteresis_eur = 0.015` en `min_charge_block_quarters = 2` daalden de moduswissels sterk (Winter `7.7/dag`, Vlak `3.7/dag`, Zomer `4.1/dag`).
 
 ### Aandachtspunten voor de 48-uurs Shadow Mode
 
