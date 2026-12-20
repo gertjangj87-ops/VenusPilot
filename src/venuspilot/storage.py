@@ -1,4 +1,4 @@
-"""Module 3a: SQLite WAL-mode persistence with exactly 3 tables."""
+"""Module 3a: SQLite WAL-mode persistence with 4 bounded tables."""
 
 from __future__ import annotations
 
@@ -61,6 +61,23 @@ CREATE TABLE IF NOT EXISTS daily_summary (
     bms_glitches      INTEGER NOT NULL DEFAULT 0,
     p1_stale_seconds  INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS event_log (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    first_seen_utc TEXT NOT NULL,
+    last_seen_utc  TEXT NOT NULL,
+    count          INTEGER NOT NULL DEFAULT 1,
+    level          TEXT NOT NULL,
+    component      TEXT NOT NULL,
+    event          TEXT,
+    message        TEXT NOT NULL,
+    traceback      TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_event_log_last_seen
+    ON event_log (last_seen_utc DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_event_log_dedup
+    ON event_log (component, level, last_seen_utc DESC);
 """
 
 
@@ -81,13 +98,14 @@ def _parse_iso(val: str | None) -> datetime | None:
 
 
 class Storage:
-    """Thin, thread-safe WAL-mode SQLite wrapper for VenusPilot's 3 tables."""
+    """Thin, thread-safe WAL-mode SQLite wrapper for VenusPilot's 4 tables."""
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
         if str(db_path) != ":memory:":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._closed = False
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_db()
@@ -115,6 +133,7 @@ class Storage:
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             self._conn.close()
 
     # ------------------------------------------------------------------
@@ -361,8 +380,8 @@ class Storage:
             parsed = json.loads(raw)
             if isinstance(parsed, list):
                 return {str(x) for x in parsed}
-        except (json.JSONDecodeError, TypeError, ValueError):
-            pass
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            logger.warning("Corrupt load_profile_calibrated_blocks JSON in calibration_state: %s", exc)
         return set()
 
     def load_load_profile(self, cfg: CalibrationConfig) -> dict[str, float]:
@@ -469,8 +488,8 @@ class Storage:
                 vals = [float(x) for x in parsed if math.isfinite(float(x))]
                 if len(vals) >= 92:
                     return vals
-        except (json.JSONDecodeError, TypeError, ValueError):
-            pass
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            logger.warning("Corrupt last_full_day_buy_prices JSON in calibration_state: %s", exc)
         return None
 
     def save_last_plan(self, plan_dict: dict[str, Any], *, now_utc: datetime | None = None) -> None:
@@ -482,7 +501,8 @@ class Storage:
             return None
         try:
             return json.loads(raw)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as exc:
+            logger.warning("Corrupt last_plan_json in calibration_state: %s", exc)
             return None
 
     def save_cached_price_slots(
@@ -669,8 +689,8 @@ class Storage:
             if tmp_path.exists():
                 try:
                     tmp_path.unlink()
-                except OSError:
-                    pass
+                except OSError as cleanup_exc:
+                    logger.debug("Could not remove temp backup %s: %s", tmp_path, cleanup_exc)
             raise
         finally:
             if dst_conn is not None:
@@ -684,8 +704,8 @@ class Storage:
             if tmp_path.exists():
                 try:
                     tmp_path.unlink()
-                except OSError:
-                    pass
+                except OSError as cleanup_exc:
+                    logger.debug("Could not remove temp backup %s: %s", tmp_path, cleanup_exc)
             raise
 
         # Prune older backups, keeping the newest `retention_days`
@@ -697,7 +717,12 @@ class Storage:
             except OSError as exc:
                 logger.warning("Could not remove old backup %s: %s", old_file, exc)
 
-        logger.info("SQLite backup created at %s (%d backup(s) retained)", final_path, min(len(existing), keep))
+        logger.info(
+            "SQLite backup created at %s (%d backup(s) retained)",
+            final_path,
+            min(len(existing), keep),
+            extra={"event": "daily_backup"},
+        )
         return final_path
 
     # ------------------------------------------------------------------
@@ -788,3 +813,174 @@ class Storage:
                 (limit,),
             ).fetchall()
         return [self._row_to_daily_summary(r) for r in reversed(rows)]
+
+    # ------------------------------------------------------------------
+    # Table 4: event_log (bounded persistent log: max 1,000 rows, max 30 days)
+    # ------------------------------------------------------------------
+    def _prune_event_log_locked(
+        self,
+        *,
+        max_rows: int = 1000,
+        retention_days: int = 30,
+        now_utc: datetime | None = None,
+    ) -> int:
+        ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        cutoff = _iso(ts_now - timedelta(days=max(1, int(retention_days))))
+        cur_age = self._conn.execute(
+            "DELETE FROM event_log WHERE last_seen_utc < ?",
+            (cutoff,),
+        )
+        deleted = max(cur_age.rowcount, 0)
+
+        cap = max(1, int(max_rows))
+        row_count = int(self._conn.execute("SELECT COUNT(*) FROM event_log").fetchone()[0])
+        if row_count > cap:
+            cur_cap = self._conn.execute(
+                """
+                DELETE FROM event_log
+                WHERE id NOT IN (
+                    SELECT id FROM event_log
+                    ORDER BY last_seen_utc DESC, id DESC
+                    LIMIT ?
+                )
+                """,
+                (cap,),
+            )
+            deleted += max(cur_cap.rowcount, 0)
+        return deleted
+
+    def prune_event_log(
+        self,
+        *,
+        max_rows: int = 1000,
+        retention_days: int = 30,
+        now_utc: datetime | None = None,
+    ) -> int:
+        """Enforce hard retention caps on `event_log` (max 1,000 rows and max 30 days)."""
+        with self._lock:
+            if self._closed:
+                return 0
+            with self._conn:
+                return self._prune_event_log_locked(
+                    max_rows=max_rows,
+                    retention_days=retention_days,
+                    now_utc=now_utc,
+                )
+
+    def save_event_log(
+        self,
+        *,
+        level: str,
+        component: str,
+        message: str,
+        event: str | None = None,
+        traceback_text: str | None = None,
+        now_utc: datetime | None = None,
+        dedup_window_s: float = 300.0,
+        max_rows: int = 1000,
+        retention_days: int = 30,
+    ) -> int:
+        """Insert or deduplicate (within 5 min) an event_log entry and enforce hard table bounds."""
+        ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        ts_iso = _iso(ts_now)
+        dedup_cutoff = _iso(ts_now - timedelta(seconds=max(0.0, float(dedup_window_s))))
+        norm_level = level.upper()
+
+        with self._lock:
+            if self._closed:
+                return 0
+            with self._conn:
+                existing = self._conn.execute(
+                    """
+                    SELECT id FROM event_log
+                    WHERE component = ? AND level = ? AND message = ? AND last_seen_utc >= ?
+                    ORDER BY last_seen_utc DESC, id DESC
+                    LIMIT 1
+                    """,
+                    (component, norm_level, message, dedup_cutoff),
+                ).fetchone()
+
+                if existing is not None:
+                    row_id = int(existing["id"])
+                    self._conn.execute(
+                        """
+                        UPDATE event_log
+                        SET count = count + 1,
+                            last_seen_utc = ?,
+                            event = COALESCE(?, event),
+                            traceback = COALESCE(?, traceback)
+                        WHERE id = ?
+                        """,
+                        (ts_iso, event, traceback_text, row_id),
+                    )
+                else:
+                    cur = self._conn.execute(
+                        """
+                        INSERT INTO event_log (
+                            first_seen_utc, last_seen_utc, count, level, component,
+                            event, message, traceback
+                        ) VALUES (?, ?, 1, ?, ?, ?, ?, ?)
+                        """,
+                        (ts_iso, ts_iso, norm_level, component, event, message, traceback_text),
+                    )
+                    row_id = int(cur.lastrowid or 0)
+
+                self._prune_event_log_locked(
+                    max_rows=max_rows,
+                    retention_days=retention_days,
+                    now_utc=ts_now,
+                )
+                return row_id
+
+    def get_event_logs(
+        self,
+        *,
+        min_level: str = "WARNING",
+        component: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Query persisted `event_log` rows sorted newest first (`last_seen_utc DESC`)."""
+        level_ranks = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40, "CRITICAL": 50}
+        min_rank = level_ranks.get(min_level.upper(), 30)
+        allowed_levels = [lvl for lvl, rank in level_ranks.items() if rank >= min_rank]
+        placeholders = ",".join("?" for _ in allowed_levels)
+        params: list[Any] = list(allowed_levels)
+
+        where = f"level IN ({placeholders})"
+        if component and component.strip():
+            comp = component.strip().lower()
+            short_comp = comp.removeprefix("venuspilot.")
+            where += " AND (LOWER(component) = ? OR LOWER(component) = ?)"
+            params.extend([comp, short_comp])
+
+        capped_limit = max(1, min(int(limit), 500))
+        params.append(capped_limit)
+
+        with self._lock:
+            if self._closed:
+                return []
+            rows = self._conn.execute(
+                f"""
+                SELECT first_seen_utc, last_seen_utc, count, level, component, event, message, traceback
+                FROM event_log
+                WHERE {where}
+                ORDER BY last_seen_utc DESC, id DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+
+        return [
+            {
+                "source": "db",
+                "first_seen_utc": str(r["first_seen_utc"]),
+                "last_seen_utc": str(r["last_seen_utc"]),
+                "count": int(r["count"]),
+                "level": str(r["level"]),
+                "component": str(r["component"]),
+                "event": str(r["event"]) if r["event"] is not None else None,
+                "message": str(r["message"]),
+                "traceback": str(r["traceback"]) if r["traceback"] is not None else None,
+            }
+            for r in rows
+        ]

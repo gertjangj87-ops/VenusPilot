@@ -19,7 +19,7 @@ from venuspilot.config import BatteryConfig, CalibrationConfig, LoadProfileBlock
 from venuspilot.storage import Storage
 
 
-def test_sqlite_has_exactly_three_tables_and_preserves_live_15m_rows(tmp_path) -> None:
+def test_sqlite_has_four_tables_and_preserves_live_15m_rows(tmp_path) -> None:
     db_file = tmp_path / "test.db"
     storage = Storage(db_file)
     try:
@@ -29,7 +29,7 @@ def test_sqlite_has_exactly_three_tables_and_preserves_live_15m_rows(tmp_path) -
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
             ).fetchall()
         }
-        assert tables == {"telemetry_15m", "calibration_state", "daily_summary"}
+        assert tables == {"telemetry_15m", "calibration_state", "daily_summary", "event_log"}
 
         slot = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
         # Live 15m row recorded by VenusPilot (no live PV yet)

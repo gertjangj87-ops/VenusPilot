@@ -27,6 +27,7 @@ from fastapi import FastAPI, Query
 from fastapi.responses import JSONResponse
 
 from venuspilot.config import P1BridgeConfig, load_settings
+from venuspilot.logging_utils import configure_logging
 from venuspilot.models import P1Reading
 
 logger = logging.getLogger("venuspilot.p1_bridge")
@@ -368,12 +369,27 @@ async def consume_dongle_websocket(
         except asyncio.CancelledError:
             state.connected = False
             raise
-        except Exception as exc:
+        except (ConnectionError, OSError, websockets.exceptions.WebSocketException) as exc:
             state.connected = False
             state.reconnects += 1
             state.last_error = str(exc)
             logger.warning(
                 "Dongle WebSocket disconnected (%s); retrying in %.1fs (attempt #%d)",
+                exc,
+                backoff_s,
+                state.reconnects,
+            )
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=backoff_s)
+            except asyncio.TimeoutError:
+                pass
+            backoff_s = min(30.0, backoff_s * 2.0)
+        except Exception as exc:
+            state.connected = False
+            state.reconnects += 1
+            state.last_error = str(exc)
+            logger.exception(
+                "Unexpected error in Dongle WebSocket loop (%s); retrying in %.1fs (attempt #%d)",
                 exc,
                 backoff_s,
                 state.reconnects,
@@ -407,6 +423,7 @@ def create_p1_bridge_app(
             "Background task '%s' exited unexpectedly (exc=%r); sending SIGTERM for clean restart",
             done_task.get_name(),
             exc,
+            exc_info=exc,
         )
         os.kill(os.getpid(), signal.SIGTERM)
 
@@ -473,24 +490,25 @@ def create_p1_bridge_app(
 
 def run() -> None:
     settings = load_settings()
-    logging.basicConfig(
-        level=getattr(logging, settings.log_level, logging.INFO),
-        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
-    )
-    app, _ = create_p1_bridge_app(settings.p1_bridge, start_ws_task=True)
-    logger.info(
-        "Starting P1-Bridge on %s:%d (dongle=%s)",
-        settings.p1_bridge.listen_host,
-        settings.p1_bridge.listen_port,
-        settings.p1_bridge.dongle_ws_url,
-    )
-    uvicorn.run(
-        app,
-        host=settings.p1_bridge.listen_host,
-        port=settings.p1_bridge.listen_port,
-        log_level=settings.log_level.lower(),
-        access_log=False,
-    )
+    configure_logging(settings.log_level, attach_ring_buffer=False)
+    try:
+        app, _ = create_p1_bridge_app(settings.p1_bridge, start_ws_task=True)
+        logger.info(
+            "Starting P1-Bridge on %s:%d (dongle=%s)",
+            settings.p1_bridge.listen_host,
+            settings.p1_bridge.listen_port,
+            settings.p1_bridge.dongle_ws_url,
+        )
+        uvicorn.run(
+            app,
+            host=settings.p1_bridge.listen_host,
+            port=settings.p1_bridge.listen_port,
+            log_level=settings.log_level.lower(),
+            access_log=False,
+        )
+    except Exception:
+        logger.exception("Fatal unhandled error in P1-Bridge service")
+        raise
 
 
 if __name__ == "__main__":

@@ -371,6 +371,7 @@ curl -s http://127.0.0.1:8080/api/status
 
 - Open `http://<docker-host-ip>:52500` in je browser: je ziet het **AstraMeter**-dashboard met actuele wattages uit `p1-bridge` (en read-only vanwege `DASHBOARD_ALLOW_WRITE = False`).
 - Open `http://<docker-host-ip>:8080/schedule`: je ziet de badge `SHADOW MODE` en het 36-uurs plan.
+- Open `http://<docker-host-ip>:8080/docs`: interactieve Swagger UI om alle endpoints te bekijken en te testen (klik op **Authorize** en vul je `WEBHOOK_SECRET` in voor `GET /api/logs`, `POST /api/ev` en `POST /api/override`).
 
 ### 7.2 Virtuele CT002 koppelen in de Marstek-app
 
@@ -448,6 +449,9 @@ curl -X POST http://<docker-host-ip>:8080/api/override \
 ### 8.3 Rapportage, regret-analyse en updates
 
 ```bash
+# Recente waarschuwingen, fouten en mijlpaal-events opvragen via de HTTP-API (met secret-masking)
+curl -s -H "X-API-Key: <WEBHOOK_SECRET>" "http://<docker-host-ip>:8080/api/logs?source=all&level=INFO&limit=50"
+
 # Weekrapportage (bruto/netto besparing, Modbus-writes, BMS-glitches, P1-stale, kalibratie)
 docker compose run --rm venuspilot python -m venuspilot.cli report --days 7
 

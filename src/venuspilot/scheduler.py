@@ -41,6 +41,13 @@ from venuspilot.fetcher import (
     fetch_pv_forecast,
 )
 from venuspilot.homey import HomeyClient
+from venuspilot.logging_utils import (
+    EVENT_LOG_MAX_ROWS,
+    EVENT_LOG_RETENTION_DAYS,
+    RingBufferLogHandler,
+    attach_ring_buffer_handler,
+    detach_ring_buffer_handler,
+)
 from venuspilot.modbus import FORCE_MODE_STOP, MarstekModbusDriver, ModeCommand
 from venuspilot.models import (
     BatteryMode,
@@ -281,9 +288,14 @@ class VenusPilotEngine:
         modbus: MarstekModbusDriver | None = None,
         homey: HomeyClient | None = None,
         http_client: httpx.AsyncClient | None = None,
+        log_handler: RingBufferLogHandler | None = None,
     ) -> None:
         self.settings = settings
         self.storage = storage or Storage(settings.storage.db_path)
+        self.log_handler: RingBufferLogHandler = log_handler or RingBufferLogHandler()
+        self.log_handler.register_secrets(settings.api.webhook_secret, settings.homey.api_key)
+        self.log_handler.attach_storage(self.storage)
+        attach_ring_buffer_handler(self.log_handler, logger_name="venuspilot")
         self.modbus = modbus or MarstekModbusDriver(settings.modbus, settings.battery)
         self.homey = homey or HomeyClient(settings.homey, client=http_client)
         self._http = http_client or httpx.AsyncClient(timeout=15.0)
@@ -458,6 +470,7 @@ class VenusPilotEngine:
             "Background task '%s' exited unexpectedly (exc=%r); sending SIGTERM for clean restart",
             task.get_name(),
             exc,
+            exc_info=exc,
         )
         os.kill(os.getpid(), signal.SIGTERM)
 
@@ -472,6 +485,7 @@ class VenusPilotEngine:
             self.settings.modbus.dry_run,
             self.settings.modbus.host,
             self.settings.modbus.port,
+            extra={"event": "engine_start"},
         )
         if not self.settings.api.webhook_secret:
             if self.settings.modbus.dry_run:
@@ -532,9 +546,12 @@ class VenusPilotEngine:
             self._accumulator.flush(self.storage, final=False)
         except sqlite3.Error as exc:
             logger.error("SQLite error during clean shutdown flush: %s", exc)
+        logger.info("Stopping VenusPilot engine", extra={"event": "engine_stop"})
         await self.modbus.close()
         if self._owns_http:
             await self._http.aclose()
+        detach_ring_buffer_handler(self.log_handler, logger_name="venuspilot")
+        self.log_handler.attach_storage(None)
         self.storage.close()
 
     def _persist_balance_progress_if_changed(
@@ -645,7 +662,11 @@ class VenusPilotEngine:
                     )
                 await asyncio.to_thread(self.storage.set_states_atomic, state_items, now_utc=now_utc)
                 if not was_charging:
-                    logger.info("EV charging started (%.0f W) -> immediate replan", self.ev_power_w)
+                    logger.info(
+                        "EV charging started (%.0f W) -> immediate replan",
+                        self.ev_power_w,
+                        extra={"event": "ev_pause"},
+                    )
                     _, _ = await self._replan_and_apply_locked(pending_alerts=pending_alerts)
                     should_push = True
                 result = {
@@ -706,7 +727,11 @@ class VenusPilotEngine:
             async with self._plan_lock:
                 if self.ev_charging and self.ev_release_at_utc is not None:
                     await self._clear_ev_state_async(datetime.now(timezone.utc))
-                    logger.info("EV_PAUSE released after %.0fs debounce -> replanning", delay_s)
+                    logger.info(
+                        "EV_PAUSE released after %.0fs debounce -> replanning",
+                        delay_s,
+                        extra={"event": "ev_resume"},
+                    )
                     _, _ = await self._replan_and_apply_locked(pending_alerts=pending_alerts)
                     released = True
             await self._dispatch_post_lock(should_push=released, pending_alerts=pending_alerts)
@@ -833,7 +858,10 @@ class VenusPilotEngine:
             upper_mode = mode.strip().upper()
             if upper_mode == "AUTO":
                 self.override = None
-                logger.info("Manual override cleared -> returning to AUTO")
+                logger.info(
+                    "Manual override cleared -> returning to AUTO",
+                    extra={"event": "manual_override"},
+                )
                 _, _ = await self._replan_and_apply_locked(pending_alerts=pending_alerts)
                 result = {
                     "override": None,
@@ -884,7 +912,12 @@ class VenusPilotEngine:
                         parsed_mode.value,
                     )
                 else:
-                    logger.info("Manual override set: %s until %s", parsed_mode.value, until.isoformat())
+                    logger.info(
+                        "Manual override set: %s until %s",
+                        parsed_mode.value,
+                        until.isoformat(),
+                        extra={"event": "manual_override"},
+                    )
                 await self._apply_current_command(pending_alerts=pending_alerts)
                 result = {
                     "override": {"mode": parsed_mode.value, "until_utc": until.isoformat()},
@@ -1068,6 +1101,12 @@ class VenusPilotEngine:
                         )
                         self._balanced_today = True
                         just_balanced = True
+                        logger.info(
+                            "100%% LFP cell balance completed (SoC=%.1f%%, AC=%+d W)",
+                            telemetry.soc_filtered_pct,
+                            telemetry.ac_power_w,
+                            extra={"event": "balance_complete"},
+                        )
 
                     await asyncio.to_thread(self._persist_balance_progress_if_changed, now_utc=now_utc)
 
@@ -1472,6 +1511,14 @@ class VenusPilotEngine:
                 self._last_actual_mode_quarter = cur_q
         except sqlite3.Error as exc:
             logger.error("SQLite error persisting active_mode %s: %s", actual_label, exc)
+        if self.active_mode != prev_mode:
+            logger.info(
+                "Mode changed: %s -> %s (%s)",
+                prev_mode.value,
+                self.active_mode.value,
+                cmd.reason or "planned",
+                extra={"event": "mode_change"},
+            )
         return self.active_mode != prev_mode
 
     # ------------------------------------------------------------------
@@ -1543,6 +1590,11 @@ class VenusPilotEngine:
             )
             self.storage.save_daily_counters(counter_snapshot, max_days=3, now_utc=counter_ts)
             pruned = self.storage.prune_old_telemetry(self.settings.storage.retention_days, now_utc=now_utc)
+            self.storage.prune_event_log(
+                max_rows=EVENT_LOG_MAX_ROWS,
+                retention_days=EVENT_LOG_RETENTION_DAYS,
+                now_utc=now_utc,
+            )
             self.storage.wal_checkpoint_truncate()
             return summary, pruned
 
@@ -1557,6 +1609,7 @@ class VenusPilotEngine:
             summary.pv_pred_kwh,
             summary.modbus_writes,
             pruned,
+            extra={"event": "daily_calibration"},
         )
 
     async def run_daily_backup(self, *, day_str: str | None = None) -> Path | None:

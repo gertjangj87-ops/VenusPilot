@@ -52,8 +52,23 @@ The stack consists of three Docker containers:
    - Fetches 15-minute EPEX prices (96 quarters/day via EnergyZero Public v1) and Open-Meteo 15m GTI forecasts, caching both in SQLite so restarts during external API outages continue planning seamlessly.
    - Solves the 36-hour LP every 15 minutes (`:00/:15/:30/:45 + 3s`) and on EV events in AC-dischargeable kWh (`0..4.70 kWh` over `12%..100%` SoC). Pre-configured for 2027 Zonneplan tariffs (`1.21 * epex + 0.1265` buy, `epex + 0.0200` export) and `€ 0.06/kWh` wear per discharged kWh (`allow_grid_export_arbitrage` is fail-closed disabled at 800 W).
    - Drives the Marstek via Modbus TCP (`:502`, with `timeout=2s`, `retries=0`, `reconnect_delay=0`, and TCP keepalives) with `42011 TARGET_SOC` crash safety, per-register write-on-change, read-back verification, drift circuit breaker, BMS 0% glitch filtering, and 7–14 day 100% cell balancing.
-   - Calibrates the 5-block load profile (`load_profile_w`, median of 7 daily means), physical `pv_factor`, and SoC-compensated `measured_rte` in SQLite (WAL, 3 tables), with automated daily backups at `03:20` (7-day retention).
-   - Pushes 7 fields (`Base load` = `night` block) to a Homey Advanced Virtual Device via a Homey Local API Key and serves `/schedule` as a single-request, zero-`innerHTML` iframe widget for Homey Dashboard.
+   - Calibrates the 5-block load profile (`load_profile_w`, median of 7 daily means), physical `pv_factor`, and SoC-compensated `measured_rte` in SQLite (WAL, 4 tables incl. bounded `event_log`), with automated daily backups at `03:20` (7-day retention).
+   - Pushes 7 fields (`Base load` = `night` block) to a Homey Advanced Virtual Device via a Homey Local API Key, serves `/schedule` as a single-request, zero-`innerHTML` iframe widget for Homey Dashboard, and exposes bounded logs (`GET /api/logs`) plus interactive Swagger UI (`/docs`).
+
+## HTTP API & Interactive Swagger (`/docs`)
+
+VenusPilot serves its local LAN API on port `8080` with interactive OpenAPI documentation at `http://<host-ip>:8080/docs` (Swagger UI, with **Authorize** for `X-API-Key`), `/redoc`, and `/openapi.json`:
+
+| Method & Path | Auth (`X-API-Key`) | Purpose |
+| :--- | :---: | :--- |
+| `GET /health` | No | Process & background-loop liveness (`200` / `503`) |
+| `GET /api/status` | No | Live battery telemetry, P1 reading, calibration, EV & override state |
+| `GET /api/schedule` | No | Current 36-hour LP schedule + widget status fields (single request) |
+| `GET /schedule` | No | Self-contained HTML/SVG dashboard iframe for Homey |
+| `GET /api/logs` | Yes | Query bounded in-memory ring buffer (`memory`) & SQLite `event_log` (`db`) with secret masking |
+| `POST /api/ev` | Yes | EV charging start (`EV_PAUSE` `< 1 s`) / stop (`45 s` debounce) webhook |
+| `POST /api/override` | Yes | Temporary manual override (`AUTO`, `CHARGE`, `HOLD`, `DISCHARGE`) |
+| `GET /docs`, `/redoc`, `/openapi.json` | No | Interactive Swagger UI, ReDoc, and OpenAPI JSON schema |
 
 ## Documentation
 

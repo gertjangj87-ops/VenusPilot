@@ -52,8 +52,23 @@ Het geheel bestaat uit drie Docker-containers:
    - Haalt 15-minuten EPEX-prijzen (96 per dag via EnergyZero Public v1) en Open-Meteo 15m GTI op, en cachet beide in SQLite zodat herstarts tijdens een tijdelijke API-storing gewoon doorplannen.
    - Berekent elk kwartier (`:00/:15/:30/:45 + 3s`) en bij EV-events het 36-uurs plan met SciPy HiGHS in AC-ontlaadbare kWh (`0..4,70 kWh` over `12%..100%` SoC). Standaard ingesteld op 2027 Zonneplan-tarieven (`1.21 * epex + 0.1265` inkoop, `epex + 0.0200` teruglevering) en `€ 0,06/kWh` afschrijving per ontladen kWh. (`allow_grid_export_arbitrage` is fail-closed geblokkeerd op 800 W.)
    - Stuurt de Marstek aan via Modbus TCP (`:502`, met `timeout=2s`, `retries=0`, `reconnect_delay=0` en TCP-keepalives) met `42011 TARGET_SOC` als crash-vangnet, per-register write-on-change, read-back controle, drift circuit breaker, een BMS 0%-glitchfilter en 7–14-daagse 100%-celbalancering.
-   - Kalibreert het 5-dagdelenprofiel (`load_profile_w`, mediaan van 7 daggemiddelden), de fysieke `pv_factor` en de SoC-gecompenseerde `measured_rte` in SQLite (WAL, 3 tabellen), en maakt dagelijks om `03:20` een schone SQLite-backup (7 dagen bewaard).
-   - Pusht 7 waarden (waarbij `Base load` het `night`-blok is) naar een Homey Advanced Virtual Device via een Homey Local API Key, en biedt `/schedule` aan als iframe voor het Homey Dashboard (1 HTTP-request, nul `innerHTML`).
+   - Kalibreert het 5-dagdelenprofiel (`load_profile_w`, mediaan van 7 daggemiddelden), de fysieke `pv_factor` en de SoC-gecompenseerde `measured_rte` in SQLite (WAL, 4 tabellen incl. begrensde `event_log`), en maakt dagelijks om `03:20` een schone SQLite-backup (7 dagen bewaard).
+   - Pusht 7 waarden (waarbij `Base load` het `night`-blok is) naar een Homey Advanced Virtual Device via een Homey Local API Key, biedt `/schedule` aan als iframe voor het Homey Dashboard (1 HTTP-request, nul `innerHTML`), en ontsluit begrensde logs (`GET /api/logs`) plus interactieve Swagger UI (`/docs`).
+
+## HTTP-API en interactieve Swagger (`/docs`)
+
+VenusPilot serveert zijn lokale LAN-API op poort `8080` met interactieve OpenAPI-documentatie op `http://<host-ip>:8080/docs` (Swagger UI, inclusief **Authorize** voor `X-API-Key`), `/redoc` en `/openapi.json`:
+
+| Methode & pad | Auth (`X-API-Key`) | Doel |
+| :--- | :---: | :--- |
+| `GET /health` | Nee | Proces- en liveness-check (`200` / `503`) |
+| `GET /api/status` | Nee | Live batterijtelemetrie, P1-meting, kalibratie, EV- en override-status |
+| `GET /api/schedule` | Nee | Actueel 36-uurs LP-plan + widget-statusvelden (1 request) |
+| `GET /schedule` | Nee | Zelfstandige HTML/SVG-widget voor Homey Dashboard |
+| `GET /api/logs` | Ja | Read-only log-query over ringbuffer (`memory`) & SQLite `event_log` (`db`) met secret-masking |
+| `POST /api/ev` | Ja | EV-laadsessie start (`EV_PAUSE` `< 1 s`) / stop (`45 s` debounce) webhook |
+| `POST /api/override` | Ja | Tijdelijke handmatige override (`AUTO`, `CHARGE`, `HOLD`, `DISCHARGE`) |
+| `GET /docs`, `/redoc`, `/openapi.json` | Nee | Interactieve Swagger UI, ReDoc en OpenAPI JSON-schema |
 
 ## Nederlandse & Engelstalige documentatie
 
