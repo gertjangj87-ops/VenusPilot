@@ -68,16 +68,20 @@ WebSocket-pakketten kunnen op willekeurige plekken zijn opgeknipt. `DsmrStreamBu
 
 Slimme 3-fasenmeters geven zowel losse fasevermogens (`21.7.0`, `41.7.0`, `61.7.0`) als het al door de meter gesaldeerde totaalvermogen door. `parse_dsmr_telegram()` gebruikt alleen de totaalregisters:
 
-$$P_{\text{net}} = \big(\text{OBIS } \texttt{1-0:1.7.0} - \text{OBIS } \texttt{1-0:2.7.0}\big) \times 1000\text{ W}$$
+```math
+P_{\text{net}} = \big(\text{OBIS } \texttt{1-0:1.7.0} - \text{OBIS } \texttt{1-0:2.7.0}\big) \times 1000\text{ W}
+```
 
 - Positief (`+`): netto afname uit het net (het huis vraagt stroom).
 - Negatief (`-`): netto teruglevering naar het net (zonoverschot).
-- Telegrammen met $|P_{\text{net}}| > 30\,000\text{ W}$ (instelbaar via `max_plausible_power_w`, grofweg 3×25 A plus marge) of ontbrekende totaalregisters worden afgekeurd. Er wordt nooit teruggevallen op het optellen van losse fasen.
-- De cumulatieve kWh-tellers (`1.8.1`, `1.8.2`, `2.8.1`, `2.8.2`) worden meegeparsed en via `/api/p1` aangeboden. Bij het afsluiten van elk kwartier berekent `venuspilot` de exacte `grid_avg_w` primair uit de tellerdelta over monotonische tijd ($\Delta t_s$, zodat NTP-sprongen geen invloed hebben):
+- Telegrammen met $`\vert{}P_{\text{net}}\vert{} > 30\,000\text{ W}`$ (instelbaar via `max_plausible_power_w`, grofweg 3×25 A plus marge) of ontbrekende totaalregisters worden afgekeurd. Er wordt nooit teruggevallen op het optellen van losse fasen.
+- De cumulatieve kWh-tellers (`1.8.1`, `1.8.2`, `2.8.1`, `2.8.2`) worden meegeparsed en via `/api/p1` aangeboden. Bij het afsluiten van elk kwartier berekent `venuspilot` de exacte `grid_avg_w` primair uit de tellerdelta over monotonische tijd ($`\Delta t_s`$, zodat NTP-sprongen geen invloed hebben):
 
-  $$\Delta E_{\text{net}} = (1.8.1 + 1.8.2 - 2.8.1 - 2.8.2)_{\text{eind}} - (1.8.1 + 1.8.2 - 2.8.1 - 2.8.2)_{\text{start}}, \quad P_{\text{grid,avg}} = \Delta E_{\text{net}} \cdot \frac{3\,600\,000}{\Delta t_s}\text{ W}$$
+  ```math
+  \Delta E_{\text{net}} = (1.8.1 + 1.8.2 - 2.8.1 - 2.8.2)_{\text{eind}} - (1.8.1 + 1.8.2 - 2.8.1 - 2.8.2)_{\text{start}}, \quad P_{\text{grid,avg}} = \Delta E_{\text{net}} \cdot \frac{3\,600\,000}{\Delta t_s}\text{ W}
+  ```
 
-  Die tellerdelta wordt alleen gebruikt als $720\text{ s} \le \Delta t_s \le 960\text{ s}$, het sluitmoment binnen `±90 s` van `slot_start + 15 min` valt en $|\Delta E_{\text{net}}| \le 10\text{ kWh}$. Anders valt `QuarterAccumulator` terug op het gemiddelde van de 30s-samples.
+  Die tellerdelta wordt alleen gebruikt als $`720\text{ s} \le \Delta t_s \le 960\text{ s}`$, het sluitmoment binnen `±90 s` van `slot_start + 15 min` valt en $`\vert{}\Delta E_{\text{net}}\vert{} \le 10\text{ kWh}`$. Anders valt `QuarterAccumulator` terug op het gemiddelde van de 30s-samples.
 
 ### 2.3 Verouderde data, reconnects en logging
 
@@ -98,19 +102,23 @@ $$P_{\text{net}} = \big(\text{OBIS } \texttt{1-0:1.7.0} - \text{OBIS } \texttt{1
 | Bron | Endpoint en parameters | Resolutie | Validatie, uitlijning en fallback |
 | :--- | :--- | :--- | :--- |
 | EPEX-kwartierprijzen | `https://public.api.energyzero.nl/public/v1/prices` (`energyType=ENERGY_TYPE_ELECTRICITY`, `interval=INTERVAL_QUARTER`) | 96 kwartieren/dag (kale EPEX `base`) | Controleert elk item met `math.isfinite()` (losse `null`/`NaN`/`Inf`-waarden worden overgeslagen in plaats van de hele response weg te gooien). Bewaart alle 96 kwartieren van vandaag (`include_past_today=True`) en slaat de laatste volledige dag op in SQLite als fallback voor `v_end`. Logt het aantal kwartieren per lokale dag en waarschuwt bij een afwijking van `96` (`92`/`100` bij zomer-/wintertijd). Bij uitval valt de code terug op het legacy-endpoint (4×15m expansie). |
-| Open-Meteo PV | `https://api.open-meteo.com/v1/forecast` (`minutely_15=global_tilted_irradiance`, `timezone=UTC`, `forecast_days=3`) | 15 min in UTC (`-15 min` uitgelijnd) | Open-Meteo `global_tilted_irradiance` is het gemiddelde over het voorafgaande kwartier (`12:00Z` = `11:45Z–12:00Z`), terwijl EPEX-slots op de start van het kwartier staan (`11:45Z`). `_align_open_meteo_quarter_start()` verschuift elke timestamp daarom `-15 min` en zet `null`/`NaN`/`Inf` om naar `0.0`. Ruwe voorspelling: $P_{\text{pv,raw}}(t) = \sum_s \text{GTI}_s(t) \cdot \text{kWp}_s$. Azimuth bij Open-Meteo: `0 = Zuid`, `-90 = Oost`, `+90 = West`. |
+| Open-Meteo PV | `https://api.open-meteo.com/v1/forecast` (`minutely_15=global_tilted_irradiance`, `timezone=UTC`, `forecast_days=3`) | 15 min in UTC (`-15 min` uitgelijnd) | Open-Meteo `global_tilted_irradiance` is het gemiddelde over het voorafgaande kwartier (`12:00Z` = `11:45Z–12:00Z`), terwijl EPEX-slots op de start van het kwartier staan (`11:45Z`). `_align_open_meteo_quarter_start()` verschuift elke timestamp daarom `-15 min` en zet `null`/`NaN`/`Inf` om naar `0.0`. Ruwe voorspelling: $`P_{\text{pv,raw}}(t) = \sum_s \text{GTI}_s(t) \cdot \text{kWp}_s`$. Azimuth bij Open-Meteo: `0 = Zuid`, `-90 = Oost`, `+90 = West`. |
 | Homey Insights | `GET /api/manager/insights/log/<quote(uri)>/<quote(id)>/entry?resolution=last7Days` | 1 uur (7d) of live poll | Draait één keer per dag om `03:10` (plus bij koude start). `<uri>` en `<id>` worden percent-encoded met `urllib.parse.quote`. Ondersteunt ISO-8601 strings en integer epoch-milliseconden, waarschuwt als `unit` afwijkt van `"W"`, en vult aan via `INSERT OR IGNORE` en `UPDATE ... WHERE IS NULL`. |
 
 ### 3.2 Zonneplan 2027-tariefformule (zonder saldering)
 
 Omdat saldering per 2027 vervalt, rekent VenusPilot met aparte inkoop- en terugleverprijzen. Alle constanten zijn aan te passen in `config.yaml`:
 
-$$p_{\text{buy}}(t) = (1 + \text{BTW}) \cdot p_{\text{spot}}(t) + c_{\text{inkoop}} + c_{\text{EB}} = 1{,}21 \cdot p_{\text{spot}}(t) + 0{,}1265$$
+```math
+p_{\text{buy}}(t) = (1 + \text{BTW}) \cdot p_{\text{spot}}(t) + c_{\text{inkoop}} + c_{\text{EB}} = 1{,}21 \cdot p_{\text{spot}}(t) + 0{,}1265
+```
 
-$$p_{\text{sell}}(t) = p_{\text{spot}}(t) + c_{\text{bonus}} = p_{\text{spot}}(t) + 0{,}0200$$
+```math
+p_{\text{sell}}(t) = p_{\text{spot}}(t) + c_{\text{bonus}} = p_{\text{spot}}(t) + 0{,}0200
+```
 
 - `0,0200` (inkoopvergoeding) en `0,1065` (energiebelasting) zijn al inclusief btw. De factor `1,21` gaat dus alleen over de kale EPEX-prijs.
-- Op $p_{\text{sell}}$ zit geen `max(0, ...)`-clamp. Zakt de kale EPEX-prijs onder `-€ 0,02/kWh` (bijvoorbeeld `-€ 0,10/kWh`, dus $p_{\text{sell}} = -€\ 0{,}08/\text{kWh}$), dan ziet de planner dat terugleveren geld kost en geeft hij voorrang aan het opslaan van zonoverschot.
+- Op $`p_{\text{sell}}`$ zit geen `max(0, ...)`-clamp. Zakt de kale EPEX-prijs onder `-€ 0,02/kWh` (bijvoorbeeld `-€ 0,10/kWh`, dus $`p_{\text{sell}} = -€\ 0{,}08/\text{kWh}`$), dan ziet de planner dat terugleveren geld kost en geeft hij voorrang aan het opslaan van zonoverschot.
 
 ### 3.3 Accucapaciteitsmodel (geen dubbele DoD)
 
@@ -119,64 +127,83 @@ In [config.py](../src/venuspilot/config.py) wordt onderscheid gemaakt tussen twe
 - `nominal_capacity_kwh = 5.12`: celcapaciteit volgens de datasheet.
 - `usable_capacity_kwh = 4.70`: werkelijk AC-ontlaadbare energie bij `800 W` over het bruikbare SoC-bereik (`min_soc_pct = 12%` t/m `max_soc_pct = 100%`).
 
-De accustatus $e_t$ in het Linear Program wordt direct in AC-ontlaadbare kWh uitgedrukt ($e_t \in [0;\; 4{,}70]$):
+De accustatus $`e_t`$ in het Linear Program wordt direct in AC-ontlaadbare kWh uitgedrukt ($`e_t \in [0;\; 4{,}70]`$):
 
-$$e_{\text{usable}}(\text{SoC}) = \text{clip}\!\left(\frac{\text{SoC} - 12}{100 - 12},\; 0,\; 1\right) \cdot 4{,}70$$
+```math
+e_{\text{usable}}(\text{SoC}) = \text{clip}\!\left(\frac{\text{SoC} - 12}{100 - 12},\; 0,\; 1\right) \cdot 4{,}70
+```
 
-$$e_{t+1} = e_t + \text{RTE} \cdot (c_{\text{grid}, t} + c_{\text{pv}, t}) - d_t$$
+```math
+e_{t+1} = e_t + \text{RTE} \cdot (c_{\text{grid}, t} + c_{\text{pv}, t}) - d_t
+```
 
-Omdat laden direct met `measured_rte` wordt vermenigvuldigd en ontladen $d_t$ 1-op-1 van `0..4,70 kWh` afgaat, drukken DoD (88%) en $\sqrt{\text{RTE}}$ de bruikbare capaciteit nooit dubbel omlaag.
+Omdat laden direct met `measured_rte` wordt vermenigvuldigd en ontladen $`d_t`$ 1-op-1 van `0..4,70 kWh` afgaat, drukken DoD (88%) en $`\sqrt{\text{RTE}}`$ de bruikbare capaciteit nooit dubbel omlaag.
 
 ### 3.4 LP-formulering (`planner.py`, SciPy HiGHS)
 
-Elk kwartier op `:00/:15/:30/:45 + 3s` (en direct bij een EV-event) bouwt `build_plan()` een sparse Linear Program over alle beschikbare kwartieren $t \in \{0, \dots, N-1\}$ ($N \le 144$, maximaal 36 uur). De oplostijd is ongeveer 2 tot 5 ms.
+Elk kwartier op `:00/:15/:30/:45 + 3s` (en direct bij een EV-event) bouwt `build_plan()` een sparse Linear Program over alle beschikbare kwartieren $`t \in \{0, \dots, N-1\}`$ ($`N \le 144`$, maximaal 36 uur). De oplostijd is ongeveer 2 tot 5 ms.
 
-**Voorspelde stromen per kwartier ($\Delta t = 0{,}25\text{ u}$):**
-- Huisvraag per dagdeel (lokale tijd `Europe/Amsterdam`): $L_t = \text{load\_profile\_w}[\text{dagdeel}(t)] \cdot 0{,}25 / 1000$. De vijf instelbare dagdelen zijn `nacht` (00–07), `ochtend` (07–12), `middag` (12–17), `avondpiek` (17–21) en `late_avond` (21–24). Ontbreekt het profiel, dan valt hij terug op `base_load_w`.
-- PV-opwek: $S_t = (P_{\text{pv,raw}}(t) \cdot \text{pv\_factor}) \cdot 0{,}25 / 1000$
-- Netto huisvraag: $\text{net\_load}_t = \max(0,\; L_t - S_t)$
-- PV-overschot: $\text{pv\_surplus}_t = \max(0,\; S_t - L_t)$
+**Voorspelde stromen per kwartier ($`\Delta t = 0{,}25\text{ u}`$):**
+- Huisvraag per dagdeel (lokale tijd `Europe/Amsterdam`): $`L_t = \text{load\_profile\_w}[\text{dagdeel}(t)] \cdot 0{,}25 / 1000`$. De vijf instelbare dagdelen zijn `nacht` (00–07), `ochtend` (07–12), `middag` (12–17), `avondpiek` (17–21) en `late_avond` (21–24). Ontbreekt het profiel, dan valt hij terug op `base_load_w`.
+- PV-opwek: $`S_t = (P_{\text{pv,raw}}(t) \cdot \text{pv\_factor}) \cdot 0{,}25 / 1000`$
+- Netto huisvraag: $`\text{net\_load}_t = \max(0,\; L_t - S_t)`$
+- PV-overschot: $`\text{pv\_surplus}_t = \max(0,\; S_t - L_t)`$
 
-**Vier beslisvariabelen per kwartier $t$ (plus optionele slack $s \ge 0$ bij `balancing_soft`):**
-1. $c_{\text{grid}, t} \in [0,\; P_{\text{chg,max}} \cdot 0{,}25]$: AC-energie geladen uit het net (kWh).
-2. $c_{\text{pv}, t} \in [0,\; \min(P_{\text{chg,max}} \cdot 0{,}25,\; \text{pv\_surplus}_t)]$: AC-energie geladen uit eigen zonoverschot (kWh).
-3. $d_t \in [0,\; \min(P_{\text{dis,max}} \cdot 0{,}25,\; \text{net\_load}_t)]$: AC-energie ontladen voor huisverbruik (kWh).
-4. $e_{t+1} \in [0,\; E_{\text{usable}}]$: AC-ontlaadbare accu-inhoud aan het eind van kwartier $t$ (kWh).
+**Vier beslisvariabelen per kwartier $`t`$ (plus optionele slack $`s \ge 0`$ bij `balancing_soft`):**
+1. $`c_{\text{grid}, t} \in [0,\; P_{\text{chg,max}} \cdot 0{,}25]`$: AC-energie geladen uit het net (kWh).
+2. $`c_{\text{pv}, t} \in [0,\; \min(P_{\text{chg,max}} \cdot 0{,}25,\; \text{pv\_surplus}_t)]`$: AC-energie geladen uit eigen zonoverschot (kWh).
+3. $`d_t \in [0,\; \min(P_{\text{dis,max}} \cdot 0{,}25,\; \text{net\_load}_t)]`$: AC-energie ontladen voor huisverbruik (kWh).
+4. $`e_{t+1} \in [0,\; E_{\text{usable}}]`$: AC-ontlaadbare accu-inhoud aan het eind van kwartier $`t`$ (kWh).
 
 **Beperkingen:**
-- Energiebalans: $e_{t+1} - e_t - \text{RTE}\cdot c_{\text{grid}, t} - \text{RTE}\cdot c_{\text{pv}, t} + d_t = 0$, met $e_0 = e_{\text{usable}}(\text{SoC}_{\text{nu}})$.
-- Laadvermogenslimiet: $c_{\text{grid}, t} + c_{\text{pv}, t} \le P_{\text{chg,max}} \cdot 0{,}25$.
-- Beveiliging tegen tegelijk laden en ontladen (`d_t = 0`): bij extreem negatieve inkoopprijzen (binnen de EPEX-vloer van `-€ 0,50/kWh`) kan gelijktijdig $1/\text{RTE}$ laden en $1$ ontladen wiskundig winstgevend worden zodra:
+- Energiebalans: $`e_{t+1} - e_t - \text{RTE}\cdot c_{\text{grid}, t} - \text{RTE}\cdot c_{\text{pv}, t} + d_t = 0`$, met $`e_0 = e_{\text{usable}}(\text{SoC}_{\text{nu}})`$.
+- Laadvermogenslimiet: $`c_{\text{grid}, t} + c_{\text{pv}, t} \le P_{\text{chg,max}} \cdot 0{,}25`$.
+- Beveiliging tegen tegelijk laden en ontladen (`d_t = 0`): bij extreem negatieve inkoopprijzen (binnen de EPEX-vloer van `-€ 0,50/kWh`) kan gelijktijdig $`1/\text{RTE}`$ laden en $`1`$ ontladen wiskundig winstgevend worden zodra:
 
-  $$\text{RTE} < 1 \quad \text{én} \quad \frac{p_{\text{buy}, t} + m_{\text{arb}} + \varepsilon}{\text{RTE}} + (c_{\text{deg}} - p_{\text{buy}, t} + \varepsilon) \le 0$$
+  ```math
+  \text{RTE} < 1 \quad \text{én} \quad \frac{p_{\text{buy}, t} + m_{\text{arb}} + \varepsilon}{\text{RTE}} + (c_{\text{deg}} - p_{\text{buy}, t} + \varepsilon) \le 0
+  ```
 
-  Met de standaardwaarden gebeurt dat bij $p_{\text{buy}, t} \le -€\ 0{,}349/\text{kWh}$. Voor zulke kwartieren zet de LP de bovengrens van $d_t$ op `0`, zodat $c_{\text{grid}}$ zuiver laadt en $e_{t+1}$ en `42011 TARGET_SOC` kloppen.
+  Met de standaardwaarden gebeurt dat bij $`p_{\text{buy}, t} \le -€\ 0{,}349/\text{kWh}`$. Voor zulke kwartieren zet de LP de bovengrens van $`d_t`$ op `0`, zodat $`c_{\text{grid}}`$ zuiver laadt en $`e_{t+1}`$ en `42011 TARGET_SOC` kloppen.
 
 **Doelfunctie (energiekosten plus slijtage minimaliseren):**
-Door $g_{\text{imp}, t} = \text{net\_load}_t - d_t + c_{\text{grid}, t}$ en $g_{\text{exp}, t} = \text{pv\_surplus}_t - c_{\text{pv}, t}$ te substitueren en constante termen weg te laten, ontstaat een altijd-begrensd LP, ook bij `-€ 0,50/kWh`:
+Door $`g_{\text{imp}, t} = \text{net\_load}_t - d_t + c_{\text{grid}, t}`$ en $`g_{\text{exp}, t} = \text{pv\_surplus}_t - c_{\text{pv}, t}`$ te substitueren en constante termen weg te laten, ontstaat een altijd-begrensd LP, ook bij `-€ 0,50/kWh`:
 
-$$\min \sum_{t=0}^{N-1} \Big( (p_{\text{buy}, t} + m_{\text{arb}} + \varepsilon)\, c_{\text{grid}, t} + (p_{\text{sell}, t} + \varepsilon)\, c_{\text{pv}, t} + (c_{\text{deg}} - p_{\text{buy}, t} + \varepsilon)\, d_t \Big) - v_{\text{end}} \cdot e_N + 10{,}0 \cdot s$$
+```math
+\min \sum_{t=0}^{N-1} \Big( (p_{\text{buy}, t} + m_{\text{arb}} + \varepsilon)\, c_{\text{grid}, t} + (p_{\text{sell}, t} + \varepsilon)\, c_{\text{pv}, t} + (c_{\text{deg}} - p_{\text{buy}, t} + \varepsilon)\, d_t \Big) - v_{\text{end}} \cdot e_N + 10{,}0 \cdot s
+```
 
 Met de standaardparameters:
-- $c_{\text{deg}} = €\ 0{,}06/\text{kWh}$: afschrijving van de batterij, alleen over ontladen kWh ($d_t$).
-- $m_{\text{arb}} = €\ 0{,}02/\text{kWh}$ (`min_arbitrage_margin_eur`): extra marge, alleen op netladen (`c_grid`, AC-in). Bij `RTE = 0,80` komt dat neer op `€ 0,02 / 0,80 = € 0,025/kWh` per ontladen kWh. Op PV-opslag (`c_pv`) zit deze marge niet.
-- $\varepsilon = €\ 0{,}001/\text{kWh}$ (`tie_breaker`): voorkomt willekeurige stromen bij exact gelijke prijzen.
-- $v_{\text{end}}$: conservatieve restwaarde over de laatste volledige kalenderdag ($\ge 92$ kwartieren) in de horizon. Heeft geen enkele dag in de horizon minstens 92 kwartieren, dan valt VenusPilot eerst terug op de laatst gecachte volledige dag uit SQLite (`last_full_day_buy_prices`), en pas daarna op de beschikbare kwartieren (met een `WARNING`):
+- $`c_{\text{deg}} = €\ 0{,}06/\text{kWh}`$: afschrijving van de batterij, alleen over ontladen kWh ($`d_t`$).
+- $`m_{\text{arb}} = €\ 0{,}02/\text{kWh}`$ (`min_arbitrage_margin_eur`): extra marge, alleen op netladen (`c_grid`, AC-in). Bij `RTE = 0,80` komt dat neer op `€ 0,02 / 0,80 = € 0,025/kWh` per ontladen kWh. Op PV-opslag (`c_pv`) zit deze marge niet.
+- $`\varepsilon = €\ 0{,}001/\text{kWh}`$ (`tie_breaker`): voorkomt willekeurige stromen bij exact gelijke prijzen.
+- $`v_{\text{end}}`$: conservatieve restwaarde over de laatste volledige kalenderdag ($`\ge 92`$ kwartieren) in de horizon. Heeft geen enkele dag in de horizon minstens 92 kwartieren, dan valt VenusPilot eerst terug op de laatst gecachte volledige dag uit SQLite (`last_full_day_buy_prices`), en pas daarna op de beschikbare kwartieren (met een `WARNING`):
 
-  $$p_{\text{floor}} = c_{\text{inkoop}} + c_{\text{EB}} = 0{,}1265 \quad (p_{\text{spot}} = 0)$$
+  ```math
+  p_{\text{floor}} = c_{\text{inkoop}} + c_{\text{EB}} = 0{,}1265 \quad (p_{\text{spot}} = 0)
+  ```
 
-  $$v_{\text{end}} = \max\!\left(0,\; \min\!\left(\max(\bar{p}_{\text{buy,laatste dag}},\; p_{\text{floor}}) - c_{\text{deg}},\; \frac{\max(P_{10,\text{laatste dag}},\; p_{\text{floor}}) + m_{\text{arb}}}{\text{RTE}}\right)\right)$$
+  ```math
+  v_{\text{end}} = \max\!\left(0,\; \min\!\left(\max(\bar{p}_{\text{buy,laatste dag}},\; p_{\text{floor}}) - c_{\text{deg}},\; \frac{\max(P_{10,\text{laatste dag}},\; p_{\text{floor}}) + m_{\text{arb}}}{\text{RTE}}\right)\right)
+  ```
 
-  Door `max(avg_last_day, p_floor)` blijft $v_{\text{end}}$ ook op negatieve stormdagen positief (`€ 0,0665/kWh`), terwijl de bovengrens voorkomt dat de accu aan het eind van de horizon uit het net laadt op gewone prijzen zonder bewezen piek erna.
+  Door `max(avg_last_day, p_floor)` blijft $`v_{\text{end}}`$ ook op negatieve stormdagen positief (`€ 0,0665/kWh`), terwijl de bovengrens voorkomt dat de accu aan het eind van de horizon uit het net laadt op gewone prijzen zonder bewezen piek erna.
 - Continuïteit en foutfallback: `_normalize_contiguous_slots()` verwijdert dubbele timestamps en niet-eindige prijzen, vult een gat van `1–2` kwartieren op via forward-fill (met waarschuwing, zonder laadblokken over het gat te plakken) en kapt de horizon af vóór een gat van `>= 3` kwartieren. Faalt `linprog` toch, dan schakelt `scheduler.py` terug naar `ONTLADEN` met een melding via Homey.
 
 **Break-even bij `RTE = 0.80`:**
 - Netladen loont pas als de latere piekprijs hoger is dan:
-  $$p_{\text{piek}} > \frac{p_{\text{buy}} + 0{,}02}{0{,}80} + 0{,}06 \quad (\text{bijv. laden op } €\,0{,}20 \implies \text{piek} > €\,0{,}335)$$
+
+  ```math
+  p_{\text{piek}} > \frac{p_{\text{buy}} + 0{,}02}{0{,}80} + 0{,}06 \quad (\text{bijv. laden op } €\,0{,}20 \implies \text{piek} > €\,0{,}335)
+  ```
+
 - PV-opslag loont zodra de latere inkoopprijs hoger is dan:
-  $$p_{\text{piek}} > \frac{p_{\text{sell}}}{0{,}80} + 0{,}06 \quad (\text{bijv. teruglevering } €\,0{,}10 \implies \text{piek} > €\,0{,}185)$$
+
+  ```math
+  p_{\text{piek}} > \frac{p_{\text{sell}}}{0{,}80} + 0{,}06 \quad (\text{bijv. teruglevering } €\,0{,}10 \implies \text{piek} > €\,0{,}185)
+  ```
 
 ### 3.5 Horizon vóór en ná ~13:05 CET
 
-- **Vóór ~13:05 CET (`tomorrow_available = False`):** de prijzen van morgen zijn nog niet bekend. VenusPilot kopieert vandaag nooit als schatting, maar plant over de resterende kwartieren van vandaag. Zowel $v_{\text{end}}$ als de piekdetectie blijven daarbij gebaseerd op alle 96 kwartieren van vandaag, zodat de drempels niet gedurende de dag verschuiven.
+- **Vóór ~13:05 CET (`tomorrow_available = False`):** de prijzen van morgen zijn nog niet bekend. VenusPilot kopieert vandaag nooit als schatting, maar plant over de resterende kwartieren van vandaag. Zowel $`v_{\text{end}}`$ als de piekdetectie blijven daarbij gebaseerd op alle 96 kwartieren van vandaag, zodat de drempels niet gedurende de dag verschuiven.
 - **Vanaf ~13:05 CET (`tomorrow_available = True`):** zodra EnergyZero de 96 kwartierprijzen van morgen publiceert, springt de horizon van ~44 naar ~140 kwartieren. In [scheduler.py](../src/venuspilot/scheduler.py) wordt bij die overgang één compacte `HORIZON-SPRONG SNAPSHOT` gelogd met de stand vlak ervoor (`VOOR`) en direct erna (`NA`), inclusief `v_end`, aantallen blokken en de eerste 8 standen met reden.
