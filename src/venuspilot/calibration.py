@@ -349,10 +349,15 @@ def calibrate_measured_rte(
         return old_rte, False
 
     def _set_anchor() -> None:
-        storage.set_state("rte_anchor_ts", value_text=ts_now.strftime("%Y-%m-%dT%H:%M:%SZ"), now_utc=ts_now)
-        storage.set_state("rte_anchor_soc", value_num=current_soc_pct, now_utc=ts_now)
-        storage.set_state("rte_anchor_chg_kwh", value_num=current_chg_kwh, now_utc=ts_now)
-        storage.set_state("rte_anchor_dis_kwh", value_num=current_dis_kwh, now_utc=ts_now)
+        storage.set_states_atomic(
+            [
+                ("rte_anchor_ts", None, ts_now.strftime("%Y-%m-%dT%H:%M:%SZ")),
+                ("rte_anchor_soc", current_soc_pct, None),
+                ("rte_anchor_chg_kwh", current_chg_kwh, None),
+                ("rte_anchor_dis_kwh", current_dis_kwh, None),
+            ],
+            now_utc=ts_now,
+        )
 
     if (
         snap.rte_anchor_ts is None

@@ -149,6 +149,7 @@ class P1Reading:
     export_t1_kwh: float | None = None
     export_t2_kwh: float | None = None
     updated_at: datetime | None = None
+    received_monotonic: float | None = None
     stale: bool = True
     age_s: float | None = None
 

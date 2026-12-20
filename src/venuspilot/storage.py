@@ -261,6 +261,38 @@ class Storage:
                 (key, value_num, value_text, ts),
             )
 
+    def set_states_atomic(
+        self,
+        items: list[tuple[str, float | None, str | None]],
+        *,
+        now_utc: datetime | None = None,
+    ) -> None:
+        """Persist multiple `calibration_state` rows in a single atomic SQLite transaction."""
+        if not items:
+            return
+        ts = _iso(now_utc or datetime.now(timezone.utc))
+        params = [(key, val_num, val_text, ts) for key, val_num, val_text in items]
+        with self._lock, self._conn:
+            self._conn.executemany(
+                """
+                INSERT INTO calibration_state (key, value_num, value_text, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_num  = excluded.value_num,
+                    value_text = excluded.value_text,
+                    updated_at = excluded.updated_at
+                """,
+                params,
+            )
+
+    def wal_checkpoint_truncate(self) -> tuple[int, int, int]:
+        """Run `PRAGMA wal_checkpoint(TRUNCATE)` to bound WAL file size during 24/7 operation."""
+        with self._lock:
+            row = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+            if row is None:
+                return (0, 0, 0)
+            return (int(row[0]), int(row[1]), int(row[2]))
+
     def get_state_row(self, key: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute(

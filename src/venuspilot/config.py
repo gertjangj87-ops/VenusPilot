@@ -234,7 +234,8 @@ class ModbusConfig(BaseModel):
     host: str = "192.168.1.50"
     port: int = Field(default=502, ge=1, le=65535)
     unit_id: int = Field(default=1, ge=0, le=255)
-    timeout_s: float = Field(default=5.0, gt=0.5)
+    timeout_s: float = Field(default=2.0, gt=0.5)
+    retries: int = Field(default=0, ge=0, le=3)
     inter_request_delay_ms: int = Field(default=50, ge=0, le=500)
     poll_interval_s: int = Field(default=30, ge=5)
     dry_run: bool = True
@@ -259,6 +260,7 @@ class P1BridgeConfig(BaseModel):
     listen_port: int = Field(default=8081, ge=1, le=65535)
     stale_after_s: float = Field(default=15.0, gt=1.0)
     stale_http_mode: Literal["503", "zero"] = "503"
+    max_plausible_power_w: float = Field(default=30000.0, gt=1000.0)
     venuspilot_p1_url: str = "http://p1-bridge:8081/api/p1"
     p1_stale_alert_after_s: float = Field(default=60.0, gt=5.0)
 
@@ -291,11 +293,12 @@ class HomeyConfig(BaseModel):
     alert_webhook_event: str = "venuspilot_alert"
     alert_cooldown_s: int = Field(default=1800, ge=60)
     homey_power_invert_sign: bool = False
-    # Optionele EV-laadpaal polling-fallback (als een EV-stop webhook wordt gemist)
+    # Optionele EV-laadpaal polling-fallback (vangt zowel gemiste EV-stops als gemiste EV-starts op)
     ev_device_id: str = ""
     ev_power_capability: str = "measure_power"
     ev_active_threshold_w: float = Field(default=500.0, ge=0.0)
     ev_poll_interval_s: int = Field(default=600, ge=60)
+    ev_idle_poll_interval_s: int = Field(default=180, ge=30)
     avd_capabilities: HomeyAvdCapabilitiesConfig = Field(default_factory=HomeyAvdCapabilitiesConfig)
     insights: HomeyInsightsConfig = Field(default_factory=HomeyInsightsConfig)
 

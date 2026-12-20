@@ -508,3 +508,143 @@ async def test_background_task_crash_triggers_sigterm_callback(monkeypatch) -> N
         assert signals_sent == [signal.SIGTERM]
     finally:
         await engine.stop()
+
+
+def test_quarter_accumulator_rejects_post_outage_meter_and_uses_monotonic_elapsed() -> None:
+    """SIL-4 #8 & #9: Rejects closing meter >90s past quarter end or >960s elapsed; monotonic immune to NTP jump."""
+    from venuspilot.scheduler import QuarterAccumulator
+
+    st = Storage(":memory:")
+    t0 = datetime(2027, 1, 10, 12, 0, tzinfo=timezone.utc)
+    acc = QuarterAccumulator(slot_start=t0)
+    acc.add(
+        grid_w=500.0, pv_w=None, batt_ac_w=0.0, soc_pct=50.0, chg_kwh=10.0, dis_kwh=10.0,
+        ev_charging=False, net_meter_kwh=100.0, sample_ts=t0 + timedelta(seconds=10), sample_mono=1000.0,
+    )
+    # Outage until 12:18:00 (+1.0 kWh across 1070s) -> MUST discard closing meter & use 500 W sample avg!
+    acc.flush(
+        st,
+        final=True,
+        closing_net_meter_kwh=101.0,
+        closing_ts=t0 + timedelta(minutes=18),
+        closing_mono=2070.0,
+    )
+    row = st.get_telemetry_range(t0, t0 + timedelta(minutes=15))[0]
+    assert row["grid_avg_w"] == 500.0
+
+    # Normal boundary with NTP wall-clock jump (+3600s), monotonic elapsed=870s -> exact counter math!
+    t1 = datetime(2027, 1, 10, 12, 15, tzinfo=timezone.utc)
+    acc2 = QuarterAccumulator(slot_start=t1)
+    acc2.add(
+        grid_w=900.0, pv_w=None, batt_ac_w=0.0, soc_pct=50.0, chg_kwh=10.0, dis_kwh=10.0,
+        ev_charging=False, net_meter_kwh=101.0, sample_ts=t1 + timedelta(seconds=10), sample_mono=3000.0,
+    )
+    acc2.flush(
+        st,
+        final=True,
+        closing_net_meter_kwh=101.250,  # +0.250 kWh over 870s monotonic -> 1034.5 W
+        closing_ts=t1 + timedelta(minutes=15, seconds=5),
+        closing_mono=3870.0,
+    )
+    row2 = st.get_telemetry_range(t1, t1 + timedelta(minutes=15))[0]
+    assert row2["grid_avg_w"] == pytest.approx(1034.5, abs=0.1)
+    st.close()
+
+
+@pytest.mark.asyncio
+async def test_ev_idle_poll_catches_missed_start_and_prevents_debounce_livelock(monkeypatch) -> None:
+    """SIL-4 #15: Idle poll catches missed EV-start webhook; active release debounce is never pushed forward."""
+    settings = Settings()
+    settings.modbus.dry_run = True
+    settings.planner.ev_release_debounce_s = 120
+    settings.homey.base_url = "http://192.168.1.10"
+    settings.homey.api_key = "tok"
+    settings.homey.ev_device_id = "ev-uuid"
+    settings.homey.ev_poll_interval_s = 60  # Shorter than debounce_s=120 -> would livelock without guard!
+    settings.homey.ev_idle_poll_interval_s = 60
+
+    async def _noop_refresh(*, force: bool = False) -> None:
+        return None
+
+    with respx.mock:
+        ev_route = respx.get("http://192.168.1.10/api/manager/devices/device/ev-uuid").mock(
+            side_effect=[
+                httpx.Response(200, json={"capabilitiesObj": {"measure_power": {"value": 7400.0}}}),
+                httpx.Response(200, json={"capabilitiesObj": {"measure_power": {"value": 0.0}}}),
+                httpx.Response(200, json={"capabilitiesObj": {"measure_power": {"value": 0.0}}}),
+            ]
+        )
+        engine = _seed_engine(settings)
+        monkeypatch.setattr(engine, "_refresh_external_forecasts", _noop_refresh)
+        try:
+            # 1. Missed EV-start webhook: ev_charging=False -> idle poll detects 7400 W -> engages EV-PAUZE!
+            assert engine.ev_charging is False
+            caught = await engine.check_ev_pause_safety(now_mono=1000.0)
+            assert caught is True
+            assert engine.ev_charging is True
+            assert engine.active_mode == BatteryMode.EV_PAUZE
+
+            # 2. Charger stops -> poll schedules release debounce (120s)
+            sched = await engine.check_ev_pause_safety(now_mono=1070.0)
+            assert sched is True
+            first_deadline = engine.ev_release_at_utc
+            assert first_deadline is not None
+
+            # 3. 70s later (> ev_poll_interval_s=60s, < debounce=120s): MUST NOT push deadline forward!
+            again = await engine.check_ev_pause_safety(now_mono=1140.0)
+            assert again is False
+            assert engine.ev_release_at_utc == first_deadline
+            assert ev_route.call_count == 2  # Did not even re-poll while release debounce pending!
+        finally:
+            await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_watchdog_sigterm_on_stall_ignores_offline_marstek_and_minimizes_sqlite_writes(monkeypatch) -> None:
+    """SIL-4 #16 & #17: Offline Marstek keeps poll_attempt alive (no SIGTERM); 5m stall sends SIGTERM; no 30s DB writes."""
+    import signal
+
+    signals_sent: list[int] = []
+    monkeypatch.setattr("venuspilot.scheduler.os.kill", lambda _pid, sig: signals_sent.append(sig))
+
+    settings = Settings()
+    settings.modbus.dry_run = True
+    engine = _seed_engine(settings)
+
+    async def _offline_poll(*, now_utc=None, now_mono=None):
+        raise ConnectionError("Marstek powered off")
+
+    monkeypatch.setattr(engine.modbus, "poll", _offline_poll)
+    try:
+        # 1. Poll fails (Marstek offline) -> last_poll_attempt_at STILL updates, 0 mid-quarter telemetry rows written!
+        await engine.poll_once()
+        assert engine.last_poll_attempt_at is not None
+        assert engine._last_poll_attempt_mono is not None
+        assert engine.last_poll_success_at is None
+        engine._started_mono = engine._last_poll_attempt_mono - 500.0
+        engine._last_plan_at_mono = engine._last_poll_attempt_mono
+        rows = engine.storage.get_telemetry_range(
+            datetime.now(timezone.utc) - timedelta(hours=1),
+            datetime.now(timezone.utc) + timedelta(hours=1),
+        )
+        assert rows == []  # No 30-second mid-quarter telemetry_15m writes!
+
+        # Health stays OK & watchdog does NOT fire while loop attempts keep running
+        ok, info = engine.health_check(now_mono=engine._last_poll_attempt_mono + 10.0)
+        assert ok is True
+        assert info["last_poll_success_utc"] is None
+        assert engine.check_watchdog_stall(now_mono=engine._last_poll_attempt_mono + 10.0) is False
+
+        # 2. Genuine loop stall (>120s without poll attempt) persisting >= 300s -> sends SIGTERM!
+        t_stall_start = engine._last_poll_attempt_mono + 130.0
+        assert engine.check_watchdog_stall(now_mono=t_stall_start) is False
+        assert engine.check_watchdog_stall(now_mono=t_stall_start + 299.0) is False
+        assert signals_sent == []
+        assert engine.check_watchdog_stall(now_mono=t_stall_start + 300.0) is True
+        assert signals_sent == [signal.SIGTERM]
+
+        # 3. WAL checkpoint runs cleanly
+        ckpt = engine.storage.wal_checkpoint_truncate()
+        assert len(ckpt) == 3
+    finally:
+        await engine.stop()

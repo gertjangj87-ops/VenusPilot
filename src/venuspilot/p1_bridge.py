@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import signal
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -39,7 +40,22 @@ _RE_EXPORT_T1 = re.compile(r"^1-0:2\.8\.1\(([0-9]+(?:\.[0-9]+)?)\*kWh\)", re.MUL
 _RE_EXPORT_T2 = re.compile(r"^1-0:2\.8\.2\(([0-9]+(?:\.[0-9]+)?)\*kWh\)", re.MULTILINE)
 _RE_FRAME = re.compile(r"(/[\s\S]*?!([0-9A-Fa-f]{4})?)")
 
-_MAX_BUFFER_CHARS = 32_768
+_MAX_BUFFER_BYTES = 32_768
+_WS_MAX_MESSAGE_BYTES = 65_536
+_HEX_BYTES = frozenset(b"0123456789abcdefABCDEF")
+
+
+def _to_raw_bytes(telegram: bytes | bytearray | str) -> bytes:
+    if isinstance(telegram, bytes):
+        return telegram
+    if isinstance(telegram, bytearray):
+        return bytes(telegram)
+    return telegram.encode("utf-8")
+
+
+def has_non_ascii_bytes(payload: bytes | bytearray) -> bool:
+    """Return True if any byte >= 0x80 is present (wire corruption in ASCII DSMR frame)."""
+    return any(b >= 0x80 for b in payload)
 
 
 def compute_dsmr_crc16(payload: bytes) -> int:
@@ -55,49 +71,56 @@ def compute_dsmr_crc16(payload: bytes) -> int:
     return crc & 0xFFFF
 
 
-def verify_dsmr_crc(telegram: str) -> bool:
-    """Verify CRC16 suffix (`!<4 hex>`) on a DSMR telegram.
+def verify_dsmr_crc(telegram: bytes | bytearray | str) -> bool:
+    """Verify strict ASCII integrity and CRC16 suffix (`!<4 hex>`) on raw DSMR bytes.
 
-    If a 4-hex-digit checksum is present after `!`, it MUST match the CRC16
-    computed from `/` through `!` (inclusive). Telegrams without a checksum
-    (legacy DSMR 2.2) are accepted only if they start with `/` and end with `!`.
+    Rejects any frame containing non-ASCII bytes (>= 0x80) BEFORE computing CRC16.
     """
-    bang_idx = telegram.rfind("!")
-    if not telegram.startswith("/") or bang_idx == -1:
+    raw = _to_raw_bytes(telegram)
+    if has_non_ascii_bytes(raw):
         return False
 
-    checksum_str = telegram[bang_idx + 1 :].strip()
-    if not checksum_str:
+    bang_idx = raw.rfind(b"!")
+    if not raw.startswith(b"/") or bang_idx == -1:
+        return False
+
+    checksum_bytes = raw[bang_idx + 1 :].strip()
+    if not checksum_bytes:
         return True
-    if len(checksum_str) != 4:
+    if len(checksum_bytes) != 4 or not all(b in _HEX_BYTES for b in checksum_bytes):
         return False
 
-    try:
-        expected = int(checksum_str, 16)
-    except ValueError:
-        return False
-
-    actual = compute_dsmr_crc16(telegram[: bang_idx + 1].encode("ascii", errors="ignore"))
+    expected = int(checksum_bytes.decode("ascii"), 16)
+    actual = compute_dsmr_crc16(raw[: bang_idx + 1])
     return actual == expected
 
 
 def parse_dsmr_telegram(
-    telegram: str,
+    telegram: bytes | bytearray | str,
     *,
     now: datetime | None = None,
+    now_mono: float | None = None,
     validate_crc: bool = True,
+    max_plausible_power_w: float = 30000.0,
 ) -> P1Reading | None:
-    """Parse a single DSMR telegram into a net total-power P1Reading.
+    """Parse a single raw DSMR telegram into a net total-power P1Reading.
 
-    Strictly uses OBIS `1-0:1.7.0` minus `1-0:2.7.0`. Returns `None` if CRC
-    validation fails or either total power register is missing.
+    Rejects non-ASCII corruption BEFORE CRC16, computes CRC16 on raw bytes, decodes strictly
+    as ASCII only after validation, enforces OBIS `1-0:1.7.0 - 1-0:2.7.0`, and drops
+    physically implausible spikes (`abs(power_w) > max_plausible_power_w`).
     """
-    if validate_crc and not verify_dsmr_crc(telegram):
+    raw = _to_raw_bytes(telegram)
+    if has_non_ascii_bytes(raw):
+        logger.warning("Dropping DSMR telegram containing non-ASCII bytes (>= 0x80)")
+        return None
+
+    if validate_crc and not verify_dsmr_crc(raw):
         logger.warning("Dropping DSMR telegram with invalid CRC16")
         return None
 
-    m_imp = _RE_IMPORT_KW.search(telegram)
-    m_exp = _RE_EXPORT_KW.search(telegram)
+    text = raw.decode("ascii")
+    m_imp = _RE_IMPORT_KW.search(text)
+    m_exp = _RE_EXPORT_KW.search(text)
     if m_imp is None or m_exp is None:
         logger.warning(
             "Dropping DSMR telegram missing required OBIS 1-0:1.7.0 or 1-0:2.7.0"
@@ -108,11 +131,27 @@ def parse_dsmr_telegram(
     export_w = round(float(m_exp.group(1)) * 1000.0, 1)
     net_power_w = round(import_w - export_w, 1)
 
+    if (
+        abs(net_power_w) > max_plausible_power_w
+        or import_w > max_plausible_power_w
+        or export_w > max_plausible_power_w
+    ):
+        logger.warning(
+            "Dropping implausible DSMR power spike (net=%.1f W, imp=%.1f W, exp=%.1f W > %.0f W limit)",
+            net_power_w,
+            import_w,
+            export_w,
+            max_plausible_power_w,
+        )
+        return None
+
     def _opt_float(pattern: re.Pattern[str]) -> float | None:
-        match = pattern.search(telegram)
+        match = pattern.search(text)
         return float(match.group(1)) if match else None
 
     ts = now or datetime.now(timezone.utc)
+    # Record monotonic receipt time in live runtime (when `now` is not explicitly injected for wall-clock tests)
+    rx_mono = now_mono if now_mono is not None else (None if now is not None else time.monotonic())
     return P1Reading(
         power_w=net_power_w,
         import_w=import_w,
@@ -122,61 +161,60 @@ def parse_dsmr_telegram(
         export_t1_kwh=_opt_float(_RE_EXPORT_T1),
         export_t2_kwh=_opt_float(_RE_EXPORT_T2),
         updated_at=ts,
+        received_monotonic=rx_mono,
         stale=False,
         age_s=0.0,
     )
 
 
 class DsmrStreamBuffer:
-    """Reassembles raw DSMR telegrams from potentially fragmented WebSocket chunks."""
+    """Reassembles raw DSMR telegrams as `bytes` from potentially fragmented WebSocket chunks."""
 
     def __init__(self) -> None:
-        self._buf: str = ""
+        self._buf: bytearray = bytearray()
 
-    def feed(self, chunk: str | bytes) -> list[str]:
-        if isinstance(chunk, bytes):
-            text = chunk.decode("ascii", errors="ignore")
+    def feed(self, chunk: bytes | bytearray | str) -> list[bytes]:
+        if isinstance(chunk, (bytes, bytearray)):
+            self._buf.extend(chunk)
         else:
-            text = chunk
+            self._buf.extend(chunk.encode("utf-8"))
 
-        self._buf += text
-
-        telegrams: list[str] = []
+        telegrams: list[bytes] = []
         while True:
-            start = self._buf.find("/")
+            start = self._buf.find(b"/")
             if start == -1:
-                self._buf = ""
+                self._buf.clear()
                 break
             if start > 0:
-                self._buf = self._buf[start:]
+                del self._buf[:start]
 
-            bang = self._buf.find("!", 1)
+            bang = self._buf.find(b"!", 1)
             if bang == -1:
                 break
 
-            # Wait until 4 hex checksum chars (or newline for DSMR 2.2) arrive after `!`
+            # Wait until 4 hex checksum bytes (or newline for DSMR 2.2) arrive after `!`
             after_bang = self._buf[bang + 1 :]
-            if len(after_bang) < 4 and "\n" not in after_bang:
+            if len(after_bang) < 4 and b"\n" not in after_bang:
                 break
 
-            if len(after_bang) >= 4 and all(c in "0123456789abcdefABCDEF" for c in after_bang[:4]):
+            if len(after_bang) >= 4 and all(b in _HEX_BYTES for b in after_bang[:4]):
                 end = bang + 5
             else:
-                nl = after_bang.find("\n")
+                nl = after_bang.find(b"\n")
                 end = bang + 1 + (nl if nl != -1 else 0)
 
-            telegrams.append(self._buf[:end])
-            self._buf = self._buf[end:]
+            telegrams.append(bytes(self._buf[:end]))
+            del self._buf[:end]
 
         # Hard memory cap AFTER extracting any complete valid telegrams:
         # keep only a bounded tail starting at a later `/` (index > 0), or drop completely
-        # if `/` is at index 0 with > _MAX_BUFFER_CHARS of garbage and no `!` (prevents OOM!).
-        if len(self._buf) > _MAX_BUFFER_CHARS:
-            last_slash = self._buf.rfind("/")
-            if last_slash > 0 and (len(self._buf) - last_slash) <= _MAX_BUFFER_CHARS:
-                self._buf = self._buf[last_slash:]
+        # if `/` is at index 0 with > _MAX_BUFFER_BYTES of garbage and no `!` (prevents OOM!).
+        if len(self._buf) > _MAX_BUFFER_BYTES:
+            last_slash = self._buf.rfind(b"/")
+            if last_slash > 0 and (len(self._buf) - last_slash) <= _MAX_BUFFER_BYTES:
+                del self._buf[:last_slash]
             else:
-                self._buf = ""
+                self._buf.clear()
 
         return telegrams
 
@@ -187,10 +225,13 @@ class BridgeState:
 
     stale_after_s: float = 15.0
     stale_http_mode: str = "503"
+    max_plausible_power_w: float = 30000.0
     latest: P1Reading | None = None
     connected: bool = False
     telegrams_received: int = 0
     crc_errors: int = 0
+    non_ascii_errors: int = 0
+    implausible_power_errors: int = 0
     reconnects: int = 0
     last_error: str | None = None
     _was_stale: bool = False
@@ -206,8 +247,12 @@ class BridgeState:
         self.telegrams_received += 1
         self.last_error = None
 
-    def snapshot(self, now: datetime | None = None) -> dict[str, Any]:
-        ts_now = now or datetime.now(timezone.utc)
+    def snapshot(
+        self,
+        now: datetime | None = None,
+        *,
+        now_mono: float | None = None,
+    ) -> dict[str, Any]:
         if self.latest is None or self.latest.updated_at is None:
             return {
                 "power_w": None,
@@ -222,7 +267,13 @@ class BridgeState:
                 "stale": True,
             }
 
-        age_s = max(0.0, (ts_now - self.latest.updated_at).total_seconds())
+        if now is None and self.latest.received_monotonic is not None:
+            cur_mono = now_mono if now_mono is not None else time.monotonic()
+            age_s = max(0.0, cur_mono - self.latest.received_monotonic)
+        else:
+            ts_now = now or datetime.now(timezone.utc)
+            age_s = max(0.0, (ts_now - self.latest.updated_at).total_seconds())
+
         stale = age_s > self.stale_after_s
         if stale and not self._was_stale:
             self._was_stale = True
@@ -269,6 +320,7 @@ async def consume_dongle_websocket(
                 ping_interval=20,
                 ping_timeout=10,
                 close_timeout=5,
+                max_size=_WS_MAX_MESSAGE_BYTES,
             ) as ws:
                 state.connected = True
                 logger.info("Connected to Homey Energy Dongle WebSocket")
@@ -282,14 +334,30 @@ async def consume_dongle_websocket(
                         )
 
                     for raw_telegram in buffer.feed(chunk):
+                        if has_non_ascii_bytes(raw_telegram):
+                            state.non_ascii_errors += 1
+                            logger.warning(
+                                "Dropped DSMR frame with non-ASCII corruption (#%d)",
+                                state.non_ascii_errors,
+                            )
+                            continue
                         if not verify_dsmr_crc(raw_telegram):
                             state.crc_errors += 1
                             logger.warning("CRC16 mismatch on DSMR telegram (#%d)", state.crc_errors)
                             continue
-                        reading = parse_dsmr_telegram(raw_telegram, validate_crc=False)
+                        reading = parse_dsmr_telegram(
+                            raw_telegram,
+                            validate_crc=False,
+                            max_plausible_power_w=state.max_plausible_power_w,
+                        )
                         if reading is not None:
                             state.update(reading)
                             backoff_s = 1.0  # Healthy stream; reset backoff
+                        else:
+                            # Valid CRC + ASCII, so drop was either missing totals or implausible spike
+                            text_chk = raw_telegram.decode("ascii")
+                            if _RE_IMPORT_KW.search(text_chk) and _RE_EXPORT_KW.search(text_chk):
+                                state.implausible_power_errors += 1
         except asyncio.CancelledError:
             state.connected = False
             raise
@@ -319,6 +387,7 @@ def create_p1_bridge_app(
     state = BridgeState(
         stale_after_s=config.stale_after_s,
         stale_http_mode=config.stale_http_mode,
+        max_plausible_power_w=config.max_plausible_power_w,
     )
     stop_event = asyncio.Event()
     ws_task_holder: list[asyncio.Task[None]] = []
@@ -385,6 +454,8 @@ def create_p1_bridge_app(
             "power_w": snap["power_w"],
             "telegrams_received": state.telegrams_received,
             "crc_errors": state.crc_errors,
+            "non_ascii_errors": state.non_ascii_errors,
+            "implausible_power_errors": state.implausible_power_errors,
             "reconnects": state.reconnects,
             "last_error": state.last_error,
         }

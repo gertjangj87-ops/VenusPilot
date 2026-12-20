@@ -14,8 +14,9 @@ Key safety guarantees:
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
+import socket
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -68,14 +69,11 @@ def _to_int32(hi: int, lo: int) -> int:
     return val - 0x100000000 if val >= 0x80000000 else val
 
 
-def _unit_kwarg(fn: Any, unit_id: int) -> dict[str, int]:
-    """Handle pymodbus 3.7..3.12+ parameter rename (`slave` vs `device_id`)."""
-    params = inspect.signature(fn).parameters
-    if "device_id" in params:
-        return {"device_id": unit_id}
-    if "slave" in params:
-        return {"slave": unit_id}
-    return {}
+_DRIFT_BACKOFF_STEPS_S: tuple[float, ...] = (30.0, 300.0, 900.0, 3600.0)
+_DRIFT_CIRCUIT_BREAKER_FAILURES = 3
+_DRIFT_CIRCUIT_COOLDOWN_S = 3600.0
+_MAX_PLAUSIBLE_AC_POWER_W = 5000
+_MAX_PLAUSIBLE_BATT_VOLTAGE_V = 100.0
 
 
 class SocGlitchFilter:
@@ -157,11 +155,30 @@ class BalanceMonitor:
     def __init__(self, modbus_cfg: ModbusConfig) -> None:
         self.cfg = modbus_cfg
         # Cumulative elapsed seconds at SoC >= 98% in an active charging context
-        # (paused rather than wiped during price-peak pauses in NEUTRAAL).
+        # (paused rather than wiped during price-peak pauses in NEUTRAAL, persisted across restarts).
         self._high_soc_elapsed_s: float = 0.0
-        self._last_high_soc_obs: datetime | None = None
-        self._taper_since: datetime | None = None
+        self._last_high_soc_obs_mono: float | None = None
+        self._low_soc_reset_streak: int = 0
+        self._taper_since_mono: float | None = None
         self._taper_high_power_streak: int = 0
+
+    @property
+    def high_soc_elapsed_s(self) -> float:
+        return self._high_soc_elapsed_s
+
+    def restore_high_soc_elapsed_s(self, seconds: float) -> None:
+        """Restore persisted cumulative balance timeout progress after container restart."""
+        self._high_soc_elapsed_s = max(0.0, float(seconds))
+        self._last_high_soc_obs_mono = None
+        self._low_soc_reset_streak = 0
+
+    @staticmethod
+    def _resolve_mono(now_utc: datetime | None, now_mono: float | None) -> float:
+        if now_mono is not None:
+            return now_mono
+        if now_utc is not None:
+            return now_utc.astimezone(timezone.utc).timestamp()
+        return time.monotonic()
 
     def status(
         self,
@@ -189,32 +206,40 @@ class BalanceMonitor:
         is_actively_charging_context: bool = True,
         firmware_reset_done: bool = False,
         now_utc: datetime | None = None,
+        now_mono: float | None = None,
     ) -> bool:
         """Observe live telemetry during balancing. Returns `True` when 100% balance is complete.
 
-        Only advances/completes timers when the battery is genuinely in a charging context
-        (`LADEN`, `NEUTRAAL`/`ONTLADEN` with real PV surplus > 100 W, or firmware auto-reset
-        of `42010 -> 0` during `LADEN` at `SoC >= 99%`).
-        During a peak pause in `NEUTRAAL`, `_high_soc_elapsed_s` is paused (preserving progress)
-        while the taper timer is cleared; `_taper_since` only resets after 2 consecutive polls
-        with `|AC| > 80 W` so oscillating BMS balancing currents (40-120 W) do not discard progress.
+        Uses monotonic elapsed durations (immune to NTP clock jumps):
+        - Only advances/completes timers when genuinely in a charging context (`LADEN`,
+          `NEUTRAAL`/`ONTLADEN` with real PV surplus > 100 W, or firmware auto-reset of
+          `42010 -> 0` during `LADEN` at `SoC >= 98%`).
+        - Requires 3 consecutive polls `< 97%` before resetting `_high_soc_elapsed_s` so
+          a single 1-poll 97% BMS quantization dip never wipes 119 minutes of progress.
+        - `_taper_since_mono` only resets after 2 consecutive polls with `|AC| > 80 W`.
         """
         if not is_actively_charging_context and not firmware_reset_done:
-            # Pause cumulative timeout timer (do NOT wipe accumulated seconds unless SoC drops < 98%)
-            self._last_high_soc_obs = None
-            if soc_pct < 98.0:
-                self._high_soc_elapsed_s = 0.0
-            self._taper_since = None
+            # Pause cumulative timeout timer; only wipe after 3 consecutive polls < 97%
+            self._last_high_soc_obs_mono = None
+            if soc_pct < 97.0:
+                self._low_soc_reset_streak += 1
+                if self._low_soc_reset_streak >= 3:
+                    self._high_soc_elapsed_s = 0.0
+                    self._low_soc_reset_streak = 0
+            else:
+                self._low_soc_reset_streak = 0
+            self._taper_since_mono = None
             self._taper_high_power_streak = 0
             return False
 
-        ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        ts_mono = self._resolve_mono(now_utc, now_mono)
 
         if soc_pct >= 98.0:
-            if self._last_high_soc_obs is not None:
-                dt_s = max(0.0, (ts_now - self._last_high_soc_obs).total_seconds())
+            self._low_soc_reset_streak = 0
+            if self._last_high_soc_obs_mono is not None:
+                dt_s = max(0.0, ts_mono - self._last_high_soc_obs_mono)
                 self._high_soc_elapsed_s += dt_s
-            self._last_high_soc_obs = ts_now
+            self._last_high_soc_obs_mono = ts_mono
             if self._high_soc_elapsed_s >= self.cfg.balance_timeout_minutes * 60.0:
                 logger.info(
                     "100%% balancing completed via hard safety timeout (%d min cumulative at SoC>=98%%)",
@@ -222,16 +247,24 @@ class BalanceMonitor:
                 )
                 self.reset()
                 return True
+        elif soc_pct >= 97.0:
+            # Hysteresis band (97..98%): pause without wiping progress on 1-poll BMS dip
+            self._last_high_soc_obs_mono = None
+            self._low_soc_reset_streak = 0
         else:
-            self._high_soc_elapsed_s = 0.0
-            self._last_high_soc_obs = None
+            self._last_high_soc_obs_mono = None
+            self._low_soc_reset_streak += 1
+            if self._low_soc_reset_streak >= 3:
+                self._high_soc_elapsed_s = 0.0
+                self._low_soc_reset_streak = 0
 
-        if soc_pct >= 99.0:
+        taper_soc_ok = soc_pct >= 99.0 or (firmware_reset_done and soc_pct >= 98.0)
+        if taper_soc_ok:
             if firmware_reset_done or abs(ac_power_w) <= self.cfg.balance_taper_w:
                 self._taper_high_power_streak = 0
-                if self._taper_since is None:
-                    self._taper_since = ts_now
-                if (ts_now - self._taper_since) >= timedelta(minutes=self.cfg.balance_taper_minutes):
+                if self._taper_since_mono is None:
+                    self._taper_since_mono = ts_mono
+                if (ts_mono - self._taper_since_mono) >= self.cfg.balance_taper_minutes * 60.0:
                     logger.info(
                         "100%% balancing completed via low taper current (|P|<=%dW for %d min at SoC=%.1f%%)",
                         self.cfg.balance_taper_w,
@@ -243,20 +276,21 @@ class BalanceMonitor:
             elif abs(ac_power_w) > 80:
                 self._taper_high_power_streak += 1
                 if self._taper_high_power_streak >= 2:
-                    self._taper_since = None
+                    self._taper_since_mono = None
             else:
                 # 50 W < |AC| <= 80 W: neither advances start nor breaks an active taper window
                 self._taper_high_power_streak = 0
         else:
-            self._taper_since = None
+            self._taper_since_mono = None
             self._taper_high_power_streak = 0
 
         return False
 
     def reset(self) -> None:
         self._high_soc_elapsed_s = 0.0
-        self._last_high_soc_obs = None
-        self._taper_since = None
+        self._last_high_soc_obs_mono = None
+        self._low_soc_reset_streak = 0
+        self._taper_since_mono = None
         self._taper_high_power_streak = 0
 
 
@@ -293,8 +327,15 @@ class MarstekModbusDriver:
         self.balance_monitor = BalanceMonitor(modbus_cfg)
         self._last_applied: ModeCommand | None = None
         self._last_verified_registers: dict[int, int] = {}
+        self._applying_mode: bool = False
         self._drift_detected: bool = False
-        self._first_failure_at: datetime | None = None
+        self._drift_streak: int = 0
+        self._drift_consecutive_failures: int = 0
+        self._drift_next_retry_mono: float | None = None
+        self._drift_circuit_open: bool = False
+        self._drift_circuit_opened_mono: float | None = None
+        self._drift_circuit_alert_pending: bool = False
+        self._first_failure_mono: float | None = None
         self._outage_alerted: bool = False
         self.poll_successes: int = 0
         self.poll_attempts: int = 0
@@ -303,14 +344,66 @@ class MarstekModbusDriver:
     def last_verified_registers(self) -> dict[int, int]:
         return dict(self._last_verified_registers)
 
+    @property
+    def drift_circuit_open(self) -> bool:
+        return self._drift_circuit_open
+
     def invalidate_verified_registers(self) -> None:
         self._last_verified_registers.clear()
+
+    def reset_drift_circuit_breaker(self) -> None:
+        """Reset drift recovery backoff & circuit breaker (new command, clean poll, or override)."""
+        self._drift_detected = False
+        self._drift_streak = 0
+        self._drift_consecutive_failures = 0
+        self._drift_next_retry_mono = None
+        self._drift_circuit_open = False
+        self._drift_circuit_opened_mono = None
+        self._drift_circuit_alert_pending = False
 
     def consume_drift(self) -> bool:
         """Return True once if `poll()` detected external register drift requiring recovery write."""
         flag = self._drift_detected
         self._drift_detected = False
         return flag
+
+    def consume_drift_circuit_alert(self) -> bool:
+        """Return True once when the drift circuit breaker transitions to OPEN."""
+        flag = self._drift_circuit_alert_pending
+        self._drift_circuit_alert_pending = False
+        return flag
+
+    def _safe_close_client(self) -> None:
+        if self._client is not None:
+            try:
+                self._client.close()
+            except Exception as exc:
+                logger.debug("Ignoring close error: %s", exc)
+
+    def _configure_tcp_keepalive(self) -> None:
+        """Enable aggressive TCP keepalives (30s idle / 10s interval / 3 probes) on the Modbus socket."""
+        if self._client is None:
+            return
+        transport = getattr(getattr(self._client, "ctx", None), "transport", None) or getattr(
+            self._client, "transport", None
+        )
+        if transport is None or not hasattr(transport, "get_extra_info"):
+            return
+        sock = transport.get_extra_info("socket")
+        if sock is None or not hasattr(sock, "setsockopt"):
+            return
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            if hasattr(socket, "TCP_KEEPIDLE"):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 30)
+            elif hasattr(socket, "TCP_KEEPALIVE"):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPALIVE, 30)
+            if hasattr(socket, "TCP_KEEPINTVL"):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
+            if hasattr(socket, "TCP_KEEPCNT"):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+        except OSError as exc:
+            logger.debug("Could not apply TCP keepalive options to Modbus socket: %s", exc)
 
     async def _inter_request_pause(self) -> None:
         if self.cfg.inter_request_delay_ms > 0:
@@ -320,7 +413,7 @@ class MarstekModbusDriver:
         async with self._lock:
             self._last_verified_registers.clear()
             if self._client is not None and getattr(self._client, "connected", False):
-                self._client.close()
+                self._safe_close_client()
 
     async def _ensure_connected(self) -> None:
         if self._client is None:
@@ -328,38 +421,57 @@ class MarstekModbusDriver:
                 host=self.cfg.host,
                 port=self.cfg.port,
                 timeout=self.cfg.timeout_s,
+                retries=self.cfg.retries,
             )
         if not getattr(self._client, "connected", False):
             # Clear cached register state on reconnect so full sequence is re-written cleanly
             self._last_verified_registers.clear()
             ok = await self._client.connect()
             if not ok:
+                self._safe_close_client()
                 raise ConnectionError(
                     f"Failed to connect Modbus TCP to {self.cfg.host}:{self.cfg.port}"
                 )
+            self._configure_tcp_keepalive()
 
     async def _read_regs(self, address: int, count: int) -> list[int]:
-        kw = _unit_kwarg(self._client.read_holding_registers, self.cfg.unit_id)
-        resp = await self._client.read_holding_registers(address=address, count=count, **kw)
+        resp = await self._client.read_holding_registers(
+            address=address,
+            count=count,
+            device_id=self.cfg.unit_id,
+        )
         if resp is None or resp.isError():
             raise IOError(f"Modbus read error at reg {address} (count={count}): {resp}")
         return list(resp.registers)
 
     async def _write_reg(self, address: int, value: int) -> None:
-        kw = _unit_kwarg(self._client.write_register, self.cfg.unit_id)
-        resp = await self._client.write_register(address=address, value=int(value), **kw)
+        resp = await self._client.write_register(
+            address=address,
+            value=int(value),
+            device_id=self.cfg.unit_id,
+        )
         if resp is None or resp.isError():
             raise IOError(f"Modbus write error at reg {address} value={value}: {resp}")
 
-    async def poll(self, *, now_utc: datetime | None = None) -> ModbusTelemetry:
+    async def poll(
+        self,
+        *,
+        now_utc: datetime | None = None,
+        now_mono: float | None = None,
+    ) -> ModbusTelemetry:
         """Read all live metrics and control registers under the single connection lock.
 
         Seeds `_last_verified_registers` on cold start (avoiding unnecessary cold-start
-        `42010=0` writes when already `0`) and detects external register drift against
-        `_last_applied` (ignoring firmware auto-reset of `42010 -> 0` when LADEN reached target SoC).
+        `42010=0` writes when already `0`), rejects implausible hardware sentinel readings,
+        and detects external register drift with backoff & circuit breaker protection.
         """
         self.poll_attempts += 1
         ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        ts_mono = (
+            now_mono
+            if now_mono is not None
+            else (now_utc.astimezone(timezone.utc).timestamp() if now_utc is not None else time.monotonic())
+        )
         async with self._lock:
             try:
                 await self._ensure_connected()
@@ -381,29 +493,36 @@ class MarstekModbusDriver:
                 await self._inter_request_pause()
                 limit_block = await self._read_regs(REG_MAX_CHARGE_W, 2)   # 44002..44003
             except Exception:
-                if self._first_failure_at is None:
-                    self._first_failure_at = ts_now
+                if self._first_failure_mono is None:
+                    self._first_failure_mono = ts_mono
                 # Force reconnect on next attempt
-                if self._client is not None:
-                    try:
-                        self._client.close()
-                    except Exception:
-                        pass
+                self._safe_close_client()
                 raise
-
-        self.poll_successes += 1
-        self._first_failure_at = None
 
         batt_v = round(batt_block[0] * 0.01, 2)
         batt_a = round(_to_int16(batt_block[1]) * 0.01, 2)
         batt_dc_w = _to_int32(batt_block[2], batt_block[3])
         soc_raw = float(batt_block[4])
-        soc_filtered = self.soc_filter.filter(soc_raw)
 
         ac_v = round(ac_block[0] * 0.1, 1)
         ac_w = _to_int32(ac_block[2], ac_block[3])
         if self.cfg.ac_power_invert_sign:
             ac_w = -ac_w
+
+        # Plausibility sentinel guard (e.g. rejects 0x8000_0000 = -2147483648 W or corrupt batt_v)
+        if abs(ac_w) > _MAX_PLAUSIBLE_AC_POWER_W or not (0.0 <= batt_v <= _MAX_PLAUSIBLE_BATT_VOLTAGE_V):
+            logger.warning(
+                "Rejecting implausible Modbus sentinel telemetry (ac_power_w=%d, batt_v=%.2f V)",
+                ac_w,
+                batt_v,
+            )
+            raise ValueError(
+                f"Implausible Modbus telemetry sentinel (ac_power_w={ac_w}, batt_v={batt_v})"
+            )
+
+        self.poll_successes += 1
+        self._first_failure_mono = None
+        soc_filtered = self.soc_filter.filter(soc_raw)
 
         total_chg = round(_to_uint32(energy_block[0], energy_block[1]) * 0.01, 2)
         total_dis = round(_to_uint32(energy_block[2], energy_block[3]) * 0.01, 2)
@@ -417,7 +536,7 @@ class MarstekModbusDriver:
             REG_MAX_CHARGE_W: limit_block[0],
             REG_MAX_DISCHARGE_W: limit_block[1],
         }
-        self._reconcile_polled_registers(polled_ctrl, soc_filtered=soc_filtered)
+        self._reconcile_polled_registers(polled_ctrl, soc_filtered=soc_filtered, now_mono=ts_mono)
 
         return ModbusTelemetry(
             timestamp=ts_now,
@@ -445,23 +564,29 @@ class MarstekModbusDriver:
         polled_ctrl: dict[int, int],
         *,
         soc_filtered: float,
+        now_mono: float | None = None,
     ) -> None:
-        """Seed cold-start register cache and detect external drift against `_last_applied`."""
-        if not self._last_verified_registers:
+        """Seed cold-start register cache and detect external drift with backoff & circuit breaker."""
+        # Do NOT flag our own in-progress mode transition during the 3s read-back delay!
+        if self._applying_mode:
+            return
+
+        if not self._last_verified_registers and self._last_applied is None:
             # Cold-start seeding: prevents writing 42010=0 on boot if already 0
             self._last_verified_registers = dict(polled_ctrl)
             return
 
         if self.cfg.dry_run or self._last_applied is None:
-            # Shadow Mode or before first commanded mode: keep snapshot fresh without flagging drift
             if self._last_applied is None:
                 self._last_verified_registers = dict(polled_ctrl)
             return
 
         cmd = self._last_applied
         expected = dict(self.build_register_writes(cmd))
+        ts_mono = now_mono if now_mono is not None else time.monotonic()
 
         # Exemption: during LADEN, Marstek firmware automatically resets 42010 -> 0 once target SoC reached
+        # (for target==100%, accept SoC >= 98% to avoid EEPROM write-loops during 100% balancing).
         if cmd.mode == BatteryMode.LADEN:
             exp_soc = int(
                 max(
@@ -469,9 +594,14 @@ class MarstekModbusDriver:
                     min(self.battery_cfg.max_soc_pct, cmd.target_soc_pct),
                 )
             )
-            target_reached = soc_filtered >= (exp_soc - 1.0) or soc_filtered >= 99.0
+            target_reached = (
+                soc_filtered >= (exp_soc - 1.0)
+                or (exp_soc >= 100 and soc_filtered >= 98.0)
+                or soc_filtered >= 99.0
+            )
             if polled_ctrl.get(REG_FORCE_MODE) == FORCE_MODE_STOP and target_reached:
                 self._last_verified_registers = dict(polled_ctrl)
+                self.reset_drift_circuit_breaker()
                 return
 
         mismatches = [
@@ -479,27 +609,73 @@ class MarstekModbusDriver:
             for addr, exp_val in expected.items()
             if polled_ctrl.get(addr) != exp_val
         ]
-        if mismatches:
-            logger.warning(
-                "Modbus register drift detected during poll (mode=%s): %s; clearing verified cache for recovery",
-                cmd.mode.value,
-                ", ".join(mismatches),
-            )
-            self._last_verified_registers.clear()
-            self._drift_detected = True
-        else:
+        if not mismatches:
             self._last_verified_registers = dict(polled_ctrl)
+            self.reset_drift_circuit_breaker()
+            return
 
-    def check_outage(self, *, now_utc: datetime | None = None) -> tuple[bool, bool]:
-        """Return `(should_alert_outage, should_alert_recovery)`."""
-        ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        if self._first_failure_at is None:
+        # Register drift detected: clear cache, but gate recovery writes via circuit breaker + backoff
+        self._last_verified_registers.clear()
+        if self._drift_circuit_open:
+            opened = self._drift_circuit_opened_mono or 0.0
+            if (ts_mono - opened) >= _DRIFT_CIRCUIT_COOLDOWN_S:
+                # Auto-probe after 60m cooldown for ONE fresh attempt (e.g. BMS fault recovered)
+                self._drift_circuit_opened_mono = ts_mono
+                self._drift_detected = True
+                logger.warning(
+                    "Modbus drift circuit breaker 60m cooldown elapsed (mode=%s: %s); allowing 1 recovery probe",
+                    cmd.mode.value,
+                    ", ".join(mismatches),
+                )
+            else:
+                logger.debug(
+                    "Suppressing Modbus drift recovery while circuit breaker OPEN (mode=%s, %.0fs left)",
+                    cmd.mode.value,
+                    _DRIFT_CIRCUIT_COOLDOWN_S - (ts_mono - opened),
+                )
+            return
+
+        if self._drift_next_retry_mono is not None and ts_mono < self._drift_next_retry_mono:
+            logger.debug(
+                "Suppressing Modbus drift recovery during backoff (mode=%s, %.0fs left)",
+                cmd.mode.value,
+                self._drift_next_retry_mono - ts_mono,
+            )
+            return
+
+        backoff_idx = min(self._drift_streak, len(_DRIFT_BACKOFF_STEPS_S) - 1)
+        backoff_s = _DRIFT_BACKOFF_STEPS_S[backoff_idx]
+        self._drift_streak += 1
+        self._drift_next_retry_mono = ts_mono + backoff_s
+        self._drift_detected = True
+        logger.warning(
+            "Modbus register drift detected during poll (mode=%s, streak=%d, next_backoff=%.0fs): %s; "
+            "clearing verified cache for recovery",
+            cmd.mode.value,
+            self._drift_streak,
+            backoff_s,
+            ", ".join(mismatches),
+        )
+
+    def check_outage(
+        self,
+        *,
+        now_utc: datetime | None = None,
+        now_mono: float | None = None,
+    ) -> tuple[bool, bool]:
+        """Return `(should_alert_outage, should_alert_recovery)` using monotonic elapsed time."""
+        ts_mono = (
+            now_mono
+            if now_mono is not None
+            else (now_utc.astimezone(timezone.utc).timestamp() if now_utc is not None else time.monotonic())
+        )
+        if self._first_failure_mono is None:
             if self._outage_alerted:
                 self._outage_alerted = False
                 return False, True
             return False, False
 
-        down_s = (ts_now - self._first_failure_at).total_seconds()
+        down_s = max(0.0, ts_mono - self._first_failure_mono)
         if down_s >= self.cfg.outage_alert_after_s and not self._outage_alerted:
             self._outage_alerted = True
             return True, False
@@ -635,8 +811,12 @@ class MarstekModbusDriver:
                     min(self.battery_cfg.max_soc_pct, cmd.target_soc_pct),
                 )
             )
-            # Marstek firmware automatically resets 42010 -> 0 once target SoC or ~100% is reached!
-            target_reached = current_soc >= (exp_soc - 1.0) or current_soc >= 99.0
+            # Marstek firmware automatically resets 42010 -> 0 once target SoC (or >=98% at 100% target) is reached!
+            target_reached = (
+                current_soc >= (exp_soc - 1.0)
+                or (exp_soc >= 100 and current_soc >= 98.0)
+                or current_soc >= 99.0
+            )
             if force_mode == FORCE_MODE_STOP and target_reached:
                 logger.info(
                     "LADEN read-back: 42010=0 accepted as target SoC reached (SoC=%.1f%%, target=%d%%)",
@@ -663,12 +843,17 @@ class MarstekModbusDriver:
         cmd: ModeCommand,
         *,
         force: bool = False,
+        now_mono: float | None = None,
     ) -> tuple[bool, bool]:
         """Apply strategic mode to the Marstek (per-register write-on-change + read-back).
 
         Returns `(verified_ok, did_write)`.
         In Shadow Mode (`dry_run=True`), logs exact register diff and writes NOTHING.
         """
+        # Reset drift circuit breaker whenever a genuinely new command or forced override arrives
+        if force or (self._last_applied is not None and cmd != self._last_applied):
+            self.reset_drift_circuit_breaker()
+
         full_writes = self.build_register_writes(cmd)
         cache_matches_all = bool(self._last_verified_registers) and all(
             self._last_verified_registers.get(addr) == val for addr, val in full_writes
@@ -703,96 +888,129 @@ class MarstekModbusDriver:
             self._last_applied = cmd
             return True, False
 
+        ts_mono = now_mono if now_mono is not None else time.monotonic()
         last_detail = ""
         did_write_any = False
-        for attempt in range(1, self.cfg.readback_retries + 1):
-            async with self._lock:
-                await self._ensure_connected()
-                # Re-evaluate pending registers AFTER `_ensure_connected()` (which clears cache on reconnect!)
-                pending = (
-                    full_writes
-                    if (force or attempt > 1 or not self._last_verified_registers)
-                    else [
-                        (addr, val)
-                        for addr, val in full_writes
-                        if self._last_verified_registers.get(addr) != val
-                    ]
-                )
-                if not pending:
-                    self._last_applied = cmd
-                    return True, False
-                for idx_w, (addr, val) in enumerate(pending):
-                    if idx_w > 0:
+        self._applying_mode = True
+        try:
+            for attempt in range(1, self.cfg.readback_retries + 1):
+                async with self._lock:
+                    try:
+                        await self._ensure_connected()
+                        # Re-evaluate pending registers AFTER `_ensure_connected()` (which clears cache on reconnect!)
+                        pending = (
+                            full_writes
+                            if (force or attempt > 1 or not self._last_verified_registers)
+                            else [
+                                (addr, val)
+                                for addr, val in full_writes
+                                if self._last_verified_registers.get(addr) != val
+                            ]
+                        )
+                        if not pending:
+                            self._last_applied = cmd
+                            return True, False
+                        for idx_w, (addr, val) in enumerate(pending):
+                            if idx_w > 0:
+                                await self._inter_request_pause()
+                            await self._write_reg(addr, val)
+                        did_write_any = True
+                    except Exception:
+                        self._safe_close_client()
+                        raise
+
+                if self.cfg.readback_delay_s > 0:
+                    await asyncio.sleep(self.cfg.readback_delay_s)
+
+                async with self._lock:
+                    try:
+                        await self._ensure_connected()
+                        soc_raw = float((await self._read_regs(REG_BATT_SOC, 1))[0])
                         await self._inter_request_pause()
-                    await self._write_reg(addr, val)
-                did_write_any = True
+                        rs485_ctrl = (await self._read_regs(REG_RS485_CONTROL, 1))[0]
+                        await self._inter_request_pause()
+                        force_block = await self._read_regs(REG_FORCE_MODE, 2)
+                        await self._inter_request_pause()
+                        force_chg_w = (await self._read_regs(REG_FORCE_CHARGE_W, 1))[0]
+                        await self._inter_request_pause()
+                        work_mode = (await self._read_regs(REG_USER_WORK_MODE, 1))[0]
+                        await self._inter_request_pause()
+                        limit_block = await self._read_regs(REG_MAX_CHARGE_W, 2)
+                    except Exception:
+                        self._safe_close_client()
+                        raise
 
-            if self.cfg.readback_delay_s > 0:
-                await asyncio.sleep(self.cfg.readback_delay_s)
+                ok, detail = self._verify_readback(
+                    cmd,
+                    rs485_ctrl=rs485_ctrl,
+                    force_mode=force_block[0],
+                    target_soc=force_block[1],
+                    force_chg_w=force_chg_w,
+                    work_mode=work_mode,
+                    max_chg_w=limit_block[0],
+                    max_dis_w=limit_block[1],
+                    current_soc=soc_raw,
+                )
+                last_detail = detail
+                if ok:
+                    self._last_verified_registers = {
+                        REG_RS485_CONTROL: rs485_ctrl,
+                        REG_FORCE_MODE: force_block[0],
+                        REG_TARGET_SOC: force_block[1],
+                        REG_FORCE_CHARGE_W: force_chg_w,
+                        REG_USER_WORK_MODE: work_mode,
+                        REG_MAX_CHARGE_W: limit_block[0],
+                        REG_MAX_DISCHARGE_W: limit_block[1],
+                    }
+                    self._last_applied = cmd
+                    self._drift_consecutive_failures = 0
+                    self._drift_circuit_open = False
+                    self._drift_circuit_opened_mono = None
+                    self._drift_circuit_alert_pending = False
+                    logger.info(
+                        "Applied & verified mode %s (attempt %d, wrote %d reg(s)): %s",
+                        cmd.mode.value,
+                        attempt,
+                        len(pending),
+                        detail,
+                    )
+                    return True, did_write_any
 
-            async with self._lock:
-                await self._ensure_connected()
-                soc_raw = float((await self._read_regs(REG_BATT_SOC, 1))[0])
-                await self._inter_request_pause()
-                rs485_ctrl = (await self._read_regs(REG_RS485_CONTROL, 1))[0]
-                await self._inter_request_pause()
-                force_block = await self._read_regs(REG_FORCE_MODE, 2)
-                await self._inter_request_pause()
-                force_chg_w = (await self._read_regs(REG_FORCE_CHARGE_W, 1))[0]
-                await self._inter_request_pause()
-                work_mode = (await self._read_regs(REG_USER_WORK_MODE, 1))[0]
-                await self._inter_request_pause()
-                limit_block = await self._read_regs(REG_MAX_CHARGE_W, 2)
-
-            ok, detail = self._verify_readback(
-                cmd,
-                rs485_ctrl=rs485_ctrl,
-                force_mode=force_block[0],
-                target_soc=force_block[1],
-                force_chg_w=force_chg_w,
-                work_mode=work_mode,
-                max_chg_w=limit_block[0],
-                max_dis_w=limit_block[1],
-                current_soc=soc_raw,
-            )
-            last_detail = detail
-            if ok:
-                self._last_verified_registers = {
-                    REG_RS485_CONTROL: rs485_ctrl,
-                    REG_FORCE_MODE: force_block[0],
-                    REG_TARGET_SOC: force_block[1],
-                    REG_FORCE_CHARGE_W: force_chg_w,
-                    REG_USER_WORK_MODE: work_mode,
-                    REG_MAX_CHARGE_W: limit_block[0],
-                    REG_MAX_DISCHARGE_W: limit_block[1],
-                }
-                self._last_applied = cmd
-                logger.info(
-                    "Applied & verified mode %s (attempt %d, wrote %d reg(s)): %s",
+                # Clear verified cache on read-back mismatch so retry writes the complete sequence
+                self._last_verified_registers.clear()
+                logger.warning(
+                    "Modbus read-back mismatch for %s (attempt %d/%d): %s",
                     cmd.mode.value,
                     attempt,
-                    len(pending),
+                    self.cfg.readback_retries,
                     detail,
                 )
-                return True, did_write_any
 
-            # Clear verified cache on read-back mismatch so retry writes the complete sequence
-            self._last_verified_registers.clear()
-            logger.warning(
-                "Modbus read-back mismatch for %s (attempt %d/%d): %s",
+            # All read-back retries failed: advance exponential backoff & trip circuit breaker at 3 failures
+            self._drift_consecutive_failures += 1
+            backoff_idx = min(self._drift_consecutive_failures - 1, len(_DRIFT_BACKOFF_STEPS_S) - 1)
+            self._drift_next_retry_mono = ts_mono + _DRIFT_BACKOFF_STEPS_S[backoff_idx]
+            if self._drift_consecutive_failures >= _DRIFT_CIRCUIT_BREAKER_FAILURES:
+                if not self._drift_circuit_open:
+                    self._drift_circuit_alert_pending = True
+                    logger.critical(
+                        "Modbus drift circuit breaker OPEN after %d consecutive read-back failures for %s "
+                        "(%s); halting recovery writes for 60m to protect flash/EEPROM",
+                        self._drift_consecutive_failures,
+                        cmd.mode.value,
+                        last_detail,
+                    )
+                self._drift_circuit_open = True
+                self._drift_circuit_opened_mono = ts_mono
+            logger.error(
+                "Modbus read-back verification FAILED for %s after %d attempts: %s",
                 cmd.mode.value,
-                attempt,
                 self.cfg.readback_retries,
-                detail,
+                last_detail,
             )
-
-        logger.error(
-            "Modbus read-back verification FAILED for %s after %d attempts: %s",
-            cmd.mode.value,
-            self.cfg.readback_retries,
-            last_detail,
-        )
-        return False, did_write_any
+            return False, did_write_any
+        finally:
+            self._applying_mode = False
 
     @property
     def uptime_pct(self) -> float:

@@ -47,9 +47,18 @@ class _FakeResp:
 
 
 class _FakeModbusClient:
-    def __init__(self, *, auto_reset_force_at_target: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        auto_reset_force_at_target: bool = False,
+        ignore_writes_to: set[int] | None = None,
+        fail_next_write: bool = False,
+    ) -> None:
         self.connected = True
         self.auto_reset_force_at_target = auto_reset_force_at_target
+        self.ignore_writes_to: set[int] = set(ignore_writes_to or ())
+        self.fail_next_write = fail_next_write
+        self.close_calls = 0
         self.writes: list[tuple[int, int]] = []
         self.regs: dict[int, int] = {
             REG_BATT_VOLTAGE: 5120,      # 51.20 V
@@ -79,14 +88,21 @@ class _FakeModbusClient:
         return True
 
     def close(self) -> None:
+        self.close_calls += 1
         self.connected = False
 
-    async def read_holding_registers(self, address: int, count: int = 1, slave: int = 1) -> _FakeResp:
+    async def read_holding_registers(self, address: int, count: int = 1, device_id: int = 1) -> _FakeResp:
+        _ = device_id
         return _FakeResp([self.regs.get(address + i, 0) for i in range(count)])
 
-    async def write_register(self, address: int, value: int, slave: int = 1) -> _FakeResp:
+    async def write_register(self, address: int, value: int, device_id: int = 1) -> _FakeResp:
+        _ = device_id
+        if self.fail_next_write:
+            self.fail_next_write = False
+            raise TimeoutError("simulated Modbus write timeout")
         self.writes.append((address, value))
-        self.regs[address] = value
+        if address not in self.ignore_writes_to:
+            self.regs[address] = value
         # Simulate Marstek firmware automatically resetting 42010 -> 0 when SoC reached target
         if (
             self.auto_reset_force_at_target
@@ -401,3 +417,184 @@ async def test_poll_seeds_cold_start_cache_detects_drift_and_retries_laden_after
     assert ok4 is True and did_write4 is True
     assert (REG_FORCE_MODE, FORCE_MODE_CHARGE) in fake.writes
     assert fake.regs[REG_FORCE_MODE] == FORCE_MODE_CHARGE
+
+
+@pytest.mark.asyncio
+async def test_pymodbus_contract_signature_matches_driver_and_fake() -> None:
+    """SIL-4 #21: Contract test against real pymodbus 3.16.3 signature (`device_id=`, no `slave=`)."""
+    import inspect
+    from pymodbus.client import AsyncModbusTcpClient
+
+    read_params = inspect.signature(AsyncModbusTcpClient.read_holding_registers).parameters
+    write_params = inspect.signature(AsyncModbusTcpClient.write_register).parameters
+    assert "device_id" in read_params and "slave" not in read_params
+    assert "device_id" in write_params and "slave" not in write_params
+
+    fake = _FakeModbusClient()
+    fake_read_params = inspect.signature(fake.read_holding_registers).parameters
+    fake_write_params = inspect.signature(fake.write_register).parameters
+    assert "device_id" in fake_read_params and "slave" not in fake_read_params
+    assert "device_id" in fake_write_params and "slave" not in fake_write_params
+    with pytest.raises(TypeError):
+        await fake.read_holding_registers(address=32100, count=1, slave=1)  # type: ignore[call-arg]
+
+
+@pytest.mark.asyncio
+async def test_modbus_defaults_keepalive_and_apply_mode_closes_socket_on_error() -> None:
+    """SIL-4 #14: timeout=2.0, retries=0, TCP keepalives applied, apply_mode closes socket on timeout."""
+    import socket
+
+    cfg = ModbusConfig(dry_run=False, readback_delay_s=0.0, inter_request_delay_ms=0)
+    assert cfg.timeout_s == 2.0
+    assert cfg.retries == 0
+
+    sockopts: list[tuple[int, int, int]] = []
+
+    class _FakeSock:
+        def setsockopt(self, level: int, optname: int, value: int) -> None:
+            sockopts.append((level, optname, value))
+
+    class _FakeTransport:
+        def get_extra_info(self, name: str):
+            return _FakeSock() if name == "socket" else None
+
+    fake = _FakeModbusClient(fail_next_write=True)
+    fake.connected = False
+    fake.transport = _FakeTransport()  # type: ignore[attr-defined]
+    driver = MarstekModbusDriver(cfg, BatteryConfig(), client=fake)
+
+    with pytest.raises(TimeoutError):
+        await driver.apply_mode(ModeCommand(mode=BatteryMode.NEUTRAAL))
+
+    # Socket MUST have received SO_KEEPALIVE + idle/intvl/cnt AND been closed on error!
+    assert (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) in sockopts
+    assert any(val == 30 for _, _, val in sockopts)
+    assert any(val == 10 for _, _, val in sockopts)
+    assert any(val == 3 for _, _, val in sockopts)
+    assert fake.close_calls == 1
+    assert driver._applying_mode is False
+
+
+@pytest.mark.asyncio
+async def test_modbus_applying_mode_guard_and_drift_circuit_breaker() -> None:
+    """SIL-4 #11 & #12: `_applying_mode` suppresses false drift; 3 read-back failures open 60m circuit breaker."""
+    fake = _FakeModbusClient(ignore_writes_to={REG_MAX_DISCHARGE_W})
+    driver = MarstekModbusDriver(
+        ModbusConfig(dry_run=False, readback_delay_s=0.0, readback_retries=2, inter_request_delay_ms=0),
+        BatteryConfig(),
+        client=fake,
+    )
+    # Seed initial state as ONTLADEN cleanly first
+    fake.ignore_writes_to.clear()
+    await driver.poll(now_mono=100.0)
+    ok, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.ONTLADEN), now_mono=100.0)
+    assert ok is True
+
+    # 1. `_applying_mode` suppresses false drift during 3s read-back window
+    fake.regs[REG_MAX_DISCHARGE_W] = 0
+    driver._applying_mode = True
+    await driver.poll(now_mono=105.0)
+    driver._applying_mode = False
+    assert driver.consume_drift() is False
+
+    # 2. Now firmware refuses writes to 44003 (stuck at 800) -> 3 consecutive apply_mode failures open circuit breaker!
+    fake.regs[REG_MAX_DISCHARGE_W] = 800
+    fake.ignore_writes_to.add(REG_MAX_DISCHARGE_W)
+    cmd_neutral = ModeCommand(mode=BatteryMode.NEUTRAAL)
+    # Force `_last_applied` to NEUTRAAL via first failed attempt then two more on same cmd
+    driver._last_applied = cmd_neutral
+    for i, t_mono in enumerate((200.0, 240.0, 600.0), start=1):
+        ok_f, _ = await driver.apply_mode(cmd_neutral, now_mono=t_mono)
+        assert ok_f is False
+        assert driver.drift_circuit_open is (i >= 3)
+
+    assert driver.consume_drift_circuit_alert() is True
+    assert driver.consume_drift_circuit_alert() is False
+
+    # 3. While circuit is OPEN (< 60m), poll() MUST NOT trigger drift recovery writes!
+    await driver.poll(now_mono=1000.0)
+    assert driver.consume_drift() is False
+
+    # 4. At +60m (600 + 3600 = 4200s), circuit allows ONE half-open probe
+    await driver.poll(now_mono=4205.0)
+    assert driver.consume_drift() is True
+    # Subsequent poll 30s later is suppressed again for another 60m
+    await driver.poll(now_mono=4235.0)
+    assert driver.consume_drift() is False
+
+    # 5. Reset triggers: (b) clean matching poll resets circuit breaker!
+    fake.ignore_writes_to.clear()
+    fake.regs[REG_MAX_DISCHARGE_W] = 0
+    await driver.poll(now_mono=4265.0)
+    assert driver.drift_circuit_open is False
+
+    # Reset trigger (a): new ModeCommand resets circuit breaker!
+    driver._drift_circuit_open = True
+    ok_new, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.ONTLADEN), now_mono=4300.0)
+    assert ok_new is True
+    assert driver.drift_circuit_open is False
+
+
+@pytest.mark.asyncio
+async def test_modbus_poll_rejects_implausible_sentinel_values() -> None:
+    """SIL-4 #13: Rejects -2147483648 W (0x8000_0000) and >100 V sentinel polls before touching SoC filter."""
+    fake = _FakeModbusClient()
+    driver = MarstekModbusDriver(
+        ModbusConfig(dry_run=True, inter_request_delay_ms=0),
+        BatteryConfig(),
+        client=fake,
+    )
+    # 0x8000_0000 -> -2147483648 W sentinel
+    fake.regs[REG_AC_POWER] = 0x8000
+    fake.regs[REG_AC_POWER + 1] = 0x0000
+    with pytest.raises(ValueError, match="Implausible Modbus telemetry sentinel"):
+        await driver.poll()
+    assert driver.poll_successes == 0
+    assert driver.soc_filter.last_valid_soc is None
+
+    # Out-of-range battery voltage (200.00 V)
+    fake.regs[REG_AC_POWER] = 0
+    fake.regs[REG_BATT_VOLTAGE] = 20000
+    with pytest.raises(ValueError, match="Implausible Modbus telemetry sentinel"):
+        await driver.poll()
+    assert driver.poll_successes == 0
+
+
+@pytest.mark.asyncio
+async def test_balance_monitor_97pct_dip_3poll_hysteresis_persistence_and_98pct_target_reset() -> None:
+    """SIL-4 #10: 1-poll 97% dip keeps 119m progress; 3 polls <97% resets; restore survives restart; 98% auto-reset accepted."""
+    cfg = ModbusConfig(dry_run=False, readback_delay_s=0.0, inter_request_delay_ms=0, balance_timeout_minutes=120)
+    mon = BalanceMonitor(cfg)
+
+    # Accumulate 119 min at SoC 98% using monotonic timestamps
+    assert mon.observe(soc_pct=98.0, ac_power_w=120, is_actively_charging_context=True, now_mono=1000.0) is False
+    assert mon.observe(soc_pct=98.0, ac_power_w=120, is_actively_charging_context=True, now_mono=1000.0 + 119 * 60.0) is False
+    assert mon.high_soc_elapsed_s == pytest.approx(119 * 60.0)
+
+    # Single 97% dip (and even 2 polls at 96.5%) MUST NOT wipe 119 min!
+    assert mon.observe(soc_pct=97.0, ac_power_w=120, is_actively_charging_context=True, now_mono=1000.0 + 119.5 * 60.0) is False
+    assert mon.high_soc_elapsed_s == pytest.approx(119 * 60.0)
+    assert mon.observe(soc_pct=96.5, ac_power_w=120, is_actively_charging_context=True, now_mono=1000.0 + 120 * 60.0) is False
+    assert mon.observe(soc_pct=96.5, ac_power_w=120, is_actively_charging_context=True, now_mono=1000.0 + 120.5 * 60.0) is False
+    assert mon.high_soc_elapsed_s == pytest.approx(119 * 60.0)
+
+    # Simulate container restart restoring persisted 119m progress -> finishes after 1 more min!
+    mon2 = BalanceMonitor(cfg)
+    mon2.restore_high_soc_elapsed_s(mon.high_soc_elapsed_s)
+    assert mon2.observe(soc_pct=98.0, ac_power_w=120, is_actively_charging_context=True, now_mono=5000.0) is False
+    assert mon2.observe(soc_pct=98.0, ac_power_w=120, is_actively_charging_context=True, now_mono=5060.0) is True
+
+    # 3 consecutive polls strictly < 97% DO reset progress!
+    assert mon.observe(soc_pct=96.5, ac_power_w=120, is_actively_charging_context=True, now_mono=1000.0 + 121 * 60.0) is False
+    assert mon.high_soc_elapsed_s == 0.0
+
+    # Firmware auto-reset 42010 -> 0 at SoC=98% when target=100%: accepted on read-back & no drift!
+    fake = _FakeModbusClient()
+    fake.regs[REG_BATT_SOC] = 98
+    fake.regs[REG_FORCE_MODE] = FORCE_MODE_STOP
+    fake.ignore_writes_to.add(REG_FORCE_MODE)  # Firmware immediately resets 42010 -> 0 at 98%
+    driver = MarstekModbusDriver(cfg, BatteryConfig(), client=fake)
+    ok, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.LADEN, charge_power_w=800, target_soc_pct=100))
+    assert ok is True
+    await driver.poll()
+    assert driver.consume_drift() is False

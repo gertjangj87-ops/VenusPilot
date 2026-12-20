@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -24,7 +25,7 @@ class HomeyClient:
     ) -> None:
         self.cfg = cfg
         self._external_client = client
-        self._last_alert_at: dict[str, datetime] = {}
+        self._last_alert_mono: dict[str, float] = {}
         self._warned_unconfigured = False
 
     @property
@@ -102,8 +103,9 @@ class HomeyClient:
         *,
         bypass_cooldown: bool = False,
         now_utc: datetime | None = None,
+        now_mono: float | None = None,
     ) -> bool:
-        """Send an alert to Homey Logic Webhook (Homey Pro 2023+ / Self-Hosted) with cooldown.
+        """Send an alert to Homey Logic Webhook (Homey Pro 2023+ / Self-Hosted) with monotonic cooldown.
 
         Default path `/webhook` calls `GET {base}/webhook?event={event}&tag={message}`
         (no Bearer header required on Homey Pro 2023+). If `homey_webhook_path` contains
@@ -119,12 +121,23 @@ class HomeyClient:
             logger.warning("Alert [%s] (Homey API key missing for legacy path): %s", alert_key, message)
             return False
 
-        ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        last_sent = self._last_alert_at.get(alert_key)
+        # Use monotonic clock in live runtime (immune to NTP jumps); fall back to injected `now_utc` timestamp in tests
+        if now_mono is not None:
+            ts_mono = now_mono
+        elif now_utc is not None:
+            ts_mono = now_utc.astimezone(timezone.utc).timestamp()
+        else:
+            ts_mono = time.monotonic()
+
+        last_sent = self._last_alert_mono.get(alert_key)
         if not bypass_cooldown and last_sent is not None:
-            elapsed = (ts_now - last_sent).total_seconds()
-            if elapsed < self.cfg.alert_cooldown_s:
-                logger.debug("Suppressing duplicate alert '%s' (cooldown %.0fs left)", alert_key, self.cfg.alert_cooldown_s - elapsed)
+            elapsed = ts_mono - last_sent
+            if 0.0 <= elapsed < self.cfg.alert_cooldown_s:
+                logger.debug(
+                    "Suppressing duplicate alert '%s' (cooldown %.0fs left)",
+                    alert_key,
+                    self.cfg.alert_cooldown_s - elapsed,
+                )
                 return False
 
         base = self.cfg.base_url.rstrip("/")
@@ -142,7 +155,7 @@ class HomeyClient:
         try:
             resp = await http.get(url, headers=headers, params=params)
             resp.raise_for_status()
-            self._last_alert_at[alert_key] = ts_now
+            self._last_alert_mono[alert_key] = ts_mono
             logger.info("Sent Homey alert [%s]: %s", alert_key, message)
             return True
         except Exception as exc:

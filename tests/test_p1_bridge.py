@@ -166,7 +166,7 @@ def test_stream_buffer_no_oom_on_leading_slash_garbage_and_preserves_valid_teleg
     assert len(out2) == 1
     parsed = parse_dsmr_telegram(out2[0])
     assert parsed is not None and parsed.power_w == 900.0
-    assert buf._buf == "/XMX5PARTIAL"
+    assert buf._buf == b"/XMX5PARTIAL"
 
 
 def test_stale_log_reflects_zero_mode(caplog) -> None:
@@ -186,3 +186,45 @@ def test_stale_log_reflects_zero_mode(caplog) -> None:
     assert resp.status_code == 200
     assert any("stale_http_mode=zero" in r.message for r in caplog.records)
     assert not any("returning HTTP 503" in r.message for r in caplog.records)
+
+
+def test_dsmr_rejects_non_ascii_corruption_before_crc_and_absurd_spike() -> None:
+    """SIL-4 #18: Non-ASCII bytes (>=0x80) rejected BEFORE CRC16; >30kW spikes rejected."""
+    valid_bytes = _make_dsmr(import_kw="00.500", export_kw="00.000").encode("ascii")
+    corrupt_bytes = valid_bytes[:20] + b"\xff\xfe\x80" + valid_bytes[20:]
+
+    buf = DsmrStreamBuffer()
+    frames = buf.feed(corrupt_bytes)
+    assert len(frames) == 1
+    assert isinstance(frames[0], bytes)
+    assert verify_dsmr_crc(frames[0]) is False
+    assert parse_dsmr_telegram(frames[0], validate_crc=True) is None
+    assert parse_dsmr_telegram(frames[0], validate_crc=False) is None
+
+    # Valid CRC16 but absurd 99999.999 kW (~100 MW) spike -> dropped!
+    spike = _make_dsmr(import_kw="99999.999", export_kw="00.000")
+    assert verify_dsmr_crc(spike) is True
+    assert parse_dsmr_telegram(spike, max_plausible_power_w=30000.0) is None
+
+
+def test_p1_bridge_stale_uses_monotonic_clock_immune_to_ntp_backward_jump() -> None:
+    """SIL-4 #8: Monotonic age_s still trips stale after 15s even if wall clock jumped 60s backwards."""
+    from venuspilot.p1_bridge import BridgeState
+
+    state = BridgeState(stale_after_s=15.0)
+    # Reading received with monotonic=1000.0 and wall-clock=future (+60s simulating backward NTP jump!)
+    reading = parse_dsmr_telegram(
+        _make_dsmr(import_kw="00.700", export_kw="00.000"),
+        now=datetime.now(timezone.utc) + timedelta(seconds=60),
+        now_mono=1000.0,
+    )
+    assert reading is not None
+    state.update(reading)
+
+    # At monotonic 1010.0 -> fresh (10s <= 15s)
+    snap_ok = state.snapshot(now_mono=1010.0)
+    assert snap_ok["stale"] is False and snap_ok["age_s"] == 10.0
+
+    # At monotonic 1020.0 -> STALE (20s > 15s), despite wall clock being in the future!
+    snap_stale = state.snapshot(now_mono=1020.0)
+    assert snap_stale["stale"] is True and snap_stale["age_s"] == 20.0
