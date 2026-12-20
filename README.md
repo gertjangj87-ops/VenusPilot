@@ -75,6 +75,7 @@ VenusPilot serves its local LAN API on port `8080` with interactive OpenAPI docu
 - **[Installation & Configuration Guide](docs/installation_and_configuration.md):** comprehensive step-by-step setup for Marstek Venus E 3.0, Homey Energy Dongle, Docker/Proxmox, `.env`, `config.yaml`, AstraMeter, Homey AVD & Flows, Shadow Mode checklist, going live, backups, and troubleshooting.
 - **[Architecture & Control Reference](docs/architecture_and_control.md):** deep technical specification covering the three layers, DSMR/CRC16, 2027 tariff formulas, LP formulation, multi-pass mode mapping & PV unmasking, Modbus TCP register map & write sequences, watchdogs, cell balancing, calibration, and failure modes.
 - **[30-Day Simulation Report](docs/simulation_report.md):** closed-loop simulation across 7 scenarios (Winter, Summer, Spring+EV, Flat, Extreme, Hard-balance, and Summer+AC; 20,160 quarters), reproducible via `python scripts/simulate.py`.
+- **[Git Way of Working & Release Process](docs/git_workflow.md):** lightweight `main` / `develop` branching model, Release Candidate (`v0.1.0-rc.x`) to `v1.0.0` versioning, Proxmox tag deployment & rollback, and CI guidelines.
 - **[Nederlandse documentatie](docs/nl/README.md):** [Installatie & Configuratie (NL)](docs/nl/installation_and_configuration.md) · [Technische documentatie (NL)](docs/nl/architecture_and_control.md).
 
 ## Quick Start
@@ -107,7 +108,7 @@ docker compose run --rm venuspilot python -m venuspilot.cli regret --days 14 --d
 
 ## Local Development & Testing
 
-GitHub Actions (`.github/workflows/ci.yml`) runs on every push on `ubuntu-latest` (`linux/amd64`, Python 3.12) with strict hash-pinned lockfile installation (`--require-hashes --no-deps`), `compileall`, `ruff check`, `config/config.yaml.example` validation, Markdown table & GitHub-safe MathJax verification (including `docs/nl/`), and `pytest -v`.
+GitHub Actions (`.github/workflows/ci.yml`) runs on every push and pull request to `main` and `develop` (plus `v*` release tags) on `ubuntu-latest` (`linux/amd64`, Python 3.12) with strict hash-pinned lockfile installation (`--require-hashes --no-deps`), `compileall`, `ruff check`, `config/config.yaml.example` validation, Markdown table & GitHub-safe MathJax verification (including `docs/nl/`), and `pytest -v`. See [Git Way of Working](docs/git_workflow.md) for branching and tagging conventions.
 
 ```bash
 python3.12 -m venv .venv

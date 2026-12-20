@@ -75,6 +75,7 @@ VenusPilot serveert zijn lokale LAN-API op poort `8080` met interactieve OpenAPI
 - **[Praktische installatie- en configuratiehandleiding (NL)](installation_and_configuration.md):** uitgebreide stap-voor-stap gids voor Marstek, Homey Energy Dongle, Proxmox/Docker, `.env`, `config.yaml`, AstraMeter, Homey AVD & Flows, Shadow Mode checklist, live gaan, backups en probleemoplossing.
 - **[Technische documentatie (NL)](architecture_and_control.md):** diepgaande uitleg over de drie lagen, DSMR/CRC16, tariefformule, LP-wiskunde, PV-unmasking, Modbus TCP registermap en schrijfvolgordes, watchdogs, celbalancering, kalibratie en faalmodus-matrix.
 - **[30-daags simulatieverslag (EN)](../simulation_report.md):** resultaten over 7 scenario's (Winter, Summer, Spring+EV, Flat, Extreme, Hard-balance en Summer+AC; 20.160 kwartieren), na te draaien met `python scripts/simulate.py`.
+- **[Git-werkwijze & releaseproces (EN)](../git_workflow.md):** lichtgewicht `main` / `develop` branch-model, Release Candidate (`v0.1.0-rc.x`) naar `v1.0.0`, Proxmox-deployment op tags en rollback.
 - **[Engelstalige hoofddocumentatie](../../README.md):** [Installation & Configuration](../installation_and_configuration.md) · [Architecture & Control](../architecture_and_control.md).
 
 ## Snelstart (kort overzicht)
@@ -107,7 +108,7 @@ docker compose run --rm venuspilot python -m venuspilot.cli regret --days 14 --d
 
 ## Lokaal ontwikkelen en testen
 
-GitHub Actions (`.github/workflows/ci.yml`) draait bij elke push op `ubuntu-latest` (`linux/amd64`, Python 3.12) de strenge lockfile-installatie (`--require-hashes --no-deps`), `compileall`, `ruff check`, `config/config.yaml.example`-validatie, Markdown/LaTeX-controle (inclusief `docs/nl/`) en `pytest -v`.
+GitHub Actions (`.github/workflows/ci.yml`) draait bij elke push en pull request op `main` en `develop` (plus `v*`-tags) op `ubuntu-latest` (`linux/amd64`, Python 3.12) de strenge lockfile-installatie (`--require-hashes --no-deps`), `compileall`, `ruff check`, `config/config.yaml.example`-validatie, Markdown/LaTeX-controle (inclusief `docs/nl/`) en `pytest -v`. Zie de [Git-werkwijze](../git_workflow.md) voor het branch- en tagmodel.
 
 ```bash
 python3.12 -m venv .venv
