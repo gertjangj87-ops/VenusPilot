@@ -1,117 +1,108 @@
 # VenusPilot
 
-> **Language / Taal:** **English** · [Nederlands](docs/nl/README.md)
+> **Language / Taal:** **English** · [Nederlands](docs/nl/README.md) · **License:** [MIT](LICENSE)
 
-VenusPilot is a local controller for the Marstek Venus E 3.0 home battery, designed to run in Docker (for example on Proxmox) alongside AstraMeter and Homey Pro / Self-Hosted.
+**VenusPilot** is an open-source, 100% local optimizer for home batteries — born for the Marstek Venus E 3.0 and structured as a modular **Core + Adapters** platform so the community can plug in other batteries, electricity price feeds, solar forecasts, smart meters, and smart-home hubs.
 
-The goal is straightforward: fill the battery with surplus solar energy or cheap grid electricity, and discharge it when electricity is most expensive. For a few cents of price spread, the battery stays idle so it does not wear unnecessarily.
+Instead of blindly discharging a battery 24/7 or relying on an opaque vendor cloud, VenusPilot plans up to 36 hours ahead using deterministic math (Linear Programming). It fills the battery from solar surplus or cheap/negative grid prices, discharges during the most expensive hours, exports back to the grid only when genuinely profitable, and stays idle when spreads are too small to beat conversion loss and wear.
 
 > [!NOTE]
-> **Geographic focus — Netherlands:** VenusPilot is designed and calibrated specifically for the **Netherlands** (Dutch 2027 post-net-metering dynamic tariffs, Dutch 15-minute EPEX SPOT via EnergyZero, DSMR P1 smart meters, Dutch 800 W plug-in rules, `Europe/Amsterdam`, and Dutch solar/household benchmarks). Electricity taxes, VAT, export/feed-in tariffs, capacity/peak demand charges (e.g., Belgium's *capaciteitstarief* or Germany's EEG rules), grid regulations, and bidding-zone prices differ significantly by country — so **all cost, profit, payback, and optimization outcomes may differ substantially outside the Netherlands** and will require adapting `config.yaml` (and potentially the price/meter data sources).
+> **Built-in regional defaults:** Out of the box, VenusPilot ships with Dutch defaults (2027 dynamic tariffs without net metering, EnergyZero NL 15-minute EPEX SPOT, DSMR P1 smart meter, `Europe/Amsterdam`). Because electricity taxes, VAT, export rules, capacity tariffs, and bidding zones vary per country, **cost and savings outcomes differ outside the Netherlands** — use the modular `prices/` and `tariff` adapters to tailor VenusPilot to your local market.
+
+---
 
 ## How It Works
 
-### Two Control Speeds
+### Two Clean Control Speeds
 
-Control is split cleanly into two independent layers:
+- **Sub-second zero-export (optional fast layer):** A physical CT clamp or a lightweight sidecar (such as AstraMeter or `uni-meter`) mirrors your net smart-meter power so the battery reacts to appliances and passing clouds within ~1 second.
+- **15-minute strategic planning (`venuspilot`):** Every quarter-hour, the planner optimizes across up to 36 hours of real quarter-hour electricity prices and solar forecasts, choosing one of **five modes**:
+  - **`CHARGE`** — Grid-charge during cheap or negative hours, sized to leave room for expected solar surplus.
+  - **`DISCHARGE`** — Run normal self-consumption during high-price periods (while still absorbing unexpected PV surplus).
+  - **`EXPORT`** — Actively feed stored energy back to the grid when export prices genuinely beat charge/opportunity cost, efficiency loss, wear, and safety margin (automatically disabled if a battery driver does not support export).
+  - **`HOLD`** — Preserve charge for pricier hours later while still capturing unexpected solar surplus.
+  - **`EV_PAUSE`** — Engage immediately (`< 1 s`) when an EV charger starts so the home battery does not drain into the car.
 
-- **Every second:** net grid power from the smart meter is read continuously. When a kettle turns on or a cloud passes over the panels, the battery adjusts within roughly one second to keep net grid exchange at zero.
-- **Every 15 minutes:** the strategic planner looks up to 36 hours ahead using real 15-minute EPEX prices (including tomorrow's prices once published around 13:05 CET) and a local solar forecast. That way it accounts for both current prices and expected solar generation.
+### Self-Adapting, Local & Hardware-Safe
 
-### Deterministic Math Instead of AI
+- **No manual schedules:** VenusPilot learns your household consumption across five daily blocks (`night`, `morning`, `afternoon`, `evening_peak`, `late_evening`) using recency-weighted `P25`/`P50`/`P75` quantiles over the past week, alongside real solar yield (`pv_factor`) and real round-trip efficiency (`measured_rte`).
+- **Safe by default:** Starts in **Shadow Mode (`DRY_RUN=true`)** with zero battery writes. Uses write-on-change, read-back verification, a drift circuit breaker, BMS glitch filtering, hardware target-SoC stop limits, and periodic 7–14 day 100% LFP cell balancing that pauses automatically during price peaks.
+- **Standalone or smart-home connected:** Works completely headless with its built-in `/schedule` web dashboard and OpenAPI/Swagger UI (`/docs`), or integrates with Homey (and future community hubs like Home Assistant or MQTT).
 
-Planning is not a black box, but a deterministic Linear Program (SciPy HiGHS). Every quarter-hour accounts for real costs: round-trip conversion loss (`measured_rte`), battery wear (`€ 0.06/kWh` discharged), an extra arbitrage margin on grid charging (`€ 0.02/kWh`), and separate buy and export tariffs (including negative prices). The battery only charges from the grid when the price spread genuinely covers those costs.
+---
 
-For each 15-minute slot, VenusPilot selects one of four modes:
+## Modular Architecture (Core + Adapters)
 
-- **Charge (`CHARGE`):** draw cheap or negatively priced grid power for a pricier peak later, limited to what still fits alongside expected solar surplus.
-- **Discharge (`DISCHARGE`):** run self-consumption during the most expensive quarters of the day (while still absorbing unexpected PV surplus automatically).
-- **Hold (`HOLD`):** preserve stored charge for pricier hours later. If unexpected solar surplus appears, it is still stored automatically.
-- **EV Pause (`EV_PAUSE`):** engages immediately (`< 1 s`) when the EV charger starts so the home battery does not discharge into the car with double conversion losses.
+Everything hardware-, market-, or hub-specific lives in its own adapter folder under [`src/venuspilot/adapters/`](src/venuspilot/adapters/README.md) (or Docker Compose profile under [`deploy/realtime_meter/`](deploy/realtime_meter/README.md)):
 
-Small price fluctuations around the economic boundary are ignored (`mode_hysteresis_eur: 0.015`, `min_charge_block_quarters: 2`) to prevent restless switching and EEPROM wear.
+| Building Block | Built-in Options | Folder & Guide |
+| :--- | :--- | :--- |
+| **Home Battery** | `marstek_venus_e3`, `simulator` | [adapters/batteries/](src/venuspilot/adapters/batteries/README.md) |
+| **Prices & Tariffs** | `energyzero_nl` (`nl_dynamic_2027`, `fixed`, `passthrough`) | [adapters/prices/](src/venuspilot/adapters/prices/README.md) |
+| **Solar Forecast** | `open_meteo`, `none` (no PV) | [adapters/solar/](src/venuspilot/adapters/solar/README.md) |
+| **Smart Meter / P1** | `p1_bridge_http`, `dsmr_bridge` (`homey_dongle_ws`) | [adapters/meters/](src/venuspilot/adapters/meters/README.md) |
+| **Smart-Home & Alerts** | `homey`, `none` (standalone) | [adapters/smarthome/](src/venuspilot/adapters/smarthome/README.md) |
+| **1s Real-Time Meter** | Compose profiles: `astrameter`, `uni-meter`, or physical CT | [deploy/realtime_meter/](deploy/realtime_meter/README.md) |
 
-### Self-Adapting Calibration
+See the full **[Adapter Compatibility Matrix](docs/compatibility.md)** and **[Contributing Guide](CONTRIBUTING.md)** if you want to add support for your own hardware or region.
 
-There are no weekly schedules or holiday calendars to maintain. Using the past 7 completed days, VenusPilot learns typical consumption across five daily blocks: `night` (00–07), `morning` (07–12), `afternoon` (12–17), `evening_peak` (17–21), and `late_evening` (21–24). A single night dining out or a heavy laundry day barely shifts the median, whereas running air conditioning every afternoon during a heatwave adapts the plan within a few days. In the same way, it tracks real solar yield versus the weather forecast (`pv_factor`) and real round-trip efficiency (`measured_rte`).
+---
 
-### Local and Safe
+## Quick Start (Any Docker Host)
 
-Everything runs locally on your LAN. Whenever grid charging starts, VenusPilot writes an explicit stop target (`42011 TARGET_SOC`) directly to the battery. If your server or internet drops out, the battery stops charging on its own and falls back to normal self-consumption. Every mode change is verified via Modbus read-back, protected by a drift circuit breaker against flash/EEPROM wear.
-
-Every one to two weeks, VenusPilot charges the battery to 100% to balance the LFP cells—preferring sunny or cheap slots and automatically pausing during price peaks. The built-in `/schedule` dashboard shows the exact reasoning for every quarter-hour.
-
-There are honest limits too: on the very first day of a heatwave or an unexpected dinner party, VenusPilot cannot know in advance that demand will spike—though it replans every 15 minutes from the real SoC. Expect a calm, predictable controller that extracts what is realistically available from an 800 W / 4.7 kWh battery.
-
-## Architecture Overview
-
-The stack consists of three Docker containers:
-
-1. **`p1-bridge`** (`0.0.0.0:8081`, host-bound to `127.0.0.1:8081` only)
-   Reads raw DSMR telegrams over an auto-reconnecting WebSocket from the Homey Energy Dongle, enforces strict ASCII and CRC16 validation (`allow_empty_crc=False`), computes net total power (`1-0:1.7.0 - 1-0:2.7.0`), and serves `/api/p1`. Running it in a separate container ensures `venuspilot` restarts never interrupt AstraMeter's 1-second loop.
-2. **`astrameter`** (`network_mode: host`)
-   Emulates a virtual Marstek CT002 over UDP using `http://127.0.0.1:8081/api/p1`. The Marstek runs in native *Self-Consumption* mode and tracks zero grid export in roughly 0.6–1.0 seconds.
-3. **`venuspilot`** (port `8080` + SQLite WAL)
-   - Fetches 15-minute EPEX prices (96 quarters/day via EnergyZero Public v1) and Open-Meteo 15m GTI forecasts, caching both in SQLite so restarts during external API outages continue planning seamlessly.
-   - Solves the 36-hour LP every 15 minutes (`:00/:15/:30/:45 + 3s`) and on EV events in AC-dischargeable kWh (`0..4.70 kWh` over `12%..100%` SoC). Pre-configured for 2027 Zonneplan tariffs (`1.21 * epex + 0.1265` buy, `epex + 0.0200` export) and `€ 0.06/kWh` wear per discharged kWh (`allow_grid_export_arbitrage` is fail-closed disabled at 800 W).
-   - Drives the Marstek via Modbus TCP (`:502`, with `timeout=2s`, `retries=0`, `reconnect_delay=0`, and TCP keepalives) with `42011 TARGET_SOC` crash safety, per-register write-on-change, read-back verification, drift circuit breaker, BMS 0% glitch filtering, and 7–14 day 100% cell balancing.
-   - Calibrates the 5-block load profile (`load_profile_w`, median of 7 daily means), physical `pv_factor`, and SoC-compensated `measured_rte` in SQLite (WAL, 4 tables incl. bounded `event_log`), with automated daily backups at `03:20` (7-day retention).
-   - Pushes 7 fields (`Base load` = `night` block) to a Homey Advanced Virtual Device via a Homey Local API Key, serves `/schedule` as a single-request, zero-`innerHTML` iframe widget for Homey Dashboard, and exposes bounded logs (`GET /api/logs`) plus interactive Swagger UI (`/docs`).
-
-## HTTP API & Interactive Swagger (`/docs`)
-
-VenusPilot serves its local LAN API on port `8080` with interactive OpenAPI documentation at `http://<host-ip>:8080/docs` (Swagger UI, with **Authorize** for `X-API-Key`), `/redoc`, and `/openapi.json`:
-
-| Method & Path | Auth (`X-API-Key`) | Purpose |
-| :--- | :---: | :--- |
-| `GET /health` | No | Process & background-loop liveness (`200` / `503`) |
-| `GET /api/status` | No | Live battery telemetry, P1 reading, calibration, EV & override state |
-| `GET /api/schedule` | No | Current 36-hour LP schedule + widget status fields (single request) |
-| `GET /schedule` | No | Self-contained HTML/SVG dashboard iframe for Homey |
-| `GET /api/logs` | Yes | Query bounded in-memory ring buffer (`memory`) & SQLite `event_log` (`db`) with secret masking |
-| `POST /api/ev` | Yes | EV charging start (`EV_PAUSE` `< 1 s`) / stop (`45 s` debounce) webhook |
-| `POST /api/override` | Yes | Temporary manual override (`AUTO`, `CHARGE`, `HOLD`, `DISCHARGE`) |
-| `GET /docs`, `/redoc`, `/openapi.json` | No | Interactive Swagger UI, ReDoc, and OpenAPI JSON schema |
-
-## Documentation
-
-- **[Installation & Configuration Guide](docs/installation_and_configuration.md):** comprehensive step-by-step setup for Marstek Venus E 3.0, Homey Energy Dongle, Docker/Proxmox, `.env`, `config.yaml`, AstraMeter, Homey AVD & Flows, Shadow Mode checklist, going live, backups, and troubleshooting.
-- **[Architecture & Control Reference](docs/architecture_and_control.md):** deep technical specification covering the three layers, DSMR/CRC16, 2027 tariff formulas, LP formulation, multi-pass mode mapping & PV unmasking, Modbus TCP register map & write sequences, watchdogs, cell balancing, calibration, and failure modes.
-- **[Comprehensive Simulation Report & Parameter Study](docs/simulation_report.md):** calibrated Dutch closed-loop simulation across 57 scenarios (~428,500 15-min LP solves) comparing 1/2/4-person households, 1–3 batteries (800 W & unrestricted), with/without PV, 21 parameter sensitivities, and 6 SVG charts, reproducible via `python scripts/simulate.py`.
-- **[Git Way of Working & Release Process](docs/git_workflow.md):** lightweight `main` / `develop` branching model, Release Candidate (`v0.1.0-rc.x`) to `v1.0.0` versioning, Proxmox tag deployment & rollback, and CI guidelines.
-- **[Nederlandse documentatie](docs/nl/README.md):** [Installatie & Configuratie (NL)](docs/nl/installation_and_configuration.md) · [Technische documentatie (NL)](docs/nl/architecture_and_control.md).
-
-## Quick Start
-
-> For full step-by-step instructions, Homey setup, and the Shadow Mode verification checklist, see the [Installation & Configuration Guide](docs/installation_and_configuration.md).
+> For full setup instructions, adapter examples, and the Shadow Mode checklist, see the **[Installation & Configuration Guide](docs/installation_and_configuration.md)**.
 
 ```bash
-# 1. Copy example configs and fill in your local IPs, credentials, and roof geometry
+# 1. Copy starter configs and select your adapters + COMPOSE_PROFILES
 cp .env.example .env
 cp config/config.yaml.example config/config.yaml
-cp config/astrameter/config.ini.example config/astrameter/config.ini
+cp config/astrameter/config.ini.example config/astrameter/config.ini  # only if using AstraMeter
 
-# 2. Build the shared image once and run live pre-flight checks (before going live)
-docker compose build p1-bridge
-docker compose run --rm venuspilot python -m venuspilot.cli probe-modbus --test-neutral --test-charge-order
-docker compose run --rm venuspilot python -m venuspilot.cli probe-homey
+# 2. Build once and inspect available adapters & pre-flight checks
+docker compose build venuspilot
+docker compose run --rm venuspilot python -m venuspilot.cli list-adapters
+docker compose run --rm venuspilot python -m venuspilot.cli probe-battery --test-neutral --test-charge-order
 docker compose run --rm venuspilot python -m venuspilot.cli plan-once --soc 50
 
-# 3. Start in Shadow Mode (DRY_RUN=true in .env — zero Modbus writes)
+# 3. Start in Shadow Mode (DRY_RUN=true in .env — zero battery writes)
 docker compose up -d
 
-# 4. Go live after verifying Shadow Mode (set DRY_RUN=false in .env)
+# 4. Go live once Shadow Mode looks right (set DRY_RUN=false in .env)
 docker compose up -d venuspilot
 
-# 5. Weekly operational report & offline regret analysis on your real data
+# 5. Weekly report & offline regret analysis on your real history
 docker compose run --rm venuspilot python -m venuspilot.cli report --days 7
-docker compose run --rm venuspilot python -m venuspilot.cli regret --days 14
 docker compose run --rm venuspilot python -m venuspilot.cli regret --days 14 --deg 0.03
 ```
 
-## Local Development & Testing
+---
 
-GitHub Actions (`.github/workflows/ci.yml`) runs on every push and pull request to `main` and `develop` (plus `v*` release tags) on `ubuntu-latest` (`linux/amd64`, Python 3.12) with strict hash-pinned lockfile installation (`--require-hashes --no-deps`), `compileall`, `ruff check`, `config/config.yaml.example` validation, Markdown table & GitHub-safe MathJax verification (including `docs/nl/`), and `pytest -v`. See [Git Way of Working](docs/git_workflow.md) for branching and tagging conventions.
+## Local HTTP API & Dashboard (`/docs` & `/schedule`)
+
+VenusPilot exposes a local LAN API on port `8080` with interactive Swagger UI at `http://<host-ip>:8080/docs`:
+
+| Endpoint | Auth (`X-API-Key`) | Purpose |
+| :--- | :---: | :--- |
+| `GET /health` | No | Process & scheduler liveness (`200` / `503`) |
+| `GET /api/status` | No | Live battery, meter, calibration (`P25`/`P50`/`P75`), EV & override status |
+| `GET /api/schedule` | No | Current 36-hour plan and status snapshot (single request) |
+| `GET /schedule` | No | Self-contained HTML/SVG dashboard (also embeddable as an iframe) |
+| `GET /api/logs` | Yes | Bounded in-memory & SQLite event logs with secret masking |
+| `POST /api/ev` | Yes | EV charging start (`EV_PAUSE` `< 1 s`) / stop (debounced) webhook |
+| `POST /api/override` | Yes | Temporary manual override (`AUTO`, `CHARGE`, `HOLD`, `DISCHARGE`, `EXPORT`) |
+
+---
+
+## Documentation
+
+- **[Installation & Configuration Guide](docs/installation_and_configuration.md):** Step-by-step setup for any Docker host, adapter selection, Compose profiles, Shadow Mode checklist, smart-home/EV webhooks, and operations.
+- **[Architecture & Control Overview](docs/architecture_and_control.md):** How the two control speeds, LP optimization, self-calibration, hardware safeguards, and modular adapters fit together.
+- **[Adapter Compatibility Matrix](docs/compatibility.md):** Supported hardware, providers, support tiers, and maintainers.
+- **[Simulation Report & Parameter Study](docs/simulation_report.md):** Calibrated Dutch closed-loop study across 59 scenarios (~444,700 15-min LP solves), 23 parameter sensitivities, and 6 SVG charts (`python scripts/simulate.py`).
+- **[Contributing](CONTRIBUTING.md) · [Security & Safety](SECURITY.md) · [Git Workflow](docs/git_workflow.md)**
+- **[Nederlandse documentatie](docs/nl/README.md):** [Installatie & Configuratie (NL)](docs/nl/installation_and_configuration.md) · [Architectuur & Aansturing (NL)](docs/nl/architecture_and_control.md).
+
+## Local Development & Testing
 
 ```bash
 python3.12 -m venv .venv
@@ -119,5 +110,6 @@ source .venv/bin/activate
 pip install --require-hashes --no-deps -r requirements.lock
 pip install pytest pytest-asyncio respx ruff
 PYTHONPATH=src pytest -v
-ruff check src tests scripts
 ```
+
+Licensed under the **[MIT License](LICENSE)**.

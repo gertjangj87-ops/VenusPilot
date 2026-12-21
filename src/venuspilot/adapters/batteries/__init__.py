@@ -1,0 +1,1 @@
+"""Battery adapter implementations."""

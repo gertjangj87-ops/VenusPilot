@@ -1,0 +1,38 @@
+name: New Adapter Request / Proposal
+description: Propose or volunteer to build a new battery, price, solar, meter, or smart-home adapter
+labels: ["adapter", "enhancement"]
+body:
+  - type: dropdown
+    id: category
+    attributes:
+      label: Adapter category
+      options:
+        - Battery (adapters/batteries/)
+        - Electricity Prices / Tariff (adapters/prices/)
+        - Solar Forecast (adapters/solar/)
+        - Smart Meter / P1 Source (adapters/meters/)
+        - Smart-Home / Notifications (adapters/smarthome/)
+        - 1-Second Real-Time Meter Sidecar (deploy/realtime_meter/)
+    validations:
+      required: true
+  - type: input
+    id: name
+    attributes:
+      label: Hardware / Service name
+      placeholder: e.g. Zendure Hyper 2000, Home Assistant, ENTSO-E, HomeWizard P1
+    validations:
+      required: true
+  - type: textarea
+    id: protocol
+    attributes:
+      label: Local protocol or API documentation
+      description: Link to Modbus map, local HTTP/MQTT API docs, or public API specification.
+    validations:
+      required: true
+  - type: checkboxes
+    id: hardware_access
+    attributes:
+      label: Community contribution
+      options:
+        - label: I own this hardware / use this service and can test in Shadow Mode
+        - label: I am willing to submit a PR or help maintain this adapter

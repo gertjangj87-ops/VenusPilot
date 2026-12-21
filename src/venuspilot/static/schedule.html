@@ -13,6 +13,7 @@
       --muted: #8b9bb0;
       --charge: #3b82f6;
       --discharge: #10b981;
+      --export: #a855f7;
       --hold: #475569;
       --ev: #f59e0b;
       --price: #38bdf8;
@@ -47,6 +48,7 @@
     }
     .badge.CHARGE { background: var(--charge); }
     .badge.DISCHARGE { background: var(--discharge); }
+    .badge.EXPORT { background: var(--export); }
     .badge.HOLD { background: var(--hold); }
     .badge.EV_PAUSE { background: var(--ev); color: #111; }
     .badge.shadow { background: #7c3aed; }
@@ -146,6 +148,7 @@
     <div class="legend">
       <span class="legend-item"><span class="dot" style="background:var(--charge)"></span>CHARGE</span>
       <span class="legend-item"><span class="dot" style="background:var(--discharge)"></span>DISCHARGE</span>
+      <span class="legend-item"><span class="dot" style="background:var(--export)"></span>EXPORT</span>
       <span class="legend-item"><span class="dot" style="background:var(--hold)"></span>HOLD</span>
       <span class="legend-item"><span class="dot" style="background:var(--ev)"></span>EV_PAUSE</span>
       <span class="legend-item"><span class="dot" style="background:var(--price);height:3px"></span>Buy (€/kWh)</span>
@@ -160,6 +163,7 @@
     const COLORS = {
       "CHARGE": "#3b82f6",
       "DISCHARGE": "#10b981",
+      "EXPORT": "#a855f7",
       "HOLD": "#475569",
       "EV_PAUSE": "#f59e0b"
     };

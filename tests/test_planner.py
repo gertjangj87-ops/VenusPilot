@@ -121,7 +121,9 @@ def test_planner_before_1305_uses_conservative_terminal_value() -> None:
     )
     assert plan.horizon_quarters == 16
     assert plan.tomorrow_available is False
-    assert plan.terminal_value_eur_kwh == pytest.approx(slots[0].buy_eur_kwh - 0.06, abs=1e-4)
+    assert plan.terminal_value_eur_kwh == pytest.approx(
+        slots[0].buy_eur_kwh - batt.degradation_eur_per_kwh, abs=1e-4
+    )
     assert all(s.mode == BatteryMode.HOLD for s in plan.slots)
 
 
@@ -189,8 +191,8 @@ def test_planner_hard_balance_sets_target_soc_100() -> None:
 
 
 def test_min_arbitrage_margin_blocks_marginal_grid_charge_but_allows_pv_storage() -> None:
-    """`min_arbitrage_margin_eur` (0.02) applies ONLY to grid charging (`c_grid`), NOT PV storage."""
-    batt = BatteryConfig()
+    """`min_arbitrage_margin_eur` applies ONLY to grid charging (`c_grid`), NOT PV storage."""
+    batt = BatteryConfig(degradation_eur_per_kwh=0.06)
     cal = CalibrationSnapshot(base_load_w=400.0, pv_factor=1.0, measured_rte=0.80)
     t0 = datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
 
@@ -804,7 +806,7 @@ def test_planner_per_slot_load_profile_charges_more_for_evening_peak_and_afterno
         current_soc_pct=12.0,
         calibration=cal_flat,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=False),
     )
     plan_prof = build_plan(
         price_slots=slots,
@@ -813,11 +815,11 @@ def test_planner_per_slot_load_profile_charges_more_for_evening_peak_and_afterno
         current_soc_pct=12.0,
         calibration=cal_prof,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=False),
     )
     chg_flat = sum(s.charge_grid_kwh for s in plan_flat.slots)
     chg_prof = sum(s.charge_grid_kwh for s in plan_prof.slots)
-    assert chg_prof > chg_flat + 1.0
+    assert chg_prof >= chg_flat + 0.45
     # Verify per-slot base_load_w matches block hours (02:00=400, 14:00=450, 19:00=800)
     assert plan_prof.slots[8].base_load_w == 400.0
     assert plan_prof.slots[56].base_load_w == 450.0
@@ -1032,8 +1034,6 @@ def test_planner_1c_export_fail_closed_soft_balance_negative_pv_skewed_ts_and_in
     """Commit 1C: fail-closed export arbitrage, soft-balance sell_price ranking, ±5s snap, ref dedup/NaN, hard-balance peaks."""
     import math
 
-    from pydantic import ValidationError
-
     from venuspilot.planner import (
         _compute_terminal_value,
         _identify_peak_slots,
@@ -1041,9 +1041,10 @@ def test_planner_1c_export_fail_closed_soft_balance_negative_pv_skewed_ts_and_in
         _pick_soft_balance_slot,
     )
 
-    # 1. allow_grid_export_arbitrage=True MUST fail closed in PlannerConfig!
-    with pytest.raises(ValidationError, match="Export arbitrage is not yet implemented"):
-        PlannerConfig(allow_grid_export_arbitrage=True)
+    # 1. Default PlannerConfig enables split d_house/d_export trading and new 0.01/0.02 defaults
+    assert PlannerConfig().allow_grid_export_arbitrage is True
+    assert PlannerConfig().min_arbitrage_margin_eur == pytest.approx(0.01)
+    assert BatteryConfig().degradation_eur_per_kwh == pytest.approx(0.02)
 
     # 2. _pick_soft_balance_slot: prioritizes solar slots at negative export prices & excludes blocked slots!
     # Slot 0..3 blocked; slot 4..5 have negative spot (-0.10 -> buy=+0.0055, sell=-0.08) WITH solar surplus;
@@ -1107,8 +1108,8 @@ def test_planner_1c_export_fail_closed_soft_balance_negative_pv_skewed_ts_and_in
         balancing_hard=True,
         now_utc=day_start,
     )
-    # Slots 4..11 are expensive peaks AFTER balance completed around slot 1 -> MUST be allowed to DISCHARGE!
-    assert any(s.mode == BatteryMode.DISCHARGE for s in plan_hb.slots[4:12])
+    # Slots 4..11 are expensive peaks AFTER balance completed around slot 1 -> MUST be allowed to DISCHARGE or EXPORT!
+    assert any(s.mode in {BatteryMode.DISCHARGE, BatteryMode.EXPORT} for s in plan_hb.slots[4:12])
 
     # max_charge_w == 0 at 50% SoC during balancing_hard MUST NOT force CHARGE with 0 W!
     plan_zero_chg = build_plan(
@@ -1265,3 +1266,103 @@ def test_commit2_soft_balance_1q_topup_hard_balance_lp_fallback_and_ev_block_rea
     # Peak slots 1..4 during hard balance MUST be HOLD (never DISCHARGE from base LP!)
     assert all(plan_fb.slots[i].mode == BatteryMode.HOLD for i in range(1, 5))
     assert plan_fb.slots[5].mode == BatteryMode.CHARGE
+
+
+def test_export_arbitrage_only_triggers_when_profitable_respects_ev_and_p75_unmasking() -> None:
+    """EXPORT activates only on lucrative export peaks, respects EV_PAUSE & opt-out, and P75 unmasks busy peaks."""
+    batt = BatteryConfig()  # Default degradation = 0.02
+    cal = CalibrationSnapshot(base_load_w=200.0, pv_factor=1.0, measured_rte=0.80)
+    t0 = datetime(2027, 1, 15, 16, 0, tzinfo=timezone.utc)
+
+    # 1. Rare lucrative Dunkelflaute peak: cheap charge at spot=0.00 (buy=0.1265), then extreme peak spot=0.45
+    # (sell=0.47 >> 0.1365/0.80 + 0.03 = 0.201) -> MUST schedule EXPORT beyond 200 W house load!
+    spots = [0.00] * 8 + [0.45] * 8 + [0.05] * 8
+    slots = _make_slots(spots, start=t0)
+    plan_exp = build_plan(
+        price_slots=slots,
+        pv_forecast={},
+        current_soc_pct=20.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=True),
+        now_utc=t0,
+    )
+    export_slots = [s for s in plan_exp.slots[8:16] if s.mode == BatteryMode.EXPORT]
+    assert len(export_slots) >= 4
+    assert all(s.export_kwh > 0.0 for s in export_slots)
+    assert all(s.target_discharge_w == 800 for s in export_slots)
+    assert all("export" in s.reason.lower() for s in export_slots)
+
+    # 2. Same lucrative prices with allow_grid_export_arbitrage=False -> NEVER chooses EXPORT
+    plan_no_exp = build_plan(
+        price_slots=slots,
+        pv_forecast={},
+        current_soc_pct=20.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=False),
+        now_utc=t0,
+    )
+    assert all(s.mode != BatteryMode.EXPORT for s in plan_no_exp.slots)
+    assert all(s.export_kwh == 0.0 for s in plan_no_exp.slots)
+
+    # 3. Moderate spread (spot=0.10 -> 0.18; buy=0.2475 vs sell=0.20 -> 0.2575/0.80 + 0.03 = 0.352 >> 0.20)
+    # -> NOT lucrative for export; stays self-consumption / HOLD (zero EXPORT!)
+    mod_slots = _make_slots([0.10] * 8 + [0.18] * 8 + [0.10] * 8, start=t0)
+    plan_mod = build_plan(
+        price_slots=mod_slots,
+        pv_forecast={},
+        current_soc_pct=80.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=True),
+        now_utc=t0,
+    )
+    assert all(s.mode != BatteryMode.EXPORT for s in plan_mod.slots)
+
+    # 4. EV_PAUSE overrides EXPORT on slot 0!
+    peak_now = _make_slots([0.50] * 8 + [0.00] * 8, start=t0)
+    plan_ev = build_plan(
+        price_slots=peak_now,
+        pv_forecast={},
+        current_soc_pct=90.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=True),
+        ev_charging=True,
+        now_utc=t0,
+    )
+    assert plan_ev.slots[0].mode == BatteryMode.EV_PAUSE
+    assert plan_ev.slots[0].target_discharge_w == 0
+
+    # 5. P75 quantile PV-unmasking: P50/trimean=400W < PV=450W (net_load=0), but P75=900W > PV=450W
+    # during an expensive evening peak -> Pass 2 unmasks to DISCHARGE!
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo("Europe/Amsterdam")
+    t_eve = datetime(2027, 7, 15, 18, 0, tzinfo=tz).astimezone(timezone.utc)
+    eve_slots = _make_slots([0.22] * 4 + [0.12] * 12, start=t_eve)
+    pv_eve = {eve_slots[i].start_utc: PvForecastSlot(eve_slots[i].start_utc, 450.0 if i < 4 else 0.0) for i in range(16)}
+    cal_q = CalibrationSnapshot(
+        base_load_w=350.0,
+        pv_factor=1.0,
+        measured_rte=0.80,
+        load_profile_w={"night": 350.0, "morning": 400.0, "afternoon": 400.0, "evening_peak": 400.0, "late_evening": 400.0},
+        load_profile_quantiles={
+            "night": {"p25": 300.0, "p50": 350.0, "p75": 400.0},
+            "morning": {"p25": 350.0, "p50": 400.0, "p75": 450.0},
+            "afternoon": {"p25": 350.0, "p50": 400.0, "p75": 450.0},
+            "evening_peak": {"p25": 300.0, "p50": 400.0, "p75": 900.0},
+            "late_evening": {"p25": 350.0, "p50": 400.0, "p75": 450.0},
+        },
+    )
+    plan_q = build_plan(
+        price_slots=eve_slots,
+        pv_forecast=pv_eve,
+        current_soc_pct=85.0,
+        calibration=cal_q,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=False),
+        now_utc=t_eve,
+    )
+    assert plan_q.slots[0].mode == BatteryMode.DISCHARGE

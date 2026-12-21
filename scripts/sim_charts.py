@@ -256,7 +256,7 @@ def chart_household_battery_pv_matrix(
         w,
         h,
         "Annual Savings Matrix — Households (1p / 2p / 4p) × Batteries (1–3 Units) × Solar PV",
-        "Annualized from 4 seasonal blocks (Jan, Apr, Jul, Oct). Gross = cash bill savings; Net = after € 0.06/kWh wear.",
+        "Annualized from 4 seasonal blocks (Jan, Apr, Jul, Oct). Gross = cash bill savings; Net = after € 0.02/kWh wear.",
     )
     _draw_legend(
         lines,
@@ -738,6 +738,7 @@ def chart_typical_24h_dispatch(
         [
             ("CHARGE band", C_GREEN_BG, "rect"),
             ("DISCHARGE band", C_AMBER_BG, "rect"),
+            ("EXPORT band", "#ede9fe", "rect"),
             ("Buy Price (€/kWh)", C_ROSE, "line"),
             ("PV Actual (kW)", C_GREEN, "line"),
             ("House Load (kW)", C_DUMB, "dashed"),
@@ -776,6 +777,8 @@ def chart_typical_24h_dispatch(
                 fill = C_GREEN_BG
             elif mode == "DISCHARGE":
                 fill = C_AMBER_BG
+            elif mode == "EXPORT":
+                fill = "#ede9fe"
             elif mode == "EV_PAUSE":
                 fill = "#fee2e2"
             else:

@@ -1,71 +1,22 @@
+# VenusPilot modular Docker Compose stack.
+# Select optional 1-second sidecars via `COMPOSE_PROFILES` in `.env`:
+#   - `p1-bridge,astrameter` (default: DSMR P1 bridge + AstraMeter virtual CT002/Shelly)
+#   - `p1-bridge,uni-meter`  (alternative: DSMR P1 bridge + uni-meter emulator)
+#   - `p1-bridge`            (physical CT clamp for 1s loop; p1-bridge only for VenusPilot)
+#   - `` (empty)             (physical CT clamp + direct meter adapter; venuspilot only)
+
 services:
-  # 1. Dedicated P1-Bridge (Homey Energy Dongle WebSocket -> HTTP JSON on 0.0.0.0:8081)
-  # Runs in its own container so VenusPilot restarts never interrupt AstraMeter's 1s loop.
-  # Builds the shared `venuspilot:local` SciPy image once.
-  p1-bridge:
-    image: venuspilot:local
-    build: .
-    container_name: venuspilot-p1-bridge
-    command: ["python", "-m", "venuspilot.p1_bridge"]
-    restart: unless-stopped
-    # Optional hardening: replace `env_file` with explicit `environment:` variables
-    # if you prefer not to expose WEBHOOK_SECRET / HOMEY_API_KEY to p1-bridge.
-    env_file: .env
-    environment:
-      - P1_LISTEN_HOST=0.0.0.0
-      - P1_LISTEN_PORT=8081
-    ports:
-      - "127.0.0.1:8081:8081"   # Host loopback only for AstraMeter (network_mode: host)
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "python",
-          "-c",
-          "import urllib.request, sys; r = urllib.request.urlopen('http://127.0.0.1:8081/health', timeout=5); sys.exit(0 if r.status == 200 else 1)",
-        ]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 30s
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "5"
-    networks:
-      - venuspilot-net
-
-  # 2. AstraMeter (virtual Marstek CT002 / Shelly over UDP, ~0.6-1.0s zero-export control)
-  astrameter:
-    # Tip: pin to a fixed tag or digest instead of :latest once tested
-    image: ghcr.io/tomquist/astrameter:latest
-    container_name: astrameter
-    command: ["astrameter", "-c", "/config/config.ini"]
-    restart: unless-stopped
-    network_mode: host          # Required for Marstek UDP broadcast discovery
-    volumes:
-      - ./config/astrameter:/config:ro
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "5"
-    depends_on:
-      - p1-bridge
-
-  # 3. VenusPilot (headless 15m LP planner, SQLite WAL, Modbus TCP :502, Homey & /schedule)
-  # Reuses the same `venuspilot:local` image (avoids building SciPy twice).
+  # 1. Core VenusPilot strategic controller (15m LP planner, SQLite WAL, HTTP API & /schedule)
+  # Builds the shared `venuspilot:local` image once.
   venuspilot:
     image: venuspilot:local
+    build: .
     container_name: venuspilot
     command: ["python", "-m", "venuspilot.main"]
     restart: unless-stopped
     env_file: .env
-    environment:
-      - P1_BRIDGE_URL=http://p1-bridge:8081/api/p1
     ports:
-      - "8080:8080"             # API (/api/ev, /api/status, /api/override) + Homey widget (/schedule)
+      - "8080:8080"             # Local LAN API (/api/*, /docs) + /schedule dashboard widget
     volumes:
       - ./config/config.yaml:/app/config/config.yaml:ro
       - venuspilot-data:/data   # SQLite WAL database (/data/venuspilot.db) & daily backups
@@ -88,6 +39,75 @@ services:
         max-file: "5"
     networks:
       - venuspilot-net
+
+  # 2. Optional standalone P1-Bridge (DSMR stream -> HTTP JSON on 0.0.0.0:8081)
+  # Runs in its own container so VenusPilot restarts never interrupt the 1-second meter loop.
+  p1-bridge:
+    profiles: ["p1-bridge"]
+    image: venuspilot:local
+    container_name: venuspilot-p1-bridge
+    command: ["python", "-m", "venuspilot.p1_bridge"]
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      - P1_LISTEN_HOST=0.0.0.0
+      - P1_LISTEN_PORT=8081
+    ports:
+      - "127.0.0.1:8081:8081"   # Host loopback only for host-network virtual meters
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request, sys; r = urllib.request.urlopen('http://127.0.0.1:8081/health', timeout=5); sys.exit(0 if r.status == 200 else 1)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    networks:
+      - venuspilot-net
+
+  # 3a. Optional AstraMeter sidecar (virtual Marstek CT002 / Shelly over UDP)
+  astrameter:
+    profiles: ["astrameter"]
+    # Tip: pin to a fixed tag or digest instead of :latest once verified
+    image: ghcr.io/tomquist/astrameter:latest
+    container_name: astrameter
+    command: ["astrameter", "-c", "/config/config.ini"]
+    restart: unless-stopped
+    network_mode: host          # Required for UDP smart-meter discovery
+    volumes:
+      - ./config/astrameter:/config:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    depends_on:
+      - p1-bridge
+
+  # 3b. Optional uni-meter sidecar (community alternative to AstraMeter)
+  uni-meter:
+    profiles: ["uni-meter"]
+    # Tip: pin to a fixed tag or digest instead of :latest once verified
+    image: ghcr.io/sdeigm/uni-meter:latest
+    container_name: uni-meter
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./config/uni-meter/uni-meter.conf:/etc/uni-meter.conf:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     depends_on:
       - p1-bridge
 

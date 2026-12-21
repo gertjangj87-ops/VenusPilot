@@ -124,12 +124,16 @@ def test_regret_shadow_mode_compares_dumb_planned_and_oracle_and_skips_partial_d
         assert rep.block_load_actual_w["evening_peak"] == pytest.approx(700.0, abs=1.0)
         assert rep.block_load_actual_w["night"] == pytest.approx(400.0, abs=1.0)
 
-        # Lower degradation override (0.03 vs 0.06) increases oracle net savings cleanly
+        # Lower degradation override (0.00 vs default 0.02) increases oracle net savings cleanly,
+        # and higher degradation (0.06) decreases it cleanly.
         rep_low_deg = run_regret_analysis(
-            st, settings, days=7, degradation_override=0.03, now_utc=now_utc
+            st, settings, days=7, degradation_override=0.00, now_utc=now_utc
         )
-        assert rep_low_deg is not None
-        assert rep_low_deg.oracle.net_savings_eur > rep.oracle.net_savings_eur
+        rep_high_deg = run_regret_analysis(
+            st, settings, days=7, degradation_override=0.06, now_utc=now_utc
+        )
+        assert rep_low_deg is not None and rep_high_deg is not None
+        assert rep_low_deg.oracle.net_savings_eur > rep.oracle.net_savings_eur > rep_high_deg.oracle.net_savings_eur
 
         rendered = render_regret_report(rep, days=7)
         assert "1. AstraMeter only" in rendered
