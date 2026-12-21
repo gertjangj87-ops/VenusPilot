@@ -73,9 +73,6 @@ class SimulatedBatteryDriver:
         self._writes_count = 0
         return count
 
-    def can_attempt_drift_recovery(self, *, now_mono: float | None = None) -> bool:  # noqa: ARG002
-        return True
-
     def reset_drift_circuit_breaker(self) -> None:
         return None
 
