@@ -53,6 +53,7 @@ RS485_DISABLE = 0x55BB  # 21947
 WORK_MODE_SELF_CONSUMPTION = 1
 FORCE_MODE_STOP = 0
 FORCE_MODE_CHARGE = 1
+FORCE_MODE_DISCHARGE = 2
 
 
 def _to_int16(reg: int) -> int:
@@ -310,12 +311,15 @@ class ModeCommand:
 
     mode: BatteryMode
     charge_power_w: int | None = None
+    discharge_power_w: int | None = None
     target_soc_pct: int = 100
     reason: str = field(default="", compare=False)
 
     def __post_init__(self) -> None:
         if self.mode != BatteryMode.CHARGE:
             object.__setattr__(self, "charge_power_w", None)
+        if self.mode != BatteryMode.EXPORT:
+            object.__setattr__(self, "discharge_power_w", None)
 
 
 class MarstekModbusDriver:
@@ -509,7 +513,8 @@ class MarstekModbusDriver:
                 await self._inter_request_pause()
                 force_block = await self._read_regs(REG_FORCE_MODE, 2)     # 42010..42011
                 await self._inter_request_pause()
-                force_chg_w = (await self._read_regs(REG_FORCE_CHARGE_W, 1))[0]
+                force_pwr_block = await self._read_regs(REG_FORCE_CHARGE_W, 2)  # 42020..42021
+                force_chg_w, force_dis_w = force_pwr_block[0], force_pwr_block[1]
                 await self._inter_request_pause()
                 work_mode = (await self._read_regs(REG_USER_WORK_MODE, 1))[0]
                 await self._inter_request_pause()
@@ -556,6 +561,7 @@ class MarstekModbusDriver:
             REG_FORCE_MODE: force_block[0],
             REG_TARGET_SOC: force_block[1],
             REG_FORCE_CHARGE_W: force_chg_w,
+            REG_FORCE_DISCHARGE_W: force_dis_w,
             REG_USER_WORK_MODE: work_mode,
             REG_MAX_CHARGE_W: limit_block[0],
             REG_MAX_DISCHARGE_W: limit_block[1],
@@ -578,6 +584,7 @@ class MarstekModbusDriver:
             force_mode_reg=force_block[0],
             target_soc_reg=force_block[1],
             force_charge_power_reg=force_chg_w,
+            force_discharge_power_reg=force_dis_w,
             user_work_mode_reg=work_mode,
             max_charge_reg=limit_block[0],
             max_discharge_reg=limit_block[1],
@@ -624,6 +631,15 @@ class MarstekModbusDriver:
                 or soc_filtered >= 99.0
             )
             if polled_ctrl.get(REG_FORCE_MODE) == FORCE_MODE_STOP and target_reached:
+                self._last_verified_registers = dict(polled_ctrl)
+                self.reset_drift_circuit_breaker()
+                return
+
+        if cmd.mode == BatteryMode.EXPORT:
+            if (
+                polled_ctrl.get(REG_FORCE_MODE) == FORCE_MODE_STOP
+                and soc_filtered <= (self.battery_cfg.min_soc_pct + 1.0)
+            ):
                 self._last_verified_registers = dict(polled_ctrl)
                 self.reset_drift_circuit_breaker()
                 return
@@ -766,6 +782,25 @@ class MarstekModbusDriver:
                 (REG_RS485_CONTROL, RS485_ENABLE),
             ]
 
+        if cmd.mode == BatteryMode.EXPORT:
+            desired_dis_w = max_dis if cmd.discharge_power_w is None else cmd.discharge_power_w
+            dis_w = self.battery_cfg.round_power_w(
+                desired_dis_w,
+                self.battery_cfg.max_discharge_w,
+            )
+            # Always write 42021 (force discharge power) BEFORE activating 42010=2!
+            if self.cfg.enable_rs485_before_force_mode:
+                return [
+                    (REG_FORCE_DISCHARGE_W, dis_w),
+                    (REG_RS485_CONTROL, RS485_ENABLE),
+                    (REG_FORCE_MODE, FORCE_MODE_DISCHARGE),
+                ]
+            return [
+                (REG_FORCE_DISCHARGE_W, dis_w),
+                (REG_FORCE_MODE, FORCE_MODE_DISCHARGE),
+                (REG_RS485_CONTROL, RS485_ENABLE),
+            ]
+
         raise ValueError(f"Unsupported mode: {cmd.mode}")
 
     def _verify_readback(
@@ -776,6 +811,7 @@ class MarstekModbusDriver:
         force_mode: int,
         target_soc: int,
         force_chg_w: int,
+        force_dis_w: int = 0,
         work_mode: int,
         max_chg_w: int,
         max_dis_w: int,
@@ -859,6 +895,29 @@ class MarstekModbusDriver:
                 f"target_soc={target_soc} chg_w={force_chg_w} soc={current_soc:.1f}%"
             )
 
+        if cmd.mode == BatteryMode.EXPORT:
+            desired_dis_w = expected_max_dis if cmd.discharge_power_w is None else cmd.discharge_power_w
+            exp_dis_w = self.battery_cfg.round_power_w(
+                desired_dis_w,
+                self.battery_cfg.max_discharge_w,
+            )
+            if force_mode == FORCE_MODE_STOP and current_soc <= (self.battery_cfg.min_soc_pct + 1.0):
+                logger.info(
+                    "EXPORT read-back: 42010=0 accepted as min SoC cutoff reached (SoC=%.1f%% <= %.1f%%)",
+                    current_soc,
+                    self.battery_cfg.min_soc_pct,
+                )
+                return True, f"min_soc_reached (soc={current_soc:.1f}%)"
+            ok = (
+                rs485_ctrl == RS485_ENABLE
+                and force_mode == FORCE_MODE_DISCHARGE
+                and force_dis_w == exp_dis_w
+            )
+            return ok, (
+                f"rs485={rs485_ctrl:#x} force_mode={force_mode} "
+                f"dis_w={force_dis_w} soc={current_soc:.1f}%"
+            )
+
         return False, "unknown mode"
 
     async def apply_mode(
@@ -918,15 +977,27 @@ class MarstekModbusDriver:
                 return True, False
             reg_str = ", ".join(f"{addr}={val}" for addr, val in pending)
             reason_suffix = f" | reason='{cmd.reason}'" if cmd.reason else ""
-            logged_chg_w = (
-                self.battery_cfg.max_charge_w
-                if (cmd.mode == BatteryMode.CHARGE and cmd.charge_power_w is None)
-                else (cmd.charge_power_w or 0)
+            logged_pwr_w = (
+                (
+                    self.battery_cfg.max_charge_w
+                    if cmd.charge_power_w is None
+                    else cmd.charge_power_w
+                )
+                if cmd.mode == BatteryMode.CHARGE
+                else (
+                    (
+                        self.battery_cfg.max_discharge_w
+                        if cmd.discharge_power_w is None
+                        else cmd.discharge_power_w
+                    )
+                    if cmd.mode == BatteryMode.EXPORT
+                    else 0
+                )
             )
             logger.info(
-                "[SHADOW MODE] Mode change -> %s (charge_w=%d, target_soc=%d%%)%s | writes: %s",
+                "[SHADOW MODE] Mode change -> %s (power_w=%d, target_soc=%d%%)%s | writes: %s",
                 cmd.mode.value,
-                logged_chg_w,
+                logged_pwr_w,
                 cmd.target_soc_pct,
                 reason_suffix,
                 reg_str,
@@ -977,7 +1048,8 @@ class MarstekModbusDriver:
                         await self._inter_request_pause()
                         force_block = await self._read_regs(REG_FORCE_MODE, 2)
                         await self._inter_request_pause()
-                        force_chg_w = (await self._read_regs(REG_FORCE_CHARGE_W, 1))[0]
+                        force_pwr_block = await self._read_regs(REG_FORCE_CHARGE_W, 2)
+                        force_chg_w, force_dis_w = force_pwr_block[0], force_pwr_block[1]
                         await self._inter_request_pause()
                         work_mode = (await self._read_regs(REG_USER_WORK_MODE, 1))[0]
                         await self._inter_request_pause()
@@ -1011,6 +1083,7 @@ class MarstekModbusDriver:
                         force_mode=force_block[0],
                         target_soc=force_block[1],
                         force_chg_w=force_chg_w,
+                        force_dis_w=force_dis_w,
                         work_mode=work_mode,
                         max_chg_w=limit_block[0],
                         max_dis_w=limit_block[1],
@@ -1023,6 +1096,7 @@ class MarstekModbusDriver:
                         REG_FORCE_MODE: force_block[0],
                         REG_TARGET_SOC: force_block[1],
                         REG_FORCE_CHARGE_W: force_chg_w,
+                        REG_FORCE_DISCHARGE_W: force_dis_w,
                         REG_USER_WORK_MODE: work_mode,
                         REG_MAX_CHARGE_W: limit_block[0],
                         REG_MAX_DISCHARGE_W: limit_block[1],

@@ -58,6 +58,7 @@ async def test_ev_debounce_blocks_immediately_and_delays_release() -> None:
     settings = Settings()
     settings.modbus.dry_run = True
     settings.planner.ev_release_debounce_s = 1  # Fast 1s debounce for unit test
+    settings.planner.allow_grid_export_arbitrage = False
 
     engine = _seed_engine(settings)
     try:
@@ -1215,5 +1216,45 @@ async def test_commit2_api_non_ascii_key_invalid_utf8_and_expired_override_clean
         await engine.poll_once()
         assert engine.override is None
         assert engine.active_mode == BatteryMode.DISCHARGE
+    finally:
+        await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_api_override_export_and_quantiles_in_status(tmp_path) -> None:
+    """POST /api/override supports EXPORT (rejecting 0 W with 422), and /api/status exposes P25/P50/P75 quantiles."""
+    settings = Settings()
+    settings.storage.db_path = str(tmp_path / "export_ov.db")
+    settings.modbus.dry_run = True
+    settings.api.webhook_secret = "exp-secret"
+    engine = _seed_engine(settings)
+    try:
+        client = TestClient(create_app(engine, manage_lifecycle=False))
+        headers = {"X-API-Key": "exp-secret"}
+
+        # discharge_power_w == 0 for EXPORT rejected with 422
+        r_bad = client.post(
+            "/api/override",
+            headers=headers,
+            json={"mode": "EXPORT", "duration_minutes": 30, "discharge_power_w": 0},
+        )
+        assert r_bad.status_code == 422
+
+        # Valid EXPORT override succeeds and applies EXPORT mode
+        r_ok = client.post(
+            "/api/override",
+            headers=headers,
+            json={"mode": "EXPORT", "duration_minutes": 30, "discharge_power_w": 750},
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json()["active_mode"] == "EXPORT"
+        assert engine.override is not None
+        assert engine.override.discharge_power_w == 750
+
+        # /api/status includes calibration.load_profile_quantiles (p25/p50/p75)
+        r_st = client.get("/api/status")
+        assert r_st.status_code == 200
+        q_map = r_st.json()["calibration"]["load_profile_quantiles"]
+        assert "night" in q_map and {"p25", "p50", "p75"} <= set(q_map["night"].keys())
     finally:
         await engine.stop()

@@ -75,6 +75,7 @@ def format_plan_snapshot(plan: PlanResult, tz: ZoneInfo, *, max_slots: int = 8) 
     """Compact human-readable plan snapshot for horizon-jump Shadow Mode diagnostics."""
     n_charge = sum(1 for s in plan.slots if s.mode == BatteryMode.CHARGE)
     n_discharge = sum(1 for s in plan.slots if s.mode == BatteryMode.DISCHARGE)
+    n_export = sum(1 for s in plan.slots if s.mode == BatteryMode.EXPORT)
     n_hold = sum(1 for s in plan.slots if s.mode == BatteryMode.HOLD)
     n_ev = sum(1 for s in plan.slots if s.mode == BatteryMode.EV_PAUSE)
     head_lines = [
@@ -85,7 +86,7 @@ def format_plan_snapshot(plan: PlanResult, tz: ZoneInfo, *, max_slots: int = 8) 
     header = (
         f"horizon={plan.horizon_quarters}q, tomorrow={plan.tomorrow_available}, "
         f"v_end=€{plan.terminal_value_eur_kwh:.3f}/kWh, "
-        f"counts(CHARGE={n_charge}, DISCHARGE={n_discharge}, HOLD={n_hold}, EV={n_ev})"
+        f"counts(CHARGE={n_charge}, DISCHARGE={n_discharge}, EXPORT={n_export}, HOLD={n_hold}, EV={n_ev})"
     )
     return header + ("\n" + "\n".join(head_lines) if head_lines else "")
 
@@ -274,6 +275,7 @@ class ManualOverride:
     mode: BatteryMode
     until_utc: datetime
     charge_power_w: int = 0
+    discharge_power_w: int = 0
     target_soc_pct: int = 100
 
 
@@ -848,6 +850,7 @@ class VenusPilotEngine:
         mode: str,
         duration_minutes: int = 60,
         charge_power_w: int | None = None,
+        discharge_power_w: int | None = None,
         target_soc_pct: int | None = None,
         force: bool = False,
     ) -> dict[str, Any]:
@@ -875,6 +878,8 @@ class VenusPilotEngine:
                 parsed_mode = BatteryMode(upper_mode)
                 if parsed_mode == BatteryMode.CHARGE and charge_power_w == 0:
                     raise ValueError("charge_power_w cannot be 0 when mode is CHARGE; use HOLD instead")
+                if parsed_mode == BatteryMode.EXPORT and discharge_power_w == 0:
+                    raise ValueError("discharge_power_w cannot be 0 when mode is EXPORT; use HOLD instead")
                 if (
                     parsed_mode == BatteryMode.CHARGE
                     and self.settings.planner.ev_block_grid_charging
@@ -895,6 +900,11 @@ class VenusPilotEngine:
                     if charge_power_w is None
                     else int(charge_power_w)
                 )
+                eff_discharge_w = (
+                    self.settings.battery.max_discharge_w
+                    if discharge_power_w is None
+                    else int(discharge_power_w)
+                )
                 eff_target_soc = (
                     int(self.settings.battery.max_soc_pct)
                     if target_soc_pct is None
@@ -904,6 +914,7 @@ class VenusPilotEngine:
                     mode=parsed_mode,
                     until_utc=until,
                     charge_power_w=eff_charge_w,
+                    discharge_power_w=eff_discharge_w,
                     target_soc_pct=eff_target_soc,
                 )
                 if self.ev_charging:
@@ -1438,6 +1449,7 @@ class VenusPilotEngine:
             cmd = ModeCommand(
                 mode=self.override.mode,
                 charge_power_w=self.override.charge_power_w,
+                discharge_power_w=self.override.discharge_power_w,
                 target_soc_pct=self.override.target_soc_pct,
                 reason="Manual override",
             )
@@ -1446,6 +1458,7 @@ class VenusPilotEngine:
             cmd = ModeCommand(
                 mode=slot.mode,
                 charge_power_w=slot.target_charge_w,
+                discharge_power_w=slot.target_discharge_w,
                 target_soc_pct=int(round(slot.target_soc_pct)),
                 reason=slot.reason,
             )
@@ -1710,6 +1723,7 @@ class VenusPilotEngine:
             "calibration": {
                 "base_load_w": cal.base_load_w,
                 "load_profile_w": cal.load_profile_w,
+                "load_profile_quantiles": cal.load_profile_quantiles,
                 "pv_factor": cal.pv_factor,
                 "measured_rte": cal.measured_rte,
                 "measured_rte_pct": round(cal.measured_rte * 100.0, 1),
@@ -1759,6 +1773,7 @@ class VenusPilotEngine:
             "calibration": {
                 "base_load_w": cal.base_load_w,
                 "load_profile_w": cal.load_profile_w,
+                "load_profile_quantiles": cal.load_profile_quantiles,
                 "pv_factor": cal.pv_factor,
                 "measured_rte_pct": round(cal.measured_rte * 100.0, 1),
             },

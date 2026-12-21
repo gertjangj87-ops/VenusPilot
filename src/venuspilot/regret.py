@@ -197,28 +197,39 @@ def _simulate_modes(
 
         c_grid = 0.0
         c_pv = 0.0
-        dis = 0.0
+        dis_house = 0.0
+        dis_export = 0.0
         room_ac_in = max(0.0, (e_max - e) / rte)
 
         if mode == BatteryMode.CHARGE:
             total_in = min(max_chg_kwh, room_ac_in)
             c_pv = min(pv_surplus, total_in)
             c_grid = max(0.0, total_in - c_pv)
+        elif mode == BatteryMode.EXPORT:
+            total_out = min(max_dis_kwh, e)
+            dis_house = min(net_load, total_out)
+            dis_export = max(0.0, total_out - dis_house)
         elif mode == BatteryMode.DISCHARGE:
             if pv_surplus > 0.0:
                 c_pv = min(pv_surplus, max_chg_kwh, room_ac_in)
             elif net_load > 0.0:
-                dis = min(net_load, max_dis_kwh, e)
+                dis_house = min(net_load, max_dis_kwh, e)
         else:
             # HOLD or EV_PAUSE: blocks discharging, still absorbs PV surplus
             if pv_surplus > 0.0:
                 c_pv = min(pv_surplus, max_chg_kwh, room_ac_in)
 
-        e = max(0.0, min(e_max, e + rte * (c_grid + c_pv) - dis))
+        dis_tot = dis_house + dis_export
+        e = max(0.0, min(e_max, e + rte * (c_grid + c_pv) - dis_tot))
         total_chg += c_grid + c_pv
-        total_dis += dis
+        total_dis += dis_tot
         # Exact bill savings vs no battery (same convention as planner LP objective)
-        gross_savings += dis * pt.buy_eur - c_grid * pt.buy_eur - c_pv * pt.sell_eur
+        gross_savings += (
+            dis_house * pt.buy_eur
+            + dis_export * pt.sell_eur
+            - c_grid * pt.buy_eur
+            - c_pv * pt.sell_eur
+        )
 
     # Value change in stored energy at identical terminal value for fair comparison
     gross_adj = gross_savings + (e - e_init) * terminal_value
@@ -261,7 +272,10 @@ def _compute_live_actual_totals(
         if batt_w < 0.0:
             dis = abs(batt_w) * _QUARTER_HOURS / 1000.0
             total_dis += dis
-            gross += dis * pt.buy_eur
+            net_load_kwh = max(0.0, (pt.house_load_w - pt.pv_actual_w) * _QUARTER_HOURS / 1000.0)
+            dis_house = min(dis, net_load_kwh)
+            dis_export = max(0.0, dis - dis_house)
+            gross += dis_house * pt.buy_eur + dis_export * pt.sell_eur
         elif batt_w > 0.0:
             chg = batt_w * _QUARTER_HOURS / 1000.0
             total_chg += chg
@@ -367,7 +381,7 @@ def run_regret_analysis(
     ev_blocked_chg = ev_blocked_dis if settings.planner.ev_block_grid_charging else None
 
     e_init = batt.soc_to_usable_kwh(start_soc_pct)
-    c_grid, c_pv, dis, e_next = _solve_lp(
+    c_grid, c_pv, dis_house, dis_export, e_next = _solve_lp(
         buy_prices=buy_prices,
         sell_prices=sell_prices,
         net_loads_kwh=net_loads,
@@ -383,14 +397,20 @@ def run_regret_analysis(
         terminal_value=terminal_value,
         blocked_grid_charge_slots=ev_blocked_chg,
         blocked_discharge_slots=ev_blocked_dis or None,
+        allow_export=settings.planner.allow_grid_export_arbitrage,
     )
 
     oracle_gross_raw = float(
-        np.sum(dis * np.array(buy_prices) - c_grid * np.array(buy_prices) - c_pv * np.array(sell_prices))
+        np.sum(
+            dis_house * np.array(buy_prices)
+            + dis_export * np.array(sell_prices)
+            - c_grid * np.array(buy_prices)
+            - c_pv * np.array(sell_prices)
+        )
     )
     oracle_end_e = float(e_next[-1])
     oracle_chg = float(np.sum(c_grid + c_pv))
-    oracle_dis = float(np.sum(dis))
+    oracle_dis = float(np.sum(dis_house + dis_export))
     oracle_gross = oracle_gross_raw + (oracle_end_e - e_init) * terminal_value
     oracle_net = oracle_gross - oracle_dis * deg
     oracle_totals = StrategyTotals(

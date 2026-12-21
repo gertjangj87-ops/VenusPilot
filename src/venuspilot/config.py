@@ -47,7 +47,7 @@ class BatteryConfig(BaseModel):
     max_soc_pct: float = Field(default=100.0, gt=0.0, le=100.0)
     max_charge_w: int = Field(default=800, ge=0, le=10000)
     max_discharge_w: int = Field(default=800, ge=0, le=10000)
-    degradation_eur_per_kwh: float = Field(default=0.06, ge=0.0)
+    degradation_eur_per_kwh: float = Field(default=0.02, ge=0.0)
     power_step_w: int = Field(default=50, ge=1)
 
     @model_validator(mode="after")
@@ -112,22 +112,14 @@ class TariffConfig(BaseModel):
 class PlannerConfig(BaseModel):
     horizon_quarters: int = Field(default=144, ge=4, le=192)
     mode_threshold_kwh: float = Field(default=0.025, ge=0.0)
-    min_arbitrage_margin_eur: float = Field(default=0.02, ge=0.0)
+    min_arbitrage_margin_eur: float = Field(default=0.01, ge=0.0)
     tie_breaker_eur_per_kwh: float = Field(default=0.001, ge=0.0)
     mode_hysteresis_eur: float = Field(default=0.015, ge=0.0, le=0.20)
     min_charge_block_quarters: int = Field(default=2, ge=1, le=8)
     ev_release_debounce_s: int = Field(default=45, ge=0, le=300)
     ev_max_pause_hours: float = Field(default=12.0, gt=0.0, le=48.0)
     ev_block_grid_charging: bool = False
-    allow_grid_export_arbitrage: bool = False
-
-    @model_validator(mode="after")
-    def _validate_export_arbitrage(self) -> PlannerConfig:
-        if self.allow_grid_export_arbitrage:
-            raise ValueError(
-                "Export arbitrage is not yet implemented with split house/export discharge variables"
-            )
-        return self
+    allow_grid_export_arbitrage: bool = True
 
 
 class LoadProfileBlockConfig(BaseModel):
@@ -169,6 +161,7 @@ def default_load_profile_blocks() -> list[LoadProfileBlockConfig]:
 
 class CalibrationConfig(BaseModel):
     load_profile_window_days: int = Field(default=7, ge=1)
+    load_profile_recency_half_life_days: float = Field(default=5.0, gt=0.0, le=30.0)
     load_profile_min_day_coverage: float = Field(default=0.60, gt=0.0, le=1.0)
     load_profile_min_days: int = Field(default=3, ge=1)
     load_profile_blocks: list[LoadProfileBlockConfig] = Field(default_factory=default_load_profile_blocks)

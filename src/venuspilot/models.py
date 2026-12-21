@@ -14,6 +14,7 @@ class BatteryMode(str, Enum):
     CHARGE = "CHARGE"
     HOLD = "HOLD"
     DISCHARGE = "DISCHARGE"
+    EXPORT = "EXPORT"
     EV_PAUSE = "EV_PAUSE"
 
 
@@ -62,6 +63,8 @@ class PlannedSlot:
     charge_pv_kwh: float
     discharge_kwh: float
     reason: str
+    export_kwh: float = 0.0
+    target_discharge_w: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -69,6 +72,7 @@ class PlannedSlot:
             "end_utc": self.end_utc.isoformat(),
             "mode": self.mode.value,
             "target_charge_w": self.target_charge_w,
+            "target_discharge_w": self.target_discharge_w,
             "target_soc_pct": round(self.target_soc_pct, 1),
             "expected_soc_pct": round(self.expected_soc_pct, 1),
             "price_spot_eur": round(self.price_spot_eur, 5),
@@ -79,6 +83,7 @@ class PlannedSlot:
             "charge_grid_kwh": round(self.charge_grid_kwh, 4),
             "charge_pv_kwh": round(self.charge_pv_kwh, 4),
             "discharge_kwh": round(self.discharge_kwh, 4),
+            "export_kwh": round(self.export_kwh, 4),
             "reason": self.reason,
         }
 
@@ -135,6 +140,7 @@ class ModbusTelemetry:
     user_work_mode_reg: int
     max_charge_reg: int
     max_discharge_reg: int
+    force_discharge_power_reg: int = 0
 
 
 @dataclass(frozen=True)
@@ -162,6 +168,7 @@ class CalibrationSnapshot:
     pv_factor: float
     measured_rte: float
     load_profile_w: dict[str, float] = field(default_factory=dict)
+    load_profile_quantiles: dict[str, dict[str, float]] = field(default_factory=dict)
     last_full_balance_at: datetime | None = None
     rte_anchor_ts: datetime | None = None
     rte_anchor_soc: float | None = None

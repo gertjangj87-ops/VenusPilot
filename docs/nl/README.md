@@ -20,12 +20,13 @@ De aansturing is opgesplitst in twee losse taken:
 
 ### Rekenwerk in plaats van AI
 
-De planning is geen zwarte doos, maar een gewone wiskundige berekening (Linear Programming met SciPy HiGHS). Bij elk kwartier tellen de werkelijke kosten mee: het omzettingsverlies van de batterij (`measured_rte`), een vast bedrag voor slijtage (`€ 0,06/kWh`), een kleine extra marge op netladen (`€ 0,02/kWh`) en aparte prijzen voor inkopen en terugleveren (ook bij negatieve prijzen). De batterij laadt alleen uit het net als het prijsverschil die kosten ook echt goedmaakt.
+De planning is geen zwarte doos, maar een gewone wiskundige berekening (Linear Programming met SciPy HiGHS). Bij elk kwartier tellen de werkelijke kosten mee: het omzettingsverlies van de batterij (`measured_rte`), een vast bedrag voor slijtage (`€ 0,02/kWh`), een kleine extra marge op netladen en terugleverhandel (`€ 0,01/kWh`) en aparte prijzen voor inkopen en terugleveren (ook bij negatieve prijzen). De batterij laadt alleen uit het net of levert terug aan het net als het prijsverschil die kosten ook echt goedmaakt.
 
-Per kwartier kiest VenusPilot een van vier standen (de Engelstalige standnamen in de API, logs, widget en Homey):
+Per kwartier kiest VenusPilot een van vijf standen (de Engelstalige standnamen in de API, logs, widget en Homey):
 
 - **Laden (`CHARGE`):** goedkope of negatieve stroom uit het net halen voor een duurdere piek later, maar alleen zoveel als er nog bij past naast de verwachte zon.
 - **Ontladen (`DISCHARGE`):** opgeslagen stroom inzetten tijdens de duurste kwartieren van de dag (en zonoverschot ondertussen automatisch opvangen).
+- **Handelen / Terugleveren (`EXPORT`):** opgeslagen stroom via Force Discharge (`42010 = 2`, `42021 = W`) actief terugleveren aan het net op zeldzame, echt lucratieve prijspieken waarop teruglevering meer oplevert dan laad-/alternatieve kosten + RTE + slijtage + marge (`allow_grid_export_arbitrage: true`).
 - **Vasthouden (`HOLD`):** de lading bewaren voor later. Schijnt de zon toch harder dan verwacht, dan wordt dat overschot nog steeds automatisch opgeslagen.
 - **EV-pauze (`EV_PAUSE`):** schakelt direct in (`< 1 s`) zodra de auto begint te laden, zodat de thuisbatterij niet met extra omzettingsverlies leegloopt in de auto.
 
@@ -33,7 +34,7 @@ Kleine prijsschommelingen worden genegeerd (`mode_hysteresis_eur: 0.015`, `min_c
 
 ### Past zich vanzelf aan
 
-Je hoeft geen weekschema's of feestdagen in te vullen. Op basis van de afgelopen week leert VenusPilot hoeveel stroom je gemiddeld gebruikt in vijf dagdelen: `night` (00–07), `morning` (07–12), `afternoon` (12–17), `evening_peak` (17–21) en `late_evening` (21–24). Een avondje uit eten of een losse wasdag verandert weinig, maar draait tijdens een hittegolf elke middag de airco, dan schuift de planning binnen een paar dagen mee. Op eenzelfde manier houdt hij bij hoeveel je panelen echt opwekken vergeleken met het weerbericht (`pv_factor`), en hoe efficiënt de batterij in de praktijk is (`measured_rte`).
+Je hoeft geen weekschema's of feestdagen in te vullen. Op basis van de afgelopen week (met exponentiële recentheidsweging, halveringstijd 5 dagen) leert VenusPilot gewogen `P25`/`P50`/`P75`-verbruikskwantielen in vijf dagdelen: `night` (00–07), `morning` (07–12), `afternoon` (12–17), `evening_peak` (17–21) en `late_evening` (21–24), waarbij de Tukey trimean (`0,25·P25 + 0,50·P50 + 0,25·P75`) de centrale LP-last stuurt en `P75` de PV-unmasking beschermt. Een avondje uit eten of een losse wasdag verandert weinig, maar draait tijdens een hittegolf elke middag de airco, dan schuift de planning binnen een paar dagen mee. Op eenzelfde manier houdt hij bij hoeveel je panelen echt opwekken vergeleken met het weerbericht (`pv_factor`), en hoe efficiënt de batterij in de praktijk is (`measured_rte`).
 
 ### Lokaal en veilig
 
@@ -53,9 +54,9 @@ Het geheel bestaat uit drie Docker-containers:
    Emuleert een virtuele Marstek CT002 over UDP op basis van `http://127.0.0.1:8081/api/p1`. De Marstek draait in *Self-Consumption* en regelt zelf in ongeveer 0,6 tot 1,0 seconde naar nul-op-de-meter.
 3. **`venuspilot`** (poort `8080` + SQLite WAL)
    - Haalt 15-minuten EPEX-prijzen (96 per dag via EnergyZero Public v1) en Open-Meteo 15m GTI op, en cachet beide in SQLite zodat herstarts tijdens een tijdelijke API-storing gewoon doorplannen.
-   - Berekent elk kwartier (`:00/:15/:30/:45 + 3s`) en bij EV-events het 36-uurs plan met SciPy HiGHS in AC-ontlaadbare kWh (`0..4,70 kWh` over `12%..100%` SoC). Standaard ingesteld op 2027 Zonneplan-tarieven (`1.21 * epex + 0.1265` inkoop, `epex + 0.0200` teruglevering) en `€ 0,06/kWh` afschrijving per ontladen kWh. (`allow_grid_export_arbitrage` is fail-closed geblokkeerd op 800 W.)
-   - Stuurt de Marstek aan via Modbus TCP (`:502`, met `timeout=2s`, `retries=0`, `reconnect_delay=0` en TCP-keepalives) met `42011 TARGET_SOC` als crash-vangnet, per-register write-on-change, read-back controle, drift circuit breaker, een BMS 0%-glitchfilter en 7–14-daagse 100%-celbalancering.
-   - Kalibreert het 5-dagdelenprofiel (`load_profile_w`, mediaan van 7 daggemiddelden), de fysieke `pv_factor` en de SoC-gecompenseerde `measured_rte` in SQLite (WAL, 4 tabellen incl. begrensde `event_log`), en maakt dagelijks om `03:20` een schone SQLite-backup (7 dagen bewaard).
+   - Berekent elk kwartier (`:00/:15/:30/:45 + 3s`) en bij EV-events het 36-uurs plan met SciPy HiGHS in AC-ontlaadbare kWh (`0..4,70 kWh` over `12%..100%` SoC). Standaard ingesteld op 2027 Zonneplan-tarieven (`1.21 * epex + 0.1265` inkoop, `epex + 0.0200` teruglevering), `€ 0,02/kWh` afschrijving per ontladen kWh, `€ 0,01/kWh` arbitragemarge en gesplitste eigenverbruik- vs. terugleverhandel (`allow_grid_export_arbitrage: true`).
+   - Stuurt de Marstek aan via Modbus TCP (`:502`, met `timeout=2s`, `retries=0`, `reconnect_delay=0` en TCP-keepalives) met `42011 TARGET_SOC` als crash-vangnet, Force Discharge (`42010=2` / `42021=W`) voor `EXPORT`, per-register write-on-change, read-back controle, drift circuit breaker, een BMS 0%-glitchfilter en 7–14-daagse 100%-celbalancering.
+   - Kalibreert het 5-dagdelenprofiel (`load_profile_w`, recentheidsgewogen `P25`/`P50`/`P75` Tukey trimean over 7 daggemiddelden), de fysieke `pv_factor` en de SoC-gecompenseerde `measured_rte` in SQLite (WAL, 4 tabellen incl. begrensde `event_log`), en maakt dagelijks om `03:20` een schone SQLite-backup (7 dagen bewaard).
    - Pusht 7 waarden (waarbij `Base load` het `night`-blok is) naar een Homey Advanced Virtual Device via een Homey Local API Key, biedt `/schedule` aan als iframe voor het Homey Dashboard (1 HTTP-request, nul `innerHTML`), en ontsluit begrensde logs (`GET /api/logs`) plus interactieve Swagger UI (`/docs`).
 
 ## HTTP-API en interactieve Swagger (`/docs`)
@@ -70,14 +71,14 @@ VenusPilot serveert zijn lokale LAN-API op poort `8080` met interactieve OpenAPI
 | `GET /schedule` | Nee | Zelfstandige HTML/SVG-widget voor Homey Dashboard |
 | `GET /api/logs` | Ja | Read-only log-query over ringbuffer (`memory`) & SQLite `event_log` (`db`) met secret-masking |
 | `POST /api/ev` | Ja | EV-laadsessie start (`EV_PAUSE` `< 1 s`) / stop (`45 s` debounce) webhook |
-| `POST /api/override` | Ja | Tijdelijke handmatige override (`AUTO`, `CHARGE`, `HOLD`, `DISCHARGE`) |
+| `POST /api/override` | Ja | Tijdelijke handmatige override (`AUTO`, `CHARGE`, `HOLD`, `DISCHARGE`, `EXPORT`) |
 | `GET /docs`, `/redoc`, `/openapi.json` | Nee | Interactieve Swagger UI, ReDoc en OpenAPI JSON-schema |
 
 ## Nederlandse & Engelstalige documentatie
 
 - **[Praktische installatie- en configuratiehandleiding (NL)](installation_and_configuration.md):** uitgebreide stap-voor-stap gids voor Marstek, Homey Energy Dongle, Proxmox/Docker, `.env`, `config.yaml`, AstraMeter, Homey AVD & Flows, Shadow Mode checklist, live gaan, backups en probleemoplossing.
 - **[Technische documentatie (NL)](architecture_and_control.md):** diepgaande uitleg over de drie lagen, DSMR/CRC16, tariefformule, LP-wiskunde, PV-unmasking, Modbus TCP registermap en schrijfvolgordes, watchdogs, celbalancering, kalibratie en faalmodus-matrix.
-- **[Uitgebreid simulatieverslag & parameterstudie (EN)](../simulation_report.md):** gekalibreerde Nederlandse simulatie over 57 scenario's (~428.500 kwartieren) met 1/2/4-persoonshuishoudens, 1–3 accu's (800 W en onbegrensd), met/zonder PV, 21 gevoeligheidsanalyses en 6 SVG-grafieken, na te draaien met `python scripts/simulate.py`.
+- **[Uitgebreid simulatieverslag & parameterstudie (EN)](../simulation_report.md):** gekalibreerde Nederlandse simulatie over 59 scenario's (~444.700 kwartieren) met 1/2/4-persoonshuishoudens, 1–3 accu's (800 W en onbegrensd), met/zonder PV, 23 gevoeligheidsanalyses (incl. `EXPORT`-handel en `0,00–0,10` slijtagedrempels) en 6 SVG-grafieken, na te draaien met `python scripts/simulate.py`.
 - **[Git-werkwijze & releaseproces (EN)](../git_workflow.md):** lichtgewicht `main` / `develop` branch-model, Release Candidate (`v0.1.0-rc.x`) naar `v1.0.0`, Proxmox-deployment op tags en rollback.
 - **[Engelstalige hoofddocumentatie](../../README.md):** [Installation & Configuration](../installation_and_configuration.md) · [Architecture & Control](../architecture_and_control.md).
 

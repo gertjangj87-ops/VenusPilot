@@ -82,6 +82,7 @@ async def _cmd_probe_modbus(
         print(f"  42010 Force Mode      : {tel.force_mode_reg}")
         print(f"  42011 Target SoC      : {tel.target_soc_reg} %")
         print(f"  42020 Force Charge W  : {tel.force_charge_power_reg} W")
+        print(f"  42021 Force Disch. W  : {tel.force_discharge_power_reg} W")
         print(f"  43000 User Work Mode  : {tel.user_work_mode_reg}")
         print(f"  44002 Max Charge W    : {tel.max_charge_reg} W")
         print(f"  44003 Max Discharge W : {tel.max_discharge_reg} W")
@@ -377,10 +378,15 @@ def render_report(
             f"Net (€) = Gross minus € {deg:.2f}/kWh discharged | MB-wr = real Modbus register writes"
         )
 
-    prof_str = ", ".join(
-        f"{blk.name}={cal.load_profile_w.get(blk.name, blk.default_w):.0f}W"
-        for blk in settings.calibration.load_profile_blocks
-    )
+    prof_parts = []
+    for blk in settings.calibration.load_profile_blocks:
+        w = cal.load_profile_w.get(blk.name, blk.default_w)
+        q = cal.load_profile_quantiles.get(blk.name)
+        if q and (q.get("p25") != q.get("p75")):
+            prof_parts.append(f"{blk.name}={w:.0f}W (P25/50/75={q['p25']:.0f}/{q['p50']:.0f}/{q['p75']:.0f})")
+        else:
+            prof_parts.append(f"{blk.name}={w:.0f}W")
+    prof_str = ", ".join(prof_parts)
     if cal.last_full_balance_at is not None:
         days_bal = max(0.0, (ts_now - cal.last_full_balance_at).total_seconds() / 86400.0)
         bal_str = f"{days_bal:.1f} days ago ({cal.last_full_balance_at.strftime('%Y-%m-%d %H:%MZ')})"

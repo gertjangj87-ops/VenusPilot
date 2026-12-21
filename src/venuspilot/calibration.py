@@ -36,6 +36,24 @@ def _clamp(val: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, val))
 
 
+def _weighted_quantile(values: list[float], weights: list[float], q: float) -> float:
+    """Compute exact linear-interpolated weighted quantile `q` in `[0, 1]`."""
+    if not values or len(values) != len(weights):
+        raise ValueError("values and weights must be non-empty and of equal length")
+    pairs = sorted(zip(values, weights, strict=True), key=lambda pair: pair[0])
+    if len(pairs) == 1:
+        return float(pairs[0][0])
+    sorted_vals = np.array([p[0] for p in pairs], dtype=float)
+    sorted_w = np.array([max(0.0, float(p[1])) for p in pairs], dtype=float)
+    total_w = float(np.sum(sorted_w))
+    if total_w <= 0.0:
+        return float(np.percentile(sorted_vals, q * 100.0))
+    # Midpoint cumulative weight distribution (matches standard unweighted percentiles when weights are equal)
+    cum_w = np.cumsum(sorted_w) - 0.5 * sorted_w
+    cdf = cum_w / total_w
+    return float(np.interp(q, cdf, sorted_vals))
+
+
 def compute_savings_eur(rows: list[dict]) -> tuple[float, float, float]:
     """Compute realized `(savings_eur, charged_kwh, discharged_kwh)` over telemetry rows.
 
@@ -44,7 +62,8 @@ def compute_savings_eur(rows: list[dict]) -> tuple[float, float, float]:
     - Surplus PV absorbed by battery has opportunity cost `price_sell_eur`.
     - If `grid_avg_w` is missing (`None`/non-finite) while charging, conservatively counts
       the full charge energy as grid-charged (`c_grid = c_kwh`, never free PV).
-    - Discharged energy avoids grid import at `price_buy_eur`.
+    - Discharged energy serving house load avoids grid import at `price_buy_eur`;
+      discharged energy exported to the grid (`grid_avg_w < 0`) earns `price_sell_eur`.
     """
     savings = 0.0
     charged_kwh = 0.0
@@ -74,7 +93,13 @@ def compute_savings_eur(rows: list[dict]) -> tuple[float, float, float]:
         elif batt_w < 0.0:
             d_kwh = (-batt_w / 1000.0) * 0.25
             discharged_kwh += d_kwh
-            savings += d_kwh * p_buy_f
+            if grid_w_f is not None and grid_w_f < 0.0:
+                grid_export_kwh = (-grid_w_f / 1000.0) * 0.25
+                d_export = min(d_kwh, grid_export_kwh)
+                d_house = max(0.0, d_kwh - d_export)
+                savings += d_house * p_buy_f + d_export * p_sell_f
+            else:
+                savings += d_kwh * p_buy_f
 
     return round(savings, 4), round(charged_kwh, 3), round(discharged_kwh, 3)
 
@@ -193,22 +218,38 @@ def calibrate_load_profile_w(
         blk = cfg.block_for_hour(dt_local.hour)
         grouped[(day_key, blk.name)].append(p_house)
 
-    daily_means: dict[str, list[float]] = defaultdict(list)
+    daily_means: dict[str, list[tuple[float, float]]] = defaultdict(list)  # blk_name -> [(mean_w, recency_weight)]
+    half_life = max(0.5, float(cfg.load_profile_recency_half_life_days))
     for (day_key, blk_name), vals in grouped.items():
         expected_q = expected_per_day_block.get((day_key, blk_name), 0)
         if expected_q > 0 and (len(vals) / expected_q) >= cfg.load_profile_min_day_coverage:
-            daily_means[blk_name].append(float(np.mean(vals)))
+            d_obj = date.fromisoformat(day_key)
+            age_days = max(1, (local_today - d_obj).days)
+            recency_weight = 0.5 ** ((age_days - 1) / half_life)
+            daily_means[blk_name].append((float(np.mean(vals)), recency_weight))
+
+    def _compute_weighted_trimean_and_quantiles(
+        samples: list[tuple[float, float]],
+        lo: float,
+        hi: float,
+    ) -> tuple[float, dict[str, float]]:
+        vals_only = [s[0] for s in samples]
+        weights_only = [s[1] for s in samples]
+        p25 = round(_clamp(_weighted_quantile(vals_only, weights_only, 0.25), lo, hi), 1)
+        p50 = round(_clamp(_weighted_quantile(vals_only, weights_only, 0.50), lo, hi), 1)
+        p75 = round(_clamp(_weighted_quantile(vals_only, weights_only, 0.75), lo, hi), 1)
+        # Tukey trimean blends P25/P50/P75 (0.25*P25 + 0.50*P50 + 0.25*P75): outlier-resistant & skew-aware
+        eff = round(_clamp(0.25 * p25 + 0.50 * p50 + 0.25 * p75, lo, hi), 1)
+        return eff, {"p25": p25, "p50": p50, "p75": p75}
 
     prev_profile = storage.load_load_profile(cfg)
+    prev_quantiles = storage.load_load_profile_quantiles(cfg, prev_profile)
     prev_calibrated = storage.load_calibrated_block_names()
 
     night_blk = cfg.night_block
     night_means = daily_means.get(night_blk.name, [])
     if len(night_means) >= cfg.load_profile_min_days:
-        night_val = round(
-            _clamp(float(np.median(night_means)), night_blk.min_w, night_blk.max_w),
-            1,
-        )
+        night_val, _ = _compute_weighted_trimean_and_quantiles(night_means, night_blk.min_w, night_blk.max_w)
         night_calibrated = True
     elif night_blk.name in prev_calibrated:
         prev_night_raw = _finite_float(prev_profile.get(night_blk.name))
@@ -234,6 +275,7 @@ def calibrate_load_profile_w(
         night_calibrated = False
 
     profile: dict[str, float] = {}
+    quantiles_out: dict[str, dict[str, float]] = {}
     new_calibrated: set[str] = set(prev_calibrated)
     if night_calibrated:
         new_calibrated.add(night_blk.name)
@@ -241,14 +283,15 @@ def calibrate_load_profile_w(
     for blk in cfg.load_profile_blocks:
         means = daily_means.get(blk.name, [])
         if len(means) >= cfg.load_profile_min_days:
-            val = round(_clamp(float(np.median(means)), blk.min_w, blk.max_w), 1)
+            val, q_dict = _compute_weighted_trimean_and_quantiles(means, blk.min_w, blk.max_w)
             new_calibrated.add(blk.name)
-            src = f"p50({len(means)}d)"
+            src = f"p25/50/75={q_dict['p25']:.0f}/{q_dict['p50']:.0f}/{q_dict['p75']:.0f}({len(means)}d)"
         elif blk.name in prev_calibrated:
             # Prefer previously calibrated value for this exact block (e.g. EV-heavy week in evening_peak!)
             prev_blk_raw = _finite_float(prev_profile.get(blk.name))
             prev_blk = prev_blk_raw if prev_blk_raw is not None else float(blk.default_w)
             val = round(_clamp(prev_blk, blk.min_w, blk.max_w), 1)
+            q_dict = prev_quantiles.get(blk.name, {"p25": val, "p50": val, "p75": val})
             logger.warning(
                 "Block %r had only %d/%d valid days; preserving previous calibrated value %.1f W",
                 blk.name,
@@ -259,6 +302,7 @@ def calibrate_load_profile_w(
             src = f"prev({len(means)}d)"
         elif night_calibrated:
             val = round(_clamp(night_val, blk.min_w, blk.max_w), 1)
+            q_dict = {"p25": val, "p50": val, "p75": val}
             if blk.name != night_blk.name:
                 logger.warning(
                     "Block %r had only %d/%d valid days (no prior calibration); falling back to %r=%.1f W",
@@ -271,23 +315,27 @@ def calibrate_load_profile_w(
             src = f"fb:{night_blk.name}({len(means)}d)"
         elif blk.name == night_blk.name:
             val = night_val
+            q_dict = {"p25": val, "p50": val, "p75": val}
             src = f"default({len(means)}d)"
         else:
             val = round(float(blk.default_w), 1)
+            q_dict = {"p25": val, "p50": val, "p75": val}
             src = f"default({len(means)}d)"
         profile[blk.name] = val
+        quantiles_out[blk.name] = q_dict
         summary_parts.append(f"{blk.name}={val:.0f}W[{src}]")
 
     # Keep only calibrated names that still exist in current config blocks; persist atomically
     valid_names = {b.name for b in cfg.load_profile_blocks}
     storage.save_load_profile(
         profile,
+        quantiles=quantiles_out,
         calibrated_blocks=sorted(new_calibrated & valid_names),
         base_load_w=profile[night_blk.name] if night_calibrated else None,
         now_utc=ts_now,
     )
 
-    logger.info("Calibrated load_profile_w: %s", ", ".join(summary_parts))
+    logger.info("Calibrated load_profile_w (recency-weighted P25/P50/P75): %s", ", ".join(summary_parts))
     return profile
 
 

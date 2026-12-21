@@ -153,7 +153,7 @@ Loop de volgende secties in `config/config.yaml` één voor één door:
 
 - `nominal_capacity_kwh: 5.12` en `usable_capacity_kwh: 4.70` (over `min_soc_pct: 12.0` t/m `max_soc_pct: 100.0`) zijn afgestemd op de Marstek Venus E 3.0 op `800 W`. Pas deze alleen aan bij een ander vermogen (op 2.500 W zakt de bruikbare capaciteit naar ca. `4,2 kWh`).
 - `max_charge_w: 800` en `max_discharge_w: 800` zijn apart instelbaar (stappen van `50 W`).
-- `degradation_eur_per_kwh: 0.06` is een conservatieve startwaarde per *ontladen* kWh. Na enkele weken kun je met `cli.py regret --days 14 --deg 0.03` controleren of een lagere drempel (bijv. `0.02–0.04`) in herfst/winter meer oplevert.
+- `degradation_eur_per_kwh: 0.02` is de standaard slijtagekost per *ontladen* kWh (afgestemd op kalenderleeftijd van LFP bij ~200–300 cycli/jaar). Samen met `min_arbitrage_margin_eur: 0.01` geldt bovenop pure RTE-compensatie een totale buffer van `€ 0,0325/kWh` bij netladen (`€ 0,03/kWh` bij `EXPORT`). Na enkele weken kun je met `cli.py regret --days 14 --deg 0.03` of `--deg 0.06` toetsen of een strengere drempel op jouw data beter werkt.
 
 #### Tarieven 2027 (`tariff`)
 
@@ -174,11 +174,11 @@ Gebruik je een andere Nederlandse dynamische leverancier (bijv. Tibber, ANWB, Fr
 - **`ev_block_grid_charging` (belangrijke veiligheidsvraag!):**
   - `false` (standaard): tijdens een goedkope EV-laadnacht mag de thuisbatterij op `800 W` (~3,5 A) meeladen uit het net, terwijl ontladen naar de auto geblokkeerd blijft (`EV_PAUSE`). Geschikt bij een **3-fasenaansluiting** of laadpaal met **dynamische load-balancing**.
   - `true`: zodra de auto laadt wordt ook netladen van de thuisbatterij geblokkeerd (`EV_PAUSE`). **Zet dit op `true` bij een 1-fase aansluiting of gedeelde groep zonder dynamische load-balancing** om overbelasting van de hoofdzekering te voorkomen.
-- Laat `min_arbitrage_margin_eur: 0.02`, `mode_hysteresis_eur: 0.015`, `min_charge_block_quarters: 2`, `ev_release_debounce_s: 45` en `ev_max_pause_hours: 12.0` eerst op de standaardwaarden staan.
+- Laat `min_arbitrage_margin_eur: 0.01`, `allow_grid_export_arbitrage: true`, `mode_hysteresis_eur: 0.015`, `min_charge_block_quarters: 2`, `ev_release_debounce_s: 45` en `ev_max_pause_hours: 12.0` eerst op de standaardwaarden staan. (Zet `allow_grid_export_arbitrage: false` als je nooit actief wilt terugleveren via Force Discharge `EXPORT`.)
 
 #### Vijf dagdelen (`calibration.load_profile_blocks`)
 
-De 5 standaardblokken (`night`, `morning`, `afternoon`, `evening_peak`, `late_evening`) sluiten aan op een regulier Nederlands ritme (`00–07`, `07–12`, `12–17`, `17–21`, `21–24`). Je kunt de uren en `default_w`/`min_w`/`max_w` aanpassen zolang de blokken zonder gaten of overlap exact `[0, 24)` dekken.
+De 5 standaardblokken (`night`, `morning`, `afternoon`, `evening_peak`, `late_evening`) sluiten aan op een regulier Nederlands ritme (`00–07`, `07–12`, `12–17`, `17–21`, `21–24`) en worden dagelijks gekalibreerd met recentheidsgewogen `P25`/`P50`/`P75`-kwantielen (`load_profile_recency_half_life_days: 5.0`, Tukey trimean voor LP-last, `P75` voor Pass 2 PV-unmasking). Je kunt de uren en `default_w`/`min_w`/`max_w` aanpassen zolang de blokken zonder gaten of overlap exact `[0, 24)` dekken.
 
 #### Homey en optionele sensoren (`homey`)
 

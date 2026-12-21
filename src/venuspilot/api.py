@@ -23,7 +23,7 @@ from venuspilot.scheduler import OverrideConflictError, VenusPilotEngine
 logger = logging.getLogger("venuspilot.api")
 
 _STATIC_DIR = Path(__file__).parent / "static"
-_ALLOWED_OVERRIDE_MODES = frozenset({"AUTO", "CHARGE", "HOLD", "DISCHARGE"})
+_ALLOWED_OVERRIDE_MODES = frozenset({"AUTO", "CHARGE", "HOLD", "DISCHARGE", "EXPORT"})
 
 _API_DESCRIPTION = (
     "Local LAN HTTP API for **VenusPilot**, the 15-minute EPEX & PV strategic controller "
@@ -113,7 +113,7 @@ class OverridePayload(BaseModel):
 
     mode: str = Field(
         ...,
-        description="Target mode: `AUTO` (clear override), `CHARGE`, `HOLD`, or `DISCHARGE` (`EV_PAUSE` is rejected).",
+        description="Target mode: `AUTO` (clear override), `CHARGE`, `HOLD`, `DISCHARGE`, or `EXPORT` (`EV_PAUSE` is rejected).",
         examples=["CHARGE"],
     )
     duration_minutes: int = Field(
@@ -126,8 +126,15 @@ class OverridePayload(BaseModel):
     charge_power_w: int | None = Field(
         default=None,
         ge=0,
-        le=2500,
+        le=10000,
         description="Optional grid-charge power in Watts for `CHARGE` (defaults to configured `max_charge_w`; 0 is rejected).",
+        examples=[800],
+    )
+    discharge_power_w: int | None = Field(
+        default=None,
+        ge=0,
+        le=10000,
+        description="Optional force-discharge power in Watts for `EXPORT` (defaults to configured `max_discharge_w`; 0 is rejected).",
         examples=[800],
     )
     target_soc_pct: int | None = Field(
@@ -148,7 +155,7 @@ class OverridePayload(BaseModel):
         norm = val.strip().upper()
         if norm not in _ALLOWED_OVERRIDE_MODES:
             raise ValueError(
-                f"Unsupported override mode {val!r}; allowed: AUTO, CHARGE, HOLD, DISCHARGE"
+                f"Unsupported override mode {val!r}; allowed: AUTO, CHARGE, HOLD, DISCHARGE, EXPORT"
             )
         return norm
 
@@ -156,6 +163,8 @@ class OverridePayload(BaseModel):
     def _validate_charge_power(self) -> OverridePayload:
         if self.mode == "CHARGE" and self.charge_power_w == 0:
             raise ValueError("charge_power_w cannot be 0 when mode is CHARGE; use HOLD instead")
+        if self.mode == "EXPORT" and self.discharge_power_w == 0:
+            raise ValueError("discharge_power_w cannot be 0 when mode is EXPORT; use HOLD instead")
         return self
 
 
@@ -204,7 +213,8 @@ class BatteryStatusModel(BaseModel):
 
 class CalibrationStatusModel(BaseModel):
     base_load_w: float = Field(..., description="Night-block household base load (W); mirrored to Homey AVD.")
-    load_profile_w: dict[str, float] = Field(..., description="Calibrated 5-block daily household load profile (W).")
+    load_profile_w: dict[str, float] = Field(..., description="Calibrated 5-block daily household load profile (W, recency-weighted P25/P50/P75 trimean).")
+    load_profile_quantiles: dict[str, dict[str, float]] = Field(default_factory=dict, description="Recency-weighted P25/P50/P75 load quantiles per daily block (W).")
     pv_factor: float = Field(..., description="Physical solar yield calibration factor vs. Open-Meteo GTI.")
     measured_rte: float | None = Field(default=None, description="Measured round-trip efficiency fraction (0.74–0.86).")
     measured_rte_pct: float = Field(..., description="Measured round-trip efficiency percentage (74.0–86.0).")
@@ -236,8 +246,9 @@ class PlannedSlotModel(BaseModel):
 
     start_utc: str = Field(..., description="Quarter start timestamp (ISO-8601 UTC).")
     end_utc: str = Field(..., description="Quarter end timestamp (ISO-8601 UTC).")
-    mode: str = Field(..., description="Planned mode (`CHARGE`, `HOLD`, `DISCHARGE`, `EV_PAUSE`).")
+    mode: str = Field(..., description="Planned mode (`CHARGE`, `HOLD`, `DISCHARGE`, `EXPORT`, `EV_PAUSE`).")
     target_charge_w: int = Field(..., description="Planned grid charge setpoint in Watts (0 if not charging).")
+    target_discharge_w: int = Field(default=0, description="Planned force-discharge setpoint in Watts for `EXPORT` (0 otherwise).")
     target_soc_pct: float = Field(..., description="Hardware crash-safety target SoC (`42011`) for `CHARGE` blocks.")
     expected_soc_pct: float = Field(..., description="Expected SoC (%) at the end of this quarter.")
     price_spot_eur: float = Field(..., description="Bare EPEX spot price (€/kWh).")
@@ -247,7 +258,8 @@ class PlannedSlotModel(BaseModel):
     base_load_w: float = Field(..., description="Expected household load from the active daily block (W).")
     charge_grid_kwh: float = Field(..., description="Planned AC energy charged from grid (kWh).")
     charge_pv_kwh: float = Field(..., description="Planned AC energy charged from PV surplus (kWh).")
-    discharge_kwh: float = Field(..., description="Planned AC energy discharged to cover load (kWh).")
+    discharge_kwh: float = Field(..., description="Planned AC energy discharged to cover house load (kWh).")
+    export_kwh: float = Field(default=0.0, description="Planned AC energy force-discharged to grid for trading (kWh).")
     reason: str = Field(..., description="Human-readable explanation shown in the `/schedule` dashboard.")
 
 
@@ -563,6 +575,7 @@ def create_app(
                 mode=payload.mode,
                 duration_minutes=payload.duration_minutes,
                 charge_power_w=payload.charge_power_w,
+                discharge_power_w=payload.discharge_power_w,
                 target_soc_pct=payload.target_soc_pct,
                 force=payload.force,
             )

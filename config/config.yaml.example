@@ -40,9 +40,11 @@ battery:
   max_charge_w: 800
   max_discharge_w: 800
   # Battery wear/degradation cost per DISCHARGED kWh (€/kWh).
-  # Default 0.06 is conservative; at ~200-260 cycles/year LFP calendar aging dominates and
-  # you can test lowering this to 0.02-0.04 after Shadow Mode via `cli.py regret --deg 0.03`.
-  degradation_eur_per_kwh: 0.06
+  # Default 0.02 reflects that at ~200-300 cycles/year LFP calendar aging dominates over
+  # cycle wear; combined with min_arbitrage_margin_eur (0.01), grid arbitrage requires a
+  # € 0.0325/kWh buffer above pure RTE compensation (and EXPORT requires € 0.03/kWh).
+  # Compare 0.02 vs 0.03 or 0.06 on your own history via `cli.py regret --deg 0.03`.
+  degradation_eur_per_kwh: 0.02
   power_step_w: 50
 
 # Dutch 2027 dynamic tariff formula — Zonneplan example (Netherlands, no net metering):
@@ -61,8 +63,9 @@ tariff:
 planner:
   horizon_quarters: 144         # Max 36 hours (144 quarters)
   mode_threshold_kwh: 0.025     # Min. 25 Wh per 15 min (~100 W avg) for CHARGE/DISCHARGE
-  # Extra safety margin (€/kWh) ONLY on grid charging (c_grid) in the LP; not on PV storage
-  min_arbitrage_margin_eur: 0.02
+  # Extra safety margin (€/kWh) on grid charging (c_grid) and grid export trading (d_export)
+  # in the LP; not added to free PV self-consumption storage.
+  min_arbitrage_margin_eur: 0.01
   tie_breaker_eur_per_kwh: 0.001
   # Cutoff hysteresis on HOLD <-> DISCHARGE to reduce noise switching / EEPROM wear (0 = off)
   mode_hysteresis_eur: 0.015
@@ -77,12 +80,19 @@ planner:
   # IMPORTANT: set to `true` on a single-phase connection or shared circuit without dynamic
   # load-balancing on your EV charger to avoid overloading the main fuse.
   ev_block_grid_charging: false
-  allow_grid_export_arbitrage: false
+  # Enable active grid export trading (EXPORT mode -> Modbus Force Discharge 42010=2, 42021=W).
+  # Only triggers when export revenue exceeds charge/opportunity cost + RTE + wear + margin
+  # (rare in NL, typically extreme price spikes or negative-spot-to-peak spreads).
+  # Set to `false` to restrict VenusPilot strictly to house self-consumption + grid charging.
+  allow_grid_export_arbitrage: true
 
 calibration:
   # 5 configurable daily load-profile blocks (local time Europe/Amsterdam, covering [0, 24) contiguously).
-  # Calibrates daily at 03:15 local as the median (P50) of the last 7 daily block means.
+  # Calibrates daily at 03:15 local using exponential recency-weighted P25/P50/P75 quantiles
+  # over the last 7 daily block means: Tukey's trimean (0.25*P25 + 0.50*P50 + 0.25*P75) sets
+  # the central LP load forecast, while P75 protects Pass 2 PV unmasking during busy hours.
   load_profile_window_days: 7
+  load_profile_recency_half_life_days: 5.0  # Weight halves every 5 days (yesterday ~2.3x day 7; 1 outlier <= 21%)
   load_profile_min_day_coverage: 0.60   # min. 60% valid quarters within a block-day
   load_profile_min_days: 3              # min. 3 valid days in window before fallback expires
   load_profile_blocks:

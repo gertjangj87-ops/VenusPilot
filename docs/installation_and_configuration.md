@@ -153,7 +153,7 @@ Review each section in `config/config.yaml`:
 
 - `nominal_capacity_kwh: 5.12` and `usable_capacity_kwh: 4.70` (across `min_soc_pct: 12.0` to `max_soc_pct: 100.0`) match the Marstek Venus E 3.0 at `800 W`. Adjust only if operating at a higher power limit (at 2,500 W usable capacity drops to roughly `4.2 kWh`).
 - `max_charge_w: 800` and `max_discharge_w: 800` are configured separately (`50 W` steps).
-- `degradation_eur_per_kwh: 0.06` is a conservative default per *discharged* kWh. After a few weeks of data, run `cli.py regret --days 14 --deg 0.03` to check whether a lower wear threshold (`0.02–0.04`) unlocks useful extra autumn/winter cycles.
+- `degradation_eur_per_kwh: 0.02` is the default wear cost per *discharged* kWh (calendar-life-oriented for LFP at ~200–300 cycles/yr). Combined with `min_arbitrage_margin_eur: 0.01`, grid arbitrage requires a `€ 0.0325/kWh` buffer above pure RTE compensation (`€ 0.03/kWh` on `EXPORT`). After a few weeks of live data, run `cli.py regret --days 14 --deg 0.03` or `--deg 0.06` to compare tighter hurdles on your own history.
 
 #### 2027 Dynamic Tariffs (`tariff`)
 
@@ -174,11 +174,11 @@ If you use another Dutch dynamic utility (e.g., Tibber, ANWB, Frank Energie), up
 - **`ev_block_grid_charging` (important electrical safety setting):**
   - `false` (default): during cheap overnight EV sessions, the home battery may still grid-charge at `800 W` (~3.5 A) while discharging into the car remains blocked (`EV_PAUSE`). Suitable for **3-phase connections** or EV chargers with **dynamic load-balancing**.
   - `true`: blocks grid charging as well (`EV_PAUSE`) whenever the EV is charging. **Set this to `true` on a single-phase connection or shared circuit without dynamic load-balancing** to avoid overloading your main breaker.
-- Keep `min_arbitrage_margin_eur: 0.02`, `mode_hysteresis_eur: 0.015`, `min_charge_block_quarters: 2`, `ev_release_debounce_s: 45`, and `ev_max_pause_hours: 12.0` at their defaults initially.
+- Keep `min_arbitrage_margin_eur: 0.01`, `allow_grid_export_arbitrage: true`, `mode_hysteresis_eur: 0.015`, `min_charge_block_quarters: 2`, `ev_release_debounce_s: 45`, and `ev_max_pause_hours: 12.0` at their defaults initially. (Set `allow_grid_export_arbitrage: false` if you never want Force Discharge `EXPORT` to feed back into the grid.)
 
 #### Five Daily Load Blocks (`calibration.load_profile_blocks`)
 
-The five defaults (`night`, `morning`, `afternoon`, `evening_peak`, `late_evening`) cover `00–07`, `07–12`, `12–17`, `17–21`, and `21–24`. You can adjust hours and `default_w`/`min_w`/`max_w` as long as the blocks cover `[0, 24)` contiguously with no gaps or overlaps.
+The five defaults (`night`, `morning`, `afternoon`, `evening_peak`, `late_evening`) cover `00–07`, `07–12`, `12–17`, `17–21`, and `21–24`, calibrated daily using recency-weighted `P25`/`P50`/`P75` quantiles (`load_profile_recency_half_life_days: 5.0`, Tukey trimean for LP load, `P75` for Pass 2 PV unmasking). You can adjust hours and `default_w`/`min_w`/`max_w` as long as the blocks cover `[0, 24)` contiguously with no gaps or overlaps.
 
 #### Homey & Optional Sensors (`homey`)
 

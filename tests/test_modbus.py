@@ -10,6 +10,7 @@ import pytest
 from venuspilot.config import BatteryConfig, ModbusConfig
 from venuspilot.modbus import (
     FORCE_MODE_CHARGE,
+    FORCE_MODE_DISCHARGE,
     FORCE_MODE_STOP,
     REG_AC_POWER,
     REG_AC_VOLTAGE,
@@ -18,6 +19,7 @@ from venuspilot.modbus import (
     REG_BATT_SOC,
     REG_BATT_VOLTAGE,
     REG_FORCE_CHARGE_W,
+    REG_FORCE_DISCHARGE_W,
     REG_FORCE_MODE,
     REG_INVERTER_STATE,
     REG_MAX_CHARGE_W,
@@ -78,6 +80,7 @@ class _FakeModbusClient:
             REG_FORCE_MODE: FORCE_MODE_STOP,
             REG_TARGET_SOC: 100,
             REG_FORCE_CHARGE_W: 800,
+            REG_FORCE_DISCHARGE_W: 800,
             REG_USER_WORK_MODE: WORK_MODE_SELF_CONSUMPTION,
             REG_MAX_CHARGE_W: 800,
             REG_MAX_DISCHARGE_W: 800,
@@ -781,3 +784,44 @@ async def test_commit2_modbus_soc_65535_guard_is_settled_full_drift_reset_sentin
     assert mon.observe(soc_pct=99.0, ac_power_w=75, now_mono=120.0) is False  # deadband keeps streak=1!
     assert mon.observe(soc_pct=99.0, ac_power_w=100, now_mono=180.0) is False  # streak hits 2 -> resets!
     assert mon._taper_since_mono is None
+
+
+@pytest.mark.asyncio
+async def test_export_mode_modbus_write_sequence_readback_and_min_soc_reset() -> None:
+    """EXPORT writes 42021 before 42010=2, verifies read-back, accepts min-SoC auto-stop, and exits cleanly."""
+    fake = _FakeModbusClient()
+    fake.regs[REG_BATT_SOC] = 75
+    driver = MarstekModbusDriver(
+        ModbusConfig(dry_run=False, readback_delay_s=0.0, readback_retries=2, inter_request_delay_ms=0),
+        BatteryConfig(min_soc_pct=12.0, max_discharge_w=800),
+        client=fake,
+    )
+
+    # 1. Enter EXPORT at 650 W -> writes 42021=650, 42000=0x55AA, 42010=2 in strict order
+    ok, did_write = await driver.apply_mode(
+        ModeCommand(mode=BatteryMode.EXPORT, discharge_power_w=650, reason="Peak export")
+    )
+    assert ok is True
+    assert did_write is True
+    assert fake.writes == [
+        (REG_FORCE_DISCHARGE_W, 650),
+        (REG_RS485_CONTROL, RS485_ENABLE),
+        (REG_FORCE_MODE, FORCE_MODE_DISCHARGE),
+    ]
+
+    # 2. Auto-reset of 42010 -> 0 at min_soc_pct (12%) is NOT treated as drift!
+    fake.regs[REG_BATT_SOC] = 12
+    fake.regs[REG_FORCE_MODE] = FORCE_MODE_STOP
+    tel = await driver.poll(now_mono=100.0)
+    assert tel.force_discharge_power_reg == 650
+    assert driver.consume_drift() is False
+
+    # 3. Leaving EXPORT to HOLD writes 42010=0 BEFORE 42000=0x55BB
+    fake.regs[REG_BATT_SOC] = 60
+    fake.regs[REG_FORCE_MODE] = FORCE_MODE_DISCHARGE
+    fake.writes.clear()
+    ok_exit, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.HOLD), force=True)
+    assert ok_exit is True
+    idx_42010 = next(i for i, (addr, val) in enumerate(fake.writes) if addr == REG_FORCE_MODE and val == FORCE_MODE_STOP)
+    idx_42000 = next(i for i, (addr, val) in enumerate(fake.writes) if addr == REG_RS485_CONTROL and val == RS485_DISABLE)
+    assert idx_42010 < idx_42000

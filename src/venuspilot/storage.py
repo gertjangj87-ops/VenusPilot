@@ -359,6 +359,7 @@ class Storage:
         self,
         profile: dict[str, float],
         *,
+        quantiles: dict[str, dict[str, float]] | None = None,
         calibrated_blocks: list[str] | None = None,
         base_load_w: float | None = None,
         now_utc: datetime | None = None,
@@ -366,6 +367,8 @@ class Storage:
         items: list[tuple[str, float | None, str | None]] = [
             ("load_profile_w", None, json.dumps(profile)),
         ]
+        if quantiles is not None:
+            items.append(("load_profile_quantiles", None, json.dumps(quantiles)))
         if calibrated_blocks is not None:
             items.append(("load_profile_calibrated_blocks", None, json.dumps(sorted(set(calibrated_blocks)))))
         if base_load_w is not None:
@@ -401,8 +404,49 @@ class Storage:
                 logger.warning("Corrupt load_profile_w JSON in calibration_state; using defaults")
         return profile
 
+    def load_load_profile_quantiles(
+        self,
+        cfg: CalibrationConfig,
+        fallback_profile: dict[str, float],
+    ) -> dict[str, dict[str, float]]:
+        """Load persisted P25/P50/P75 load profile quantiles per block, clamped and monotonic."""
+        result: dict[str, dict[str, float]] = {
+            blk.name: {
+                "p25": round(float(fallback_profile.get(blk.name, blk.default_w)), 1),
+                "p50": round(float(fallback_profile.get(blk.name, blk.default_w)), 1),
+                "p75": round(float(fallback_profile.get(blk.name, blk.default_w)), 1),
+            }
+            for blk in cfg.load_profile_blocks
+        }
+        raw = self.get_state_text("load_profile_quantiles")
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    for blk in cfg.load_profile_blocks:
+                        entry = parsed.get(blk.name)
+                        if not isinstance(entry, dict):
+                            continue
+                        p25_r = entry.get("p25")
+                        p50_r = entry.get("p50")
+                        p75_r = entry.get("p75")
+                        if p25_r is None or p50_r is None or p75_r is None:
+                            continue
+                        vals = [float(p25_r), float(p50_r), float(p75_r)]
+                        if all(math.isfinite(v) for v in vals):
+                            clamped = sorted(max(blk.min_w, min(blk.max_w, v)) for v in vals)
+                            result[blk.name] = {
+                                "p25": round(clamped[0], 1),
+                                "p50": round(clamped[1], 1),
+                                "p75": round(clamped[2], 1),
+                            }
+            except (json.JSONDecodeError, TypeError, ValueError):
+                logger.warning("Corrupt load_profile_quantiles JSON in calibration_state; using fallback")
+        return result
+
     def load_calibration(self, cfg: CalibrationConfig) -> CalibrationSnapshot:
         profile = self.load_load_profile(cfg)
+        quantiles = self.load_load_profile_quantiles(cfg, profile)
         night_blk = cfg.night_block
         night_name = night_blk.name
         has_profile_json = self.get_state_row("load_profile_w") is not None
@@ -454,6 +498,7 @@ class Storage:
             pv_factor=pv_factor,
             measured_rte=measured_rte,
             load_profile_w=profile,
+            load_profile_quantiles=quantiles,
             last_full_balance_at=_parse_iso(self.get_state_text("last_full_balance_at")),
             rte_anchor_ts=_parse_iso(self.get_state_text("rte_anchor_ts")),
             rte_anchor_soc=float(anchor_soc_row["value_num"])

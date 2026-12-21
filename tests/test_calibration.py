@@ -790,9 +790,9 @@ def test_storage_schema_migration_backup_7d_retention_and_cli_report(tmp_path) -
         assert "Gross (€)" in report
         assert "Net (€)" in report
         assert "2026-12-11" in report
-        # Day 2026-12-11: gross +1.50, discharged 5.0 kWh * 0.06 = 0.30 -> net +1.20
+        # Day 2026-12-11: gross +1.50, discharged 5.0 kWh * 0.02 = 0.10 -> net +1.40
         assert "+1.50" in report
-        assert "+1.20" in report
+        assert "+1.40" in report
         assert "14" in report
         assert "45" in report
         assert "3.0 days ago" in report
@@ -864,5 +864,76 @@ def test_commit2_storage_load_calibration_nan_clamping_and_corrupt_iso() -> None
             ac_power_w=0, soc_is_clean=True,
         )
         assert upd is False and rte == cfg.rte_min
+    finally:
+        st.close()
+
+
+def test_load_profile_recency_weighted_p25_p50_p75_and_export_savings() -> None:
+    """Recency-weighted P25/P50/P75 prioritizes recent days, resists 1 outlier, and splits export savings."""
+    from zoneinfo import ZoneInfo
+
+    from venuspilot.calibration import compute_savings_eur
+
+    st = Storage(":memory:")
+    cfg = CalibrationConfig(load_profile_window_days=7, load_profile_recency_half_life_days=5.0)
+    tz = ZoneInfo("Europe/Amsterdam")
+    now_local = datetime(2027, 7, 20, 3, 15, tzinfo=tz)
+    now_utc = now_local.astimezone(timezone.utc)
+    try:
+        # 7 days: older 4 days afternoon=400W, newest 3 days afternoon=1000W (heatwave shift!),
+        # and evening_peak has 1 extreme 2500W sauna on the VERY NEWEST day (must NOT hijack P25/P50/P75!)
+        for age_days in range(1, 8):
+            d_local = now_local.date() - timedelta(days=age_days)
+            day_start = datetime(d_local.year, d_local.month, d_local.day, 0, 0, tzinfo=tz)
+            for q in range(96):
+                t_local = day_start + timedelta(minutes=15 * q)
+                hr = t_local.hour
+                if 12 <= hr < 17:
+                    load_w = 1000.0 if age_days <= 3 else 400.0
+                elif 17 <= hr < 21:
+                    load_w = 2500.0 if age_days == 1 else 600.0
+                else:
+                    load_w = 350.0
+                st.upsert_telemetry_15m(
+                    t_local.astimezone(timezone.utc),
+                    grid_avg_w=load_w,
+                    pv_actual_w=0.0,
+                    pv_forecast_raw_w=0.0,
+                    batt_ac_avg_w=0.0,
+                    ev_charging=False,
+                )
+
+        prof = calibrate_load_profile_w(st, cfg, tz_name="Europe/Amsterdam", now_utc=now_utc)
+        snap = st.load_calibration(cfg)
+
+        # Afternoon: recent 3 days (weight ~55%) pull P50 up to 1000W (faster adaptation than unweighted!)
+        aft_q = snap.load_profile_quantiles["afternoon"]
+        assert aft_q["p25"] <= aft_q["p50"] <= aft_q["p75"]
+        assert aft_q["p50"] > 700.0
+        assert aft_q["p75"] == pytest.approx(1000.0, abs=1.0)
+        assert prof["afternoon"] == pytest.approx(
+            0.25 * aft_q["p25"] + 0.50 * aft_q["p50"] + 0.25 * aft_q["p75"], abs=0.2
+        )
+
+        # Evening peak: single newest-day sauna (weight ~20.8% < 25%) does NOT hijack P25 or P50!
+        eve_q = snap.load_profile_quantiles["evening_peak"]
+        assert eve_q["p25"] == pytest.approx(600.0, abs=1.0)
+        assert eve_q["p50"] == pytest.approx(600.0, abs=1.0)
+        assert eve_q["p75"] < 1200.0  # Resists jumping all the way to 2500W outlier!
+
+        # Export savings accounting: discharging 800 W while house uses 300 W -> 500 W net export (-500 W grid)
+        # House 0.075 kWh valued at buy (€0.50), export 0.125 kWh valued at sell (€0.30)
+        rows = [
+            {
+                "batt_ac_avg_w": -800.0,
+                "grid_avg_w": -500.0,
+                "price_buy_eur": 0.50,
+                "price_sell_eur": 0.30,
+            }
+        ]
+        sav, chg, dis = compute_savings_eur(rows)
+        assert chg == 0.0
+        assert dis == pytest.approx(0.20, abs=1e-4)
+        assert sav == pytest.approx(0.075 * 0.50 + 0.125 * 0.30, abs=1e-4)
     finally:
         st.close()

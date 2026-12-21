@@ -20,12 +20,13 @@ Control is split cleanly into two independent layers:
 
 ### Deterministic Math Instead of AI
 
-Planning is not a black box, but a deterministic Linear Program (SciPy HiGHS). Every quarter-hour accounts for real costs: round-trip conversion loss (`measured_rte`), battery wear (`€ 0.06/kWh` discharged), an extra arbitrage margin on grid charging (`€ 0.02/kWh`), and separate buy and export tariffs (including negative prices). The battery only charges from the grid when the price spread genuinely covers those costs.
+Planning is not a black box, but a deterministic Linear Program (SciPy HiGHS). Every quarter-hour accounts for real costs: round-trip conversion loss (`measured_rte`), battery wear (`€ 0.02/kWh` discharged), an extra arbitrage margin on grid charging and grid export (`€ 0.01/kWh`), and separate buy and export tariffs (including negative prices). The battery only charges from or exports to the grid when the price spread genuinely covers those costs.
 
-For each 15-minute slot, VenusPilot selects one of four modes:
+For each 15-minute slot, VenusPilot selects one of five modes:
 
 - **Charge (`CHARGE`):** draw cheap or negatively priced grid power for a pricier peak later, limited to what still fits alongside expected solar surplus.
 - **Discharge (`DISCHARGE`):** run self-consumption during the most expensive quarters of the day (while still absorbing unexpected PV surplus automatically).
+- **Export (`EXPORT`):** actively feed stored power back to the grid via Force Discharge (`42010 = 2`, `42021 = W`) during rare, genuinely lucrative price spikes where export revenue beats charge/opportunity cost + RTE + wear + margin (`allow_grid_export_arbitrage: true`).
 - **Hold (`HOLD`):** preserve stored charge for pricier hours later. If unexpected solar surplus appears, it is still stored automatically.
 - **EV Pause (`EV_PAUSE`):** engages immediately (`< 1 s`) when the EV charger starts so the home battery does not discharge into the car with double conversion losses.
 
@@ -33,7 +34,7 @@ Small price fluctuations around the economic boundary are ignored (`mode_hystere
 
 ### Self-Adapting Calibration
 
-There are no weekly schedules or holiday calendars to maintain. Using the past 7 completed days, VenusPilot learns typical consumption across five daily blocks: `night` (00–07), `morning` (07–12), `afternoon` (12–17), `evening_peak` (17–21), and `late_evening` (21–24). A single night dining out or a heavy laundry day barely shifts the median, whereas running air conditioning every afternoon during a heatwave adapts the plan within a few days. In the same way, it tracks real solar yield versus the weather forecast (`pv_factor`) and real round-trip efficiency (`measured_rte`).
+There are no weekly schedules or holiday calendars to maintain. Using the past 7 completed days (with exponential recency weighting, half-life 5 days), VenusPilot learns recency-weighted `P25`/`P50`/`P75` consumption across five daily blocks: `night` (00–07), `morning` (07–12), `afternoon` (12–17), `evening_peak` (17–21), and `late_evening` (21–24), feeding Tukey's trimean (`0.25·P25 + 0.50·P50 + 0.25·P75`) into the LP and `P75` into PV unmasking. A single night dining out or a heavy laundry day barely shifts the profile, whereas running air conditioning every afternoon during a heatwave adapts the plan within a few days. In the same way, it tracks real solar yield versus the weather forecast (`pv_factor`) and real round-trip efficiency (`measured_rte`).
 
 ### Local and Safe
 
@@ -53,9 +54,9 @@ The stack consists of three Docker containers:
    Emulates a virtual Marstek CT002 over UDP using `http://127.0.0.1:8081/api/p1`. The Marstek runs in native *Self-Consumption* mode and tracks zero grid export in roughly 0.6–1.0 seconds.
 3. **`venuspilot`** (port `8080` + SQLite WAL)
    - Fetches 15-minute EPEX prices (96 quarters/day via EnergyZero Public v1) and Open-Meteo 15m GTI forecasts, caching both in SQLite so restarts during external API outages continue planning seamlessly.
-   - Solves the 36-hour LP every 15 minutes (`:00/:15/:30/:45 + 3s`) and on EV events in AC-dischargeable kWh (`0..4.70 kWh` over `12%..100%` SoC). Pre-configured for 2027 Zonneplan tariffs (`1.21 * epex + 0.1265` buy, `epex + 0.0200` export) and `€ 0.06/kWh` wear per discharged kWh (`allow_grid_export_arbitrage` is fail-closed disabled at 800 W).
-   - Drives the Marstek via Modbus TCP (`:502`, with `timeout=2s`, `retries=0`, `reconnect_delay=0`, and TCP keepalives) with `42011 TARGET_SOC` crash safety, per-register write-on-change, read-back verification, drift circuit breaker, BMS 0% glitch filtering, and 7–14 day 100% cell balancing.
-   - Calibrates the 5-block load profile (`load_profile_w`, median of 7 daily means), physical `pv_factor`, and SoC-compensated `measured_rte` in SQLite (WAL, 4 tables incl. bounded `event_log`), with automated daily backups at `03:20` (7-day retention).
+   - Solves the 36-hour LP every 15 minutes (`:00/:15/:30/:45 + 3s`) and on EV events in AC-dischargeable kWh (`0..4.70 kWh` over `12%..100%` SoC). Pre-configured for 2027 Zonneplan tariffs (`1.21 * epex + 0.1265` buy, `epex + 0.0200` export), `€ 0.02/kWh` wear per discharged kWh, `€ 0.01/kWh` arbitrage safety margin, and split house-offset vs. grid-export trading (`allow_grid_export_arbitrage: true`).
+   - Drives the Marstek via Modbus TCP (`:502`, with `timeout=2s`, `retries=0`, `reconnect_delay=0`, and TCP keepalives) with `42011 TARGET_SOC` crash safety, Force Discharge (`42010=2` / `42021=W`) for `EXPORT`, per-register write-on-change, read-back verification, drift circuit breaker, BMS 0% glitch filtering, and 7–14 day 100% cell balancing.
+   - Calibrates the 5-block load profile (`load_profile_w`, recency-weighted `P25`/`P50`/`P75` Tukey trimean over 7 daily means), physical `pv_factor`, and SoC-compensated `measured_rte` in SQLite (WAL, 4 tables incl. bounded `event_log`), with automated daily backups at `03:20` (7-day retention).
    - Pushes 7 fields (`Base load` = `night` block) to a Homey Advanced Virtual Device via a Homey Local API Key, serves `/schedule` as a single-request, zero-`innerHTML` iframe widget for Homey Dashboard, and exposes bounded logs (`GET /api/logs`) plus interactive Swagger UI (`/docs`).
 
 ## HTTP API & Interactive Swagger (`/docs`)
@@ -70,14 +71,14 @@ VenusPilot serves its local LAN API on port `8080` with interactive OpenAPI docu
 | `GET /schedule` | No | Self-contained HTML/SVG dashboard iframe for Homey |
 | `GET /api/logs` | Yes | Query bounded in-memory ring buffer (`memory`) & SQLite `event_log` (`db`) with secret masking |
 | `POST /api/ev` | Yes | EV charging start (`EV_PAUSE` `< 1 s`) / stop (`45 s` debounce) webhook |
-| `POST /api/override` | Yes | Temporary manual override (`AUTO`, `CHARGE`, `HOLD`, `DISCHARGE`) |
+| `POST /api/override` | Yes | Temporary manual override (`AUTO`, `CHARGE`, `HOLD`, `DISCHARGE`, `EXPORT`) |
 | `GET /docs`, `/redoc`, `/openapi.json` | No | Interactive Swagger UI, ReDoc, and OpenAPI JSON schema |
 
 ## Documentation
 
 - **[Installation & Configuration Guide](docs/installation_and_configuration.md):** comprehensive step-by-step setup for Marstek Venus E 3.0, Homey Energy Dongle, Docker/Proxmox, `.env`, `config.yaml`, AstraMeter, Homey AVD & Flows, Shadow Mode checklist, going live, backups, and troubleshooting.
 - **[Architecture & Control Reference](docs/architecture_and_control.md):** deep technical specification covering the three layers, DSMR/CRC16, 2027 tariff formulas, LP formulation, multi-pass mode mapping & PV unmasking, Modbus TCP register map & write sequences, watchdogs, cell balancing, calibration, and failure modes.
-- **[Comprehensive Simulation Report & Parameter Study](docs/simulation_report.md):** calibrated Dutch closed-loop simulation across 57 scenarios (~428,500 15-min LP solves) comparing 1/2/4-person households, 1–3 batteries (800 W & unrestricted), with/without PV, 21 parameter sensitivities, and 6 SVG charts, reproducible via `python scripts/simulate.py`.
+- **[Comprehensive Simulation Report & Parameter Study](docs/simulation_report.md):** calibrated Dutch closed-loop simulation across 59 scenarios (~444,700 15-min LP solves) comparing 1/2/4-person households, 1–3 batteries (800 W & unrestricted), with/without PV, 23 parameter sensitivities (including `EXPORT` trading and `0.00–0.10` wear hurdles), and 6 SVG charts, reproducible via `python scripts/simulate.py`.
 - **[Git Way of Working & Release Process](docs/git_workflow.md):** lightweight `main` / `develop` branching model, Release Candidate (`v0.1.0-rc.x`) to `v1.0.0` versioning, Proxmox tag deployment & rollback, and CI guidelines.
 - **[Nederlandse documentatie](docs/nl/README.md):** [Installatie & Configuratie (NL)](docs/nl/installation_and_configuration.md) · [Technische documentatie (NL)](docs/nl/architecture_and_control.md).
 
