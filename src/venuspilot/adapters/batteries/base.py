@@ -41,6 +41,9 @@ class BatteryDriver(Protocol):
     @property
     def drift_circuit_open(self) -> bool: ...
 
+    @property
+    def uptime_pct(self) -> float: ...
+
     async def poll(self, *, now_mono: float | None = None) -> BatteryTelemetry: ...
 
     async def apply_mode(

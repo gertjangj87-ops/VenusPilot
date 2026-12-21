@@ -964,8 +964,8 @@ async def test_epex_pv_sqlite_cache_boot_restore_corrupt_json_and_operational_co
     async def _fail_pv(*_args, **_kwargs):
         raise httpx.ConnectError("Open-Meteo down")
 
-    monkeypatch.setattr("venuspilot.scheduler.fetch_epex_prices", _fail_epex)
-    monkeypatch.setattr("venuspilot.scheduler.fetch_pv_forecast", _fail_pv)
+    monkeypatch.setattr(engine.prices, "fetch_prices", _fail_epex)
+    monkeypatch.setattr(engine.solar, "fetch_forecast", _fail_pv)
 
     # Also exercise operational counters (Modbus write count, BMS glitch count, P1 stale seconds)
     engine.modbus._write_register_calls += 7

@@ -58,6 +58,10 @@ class SimulatedBatteryDriver:
     def drift_circuit_open(self) -> bool:
         return False
 
+    @property
+    def uptime_pct(self) -> float:
+        return 100.0 if self.poll_attempts == 0 else round(100.0 * self.poll_successes / self.poll_attempts, 1)
+
     def consume_drift(self) -> bool:
         return False
 

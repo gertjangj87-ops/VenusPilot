@@ -1,0 +1,24 @@
+# Example uni-meter configuration (HOCON) reading VenusPilot's standalone p1-bridge.
+# Copy to `config/uni-meter/uni-meter.conf` and set `COMPOSE_PROFILES=p1-bridge,uni-meter` in `.env`.
+#
+# Documentation: https://github.com/sdeigm/uni-meter
+
+uni-meter {
+  output = "uni-meter.output-devices.shelly-pro3em"
+  input = "uni-meter.input-devices.http"
+
+  output-devices {
+    shelly-pro3em {
+      udp-port = 1010
+      udp-interface = "0.0.0.0"
+    }
+  }
+
+  input-devices {
+    http {
+      url = "http://127.0.0.1:8081/api/p1"
+      polling-interval = 1s
+      power-json-path = "$.power_w"
+    }
+  }
+}
