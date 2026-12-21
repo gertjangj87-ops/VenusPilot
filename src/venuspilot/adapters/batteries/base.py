@@ -1,0 +1,66 @@
+"""Base Protocol and capability descriptors for battery adapters."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Protocol, runtime_checkable
+
+from venuspilot.core.models import BatteryTelemetry
+from venuspilot.core.safety import BalanceMonitor, ModeCommand, SocGlitchFilter
+
+
+@dataclass(frozen=True)
+class BatteryCapabilities:
+    """Declares what hardware features a `BatteryDriver` supports.
+
+    Core planning & safety adapt automatically to these capabilities without
+    vendor-specific conditionals in `core/planner.py` or `core/scheduler.py`.
+    """
+
+    supports_export: bool = True
+    supports_target_soc_hardware: bool = True
+    absorbs_pv_in_hold: bool = True
+    min_power_step_w: int = 50
+
+
+@runtime_checkable
+class BatteryDriver(Protocol):
+    """Protocol implemented by every home-battery adapter.
+
+    Required sign convention:
+      - `ac_power_w > 0`: charging from AC
+      - `ac_power_w < 0`: discharging to AC
+    """
+
+    capabilities: BatteryCapabilities
+    soc_filter: SocGlitchFilter
+    balance_monitor: BalanceMonitor
+    poll_attempts: int
+    poll_successes: int
+
+    @property
+    def drift_circuit_open(self) -> bool: ...
+
+    async def poll(self, *, now_mono: float | None = None) -> BatteryTelemetry: ...
+
+    async def apply_mode(
+        self,
+        cmd: ModeCommand,
+        *,
+        force: bool = False,
+        now_mono: float | None = None,
+    ) -> tuple[bool, bool]: ...
+
+    def check_outage(self, *, now_mono: float | None = None) -> tuple[bool, float]: ...
+
+    def consume_drift(self) -> bool: ...
+
+    def consume_drift_circuit_alert(self) -> bool: ...
+
+    def consume_write_register_calls(self) -> int: ...
+
+    def can_attempt_drift_recovery(self, *, now_mono: float | None = None) -> bool: ...
+
+    def reset_drift_circuit_breaker(self) -> None: ...
+
+    async def close(self) -> None: ...
