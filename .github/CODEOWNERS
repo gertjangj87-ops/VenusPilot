@@ -1,0 +1,6 @@
+# Default repository owners
+* @gertjangj87-ops
+
+# Community adapter maintainers can be added per adapter folder below, e.g.:
+# /src/venuspilot/adapters/batteries/my_battery/ @github-handle
+# /src/venuspilot/adapters/smarthome/home_assistant/ @github-handle

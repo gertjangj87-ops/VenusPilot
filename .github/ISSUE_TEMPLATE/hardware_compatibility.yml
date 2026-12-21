@@ -1,0 +1,25 @@
+name: Hardware Compatibility Report
+description: Report a tested battery, firmware version, dongle, or virtual meter setup
+labels: ["compatibility"]
+body:
+  - type: input
+    id: hardware
+    attributes:
+      label: Battery model & firmware version
+      placeholder: e.g. Marstek Venus E 3.0 — Firmware V146
+    validations:
+      required: true
+  - type: input
+    id: meter_setup
+    attributes:
+      label: Real-time meter & smart-meter setup
+      placeholder: e.g. Homey Energy Dongle + p1-bridge + AstraMeter (CT002)
+    validations:
+      required: true
+  - type: textarea
+    id: probe_results
+    attributes:
+      label: Probe & Shadow Mode results
+      description: Did `probe-battery --test-neutral --test-charge-order` succeed? Any quirks to document?
+    validations:
+      required: true

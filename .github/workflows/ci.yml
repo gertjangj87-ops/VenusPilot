@@ -66,7 +66,14 @@ jobs:
           python -c '
           import pathlib, re, sys
           errs = []
-          for p in [pathlib.Path("README.md"), *sorted(pathlib.Path("docs").rglob("*.md"))]:
+          md_files = [
+              pathlib.Path("README.md"),
+              pathlib.Path("CONTRIBUTING.md"),
+              *sorted(pathlib.Path("docs").rglob("*.md")),
+              *sorted(pathlib.Path("deploy").rglob("*.md")),
+              *sorted(pathlib.Path("src/venuspilot/adapters").rglob("*.md")),
+          ]
+          for p in md_files:
               lines = p.read_text(encoding="utf-8").splitlines()
               fence_ticks = 0
               fence_lang = ""

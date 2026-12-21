@@ -1,0 +1,30 @@
+name: Bug Report
+description: Report an unexpected error, wrong mode decision, or crash
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: VenusPilot version / tag
+      placeholder: e.g. v0.1.0-rc.3
+    validations:
+      required: true
+  - type: input
+    id: adapters
+    attributes:
+      label: Configured adapters & hardware
+      placeholder: e.g. marstek_venus_e3 (FW V144), energyzero_nl, open_meteo, p1_bridge_http, homey
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or `/api/logs` output (remove secrets!)
+      render: shell

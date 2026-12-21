@@ -1,23 +1,23 @@
 # VenusPilot — Git Way of Working & Release Process
 
-This repository controls a 24/7 home battery over Modbus TCP. The Git workflow is intentionally **KISS** (simple enough for a solo maintainer or small group, strict enough that untested experiments never land on the live Proxmox host).
+This repository controls 24/7 home batteries locally. The Git workflow is intentionally **KISS** (simple enough for solo maintainers and community contributors alike, strict enough that untested experiments never land on a live Docker host).
 
 ## 1. Branching Model
 
-We use two permanent branches (`main` and `develop`) plus short-lived topic branches:
+We use two permanent branches (`main` and `develop`) plus short-lived topic branches (and community Pull Requests targeting `develop`; see [CONTRIBUTING.md](../CONTRIBUTING.md)):
 
 ```mermaid
 flowchart LR
     D1["develop (next work)"] --> F1["feat/my-change or fix/bug"]
-    F1 -->|"CI green + merge"| D2["develop"]
-    D2 -->|"bump version + merge"| M1["main (tag v0.1.0-rc.2)"]
-    M1 -.->|"deploy pinned tag"| P["Proxmox Docker Host"]
+    F1 -->|"CI green + PR merge"| D2["develop"]
+    D2 -->|"bump version + merge"| M1["main (tag v0.1.0-rc.3)"]
+    M1 -.->|"deploy pinned tag"| P["Docker Host"]
     M1 -->|"urgent live bug only"| H1["hotfix/urgent-fix"]
-    H1 -->|"merge + tag"| M2["main (tag v0.1.0-rc.3)"]
+    H1 -->|"merge + tag"| M2["main (tag v0.1.0-rc.4)"]
     H1 -->|"merge back"| D3["develop"]
 ```
 
-| Branch | Purpose | Deployed to Proxmox? | Direct commits allowed? |
+| Branch | Purpose | Deployed to Host? | Direct commits allowed? |
 | :--- | :--- | :---: | :--- |
 | **`main`** | Always deployable. Holds the latest Release Candidate (`v0.1.0-rc.x`) or stable release (`v1.x.y`). | Yes (via Git tags) | Only release/merge commits; never untested experiments |
 | **`develop`** | Default integration branch for upcoming features, refactors, and field-test tuning. | Only intentionally during testing | Small verified fixes OK; prefer topic branches for multi-commit work |
@@ -46,9 +46,9 @@ VenusPilot follows **Semantic Versioning (SemVer)** for Git tags and matching **
 
 Do **not** tag `v1.0.0` until the software has been proven in real operation:
 
-1. `probe-modbus --test-neutral --test-charge-order` and `probe-homey` succeed on your actual Marstek Venus E 3.0 and Homey setup.
-2. At least **48 hours of Shadow Mode (`DRY_RUN=true`)** with clean logs, accurate 15m EPEX & PV fetches, working Homey AVD updates, and verified EV webhook handling.
-3. At least **1–2 weeks of live operation (`DRY_RUN=false`)** with confirmed Modbus read-back (no unexplained drift trips), realistic `report` / `regret` numbers, and verified daily SQLite backups (`03:20`).
+1. `probe-battery --test-neutral --test-charge-order` (and `probe-smarthome` if using a smart-home adapter) succeed on your actual hardware.
+2. At least **48 hours of Shadow Mode (`DRY_RUN=true`)** with clean logs, accurate 15m price & solar fetches, working status updates, and verified EV webhook handling.
+3. At least **1–2 weeks of live operation (`DRY_RUN=false`)** with confirmed read-back (no unexplained drift trips), realistic `report` / `regret` numbers, and verified daily SQLite backups (`03:20`).
 
 ---
 
@@ -154,16 +154,17 @@ git branch -d hotfix/modbus-register-fix
 
 ---
 
-## 6. Deploying & Rolling Back on Proxmox
+## 6. Deploying & Rolling Back on Your Docker Host
 
-On the Proxmox Docker host, deploy **explicit Git tags** rather than tracking `develop` blindly:
+On your Docker host (Linux VM, Raspberry Pi, mini-PC, or NAS), deploy **explicit Git tags** rather than tracking `develop` blindly:
 
 ```bash
 # Deploy a specific Release Candidate or release tag
 git fetch --tags origin
-git checkout v0.1.0-rc.1
-docker compose build p1-bridge
+git checkout v0.1.0-rc.3
+docker compose build venuspilot
 docker compose up -d
+# (Append --profile p1-bridge --profile astrameter if you use those sidecars)
 
 # Confirm the running version inside the container
 docker compose run --rm venuspilot python -m venuspilot.cli --version
@@ -171,11 +172,11 @@ docker compose run --rm venuspilot python -m venuspilot.cli --version
 
 ### Instant Rollback
 
-Because `.env`, `config/config.yaml`, `config/astrameter/config.ini`, and `data/` are git-ignored, rolling back to a previous tag is completely safe and takes under a minute:
+Because `.env`, `config/config.yaml`, `deploy/realtime_meter/astrameter/config.ini`, and `data/` are git-ignored, rolling back to a previous tag is completely safe and takes under a minute:
 
 ```bash
-git checkout v0.1.0-rc.1
-docker compose build p1-bridge
+git checkout v0.1.0-rc.2
+docker compose build venuspilot
 docker compose up -d
 ```
 
