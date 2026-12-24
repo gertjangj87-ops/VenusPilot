@@ -204,6 +204,32 @@ async def fetch_epex_prices(
             resp = await http.get(ENERGYZERO_PUBLIC_URL, params=params)
             resp.raise_for_status()
             slots = parse_energyzero_public_response(resp.json(), tariff)
+            tomorrow_key = local_tomorrow.strftime("%Y-%m-%d")
+            has_tomorrow = (
+                sum(1 for s in slots if s.start_utc.astimezone(tz).strftime("%Y-%m-%d") == tomorrow_key) >= 92
+            )
+            if not has_tomorrow and ts_now.astimezone(tz).hour >= 13:
+                try:
+                    tmrw_resp = await http.get(
+                        ENERGYZERO_PUBLIC_URL,
+                        params={
+                            "energyType": "ENERGY_TYPE_ELECTRICITY",
+                            "date": local_tomorrow.strftime("%d-%m-%Y"),
+                            "interval": "INTERVAL_QUARTER",
+                        },
+                    )
+                    tmrw_resp.raise_for_status()
+                    tmrw_slots = parse_energyzero_public_response(tmrw_resp.json(), tariff)
+                    merged = {s.start_utc.astimezone(timezone.utc): s for s in slots}
+                    for s in tmrw_slots:
+                        merged[s.start_utc.astimezone(timezone.utc)] = s
+                    slots = [merged[k] for k in sorted(merged)]
+                except Exception as tmrw_exc:
+                    logger.info(
+                        "EnergyZero tomorrow (%s) not available yet: %s",
+                        local_tomorrow.isoformat(),
+                        tmrw_exc,
+                    )
         except Exception as primary_exc:
             logger.warning(
                 "EnergyZero public 15m API failed (%s); falling back to legacy hourly endpoint",
