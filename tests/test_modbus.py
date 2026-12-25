@@ -970,3 +970,27 @@ async def test_gen3_register_map_reads_scaling_and_readback_glitch_filter() -> N
     )
     assert ok is False
     assert driver.soc_filter.last_valid_soc == pytest.approx(54.3)
+
+
+@pytest.mark.asyncio
+async def test_sign_mismatch_detection_between_30006_and_35100(caplog) -> None:
+    """Warn once when reg 30006 AC power sign contradicts reg 35100 inverter_state (charge/discharge)."""
+    fake = _FakeModbusClient()
+    fake.regs[REG_INVERTER_STATE] = 3  # 3 = discharging
+    fake.regs[REG_AC_POWER] = 750      # +750 W while discharging -> sign mismatch if ac_power_invert_sign=False!
+    driver = MarstekModbusDriver(
+        ModbusConfig(dry_run=True, ac_power_invert_sign=False, inter_request_delay_ms=0),
+        BatteryConfig(),
+        client=fake,
+    )
+    with caplog.at_level("WARNING", logger="venuspilot.modbus"):
+        await driver.poll(now_mono=10.0)
+        await driver.poll(now_mono=40.0)  # Second poll must NOT spam duplicate warning
+    assert driver.sign_mismatch_detected is True
+    mismatch_logs = [r for r in caplog.records if "sign mismatch" in r.message.lower()]
+    assert len(mismatch_logs) == 1
+
+    # Once sign matches (e.g. inverted properly -> -750 W while discharging), flag clears cleanly
+    driver.cfg = driver.cfg.model_copy(update={"ac_power_invert_sign": True})
+    await driver.poll(now_mono=70.0)
+    assert driver.sign_mismatch_detected is False

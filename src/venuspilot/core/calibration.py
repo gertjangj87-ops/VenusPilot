@@ -193,10 +193,12 @@ def calibrate_load_profile_w(
 
         raw_pv_actual = row.get("pv_actual_w")
         raw_pv_fc = row.get("pv_forecast_raw_w")
+        pv_active = False
         if raw_pv_actual is not None:
             pv_act_f = _finite_float(raw_pv_actual)
             if pv_act_f is None:
                 continue
+            pv_active = pv_act_f > 100.0
             p_house = grid_w + pv_act_f - batt_w
         else:
             if raw_pv_fc is not None:
@@ -209,7 +211,12 @@ def calibrate_load_profile_w(
                 continue
             p_house = grid_w - batt_w
 
-        if not math.isfinite(p_house) or p_house < 50.0:
+        # Avoid per-quarter truncation bias during variable clouds/PV lag: allow mild negative
+        # per-quarter timing noise (down to -300 W) when live PV > 100 W so symmetric lag errors
+        # cancel out across the multi-hour daily block mean, while still enforcing >= 50 W on
+        # dark quarters and on the final daily block mean.
+        min_quarter_w = -300.0 if pv_active else 50.0
+        if not math.isfinite(p_house) or p_house < min_quarter_w:
             continue
         if raw_batt is None and p_house > 2500.0:
             continue
@@ -223,10 +230,13 @@ def calibrate_load_profile_w(
     for (day_key, blk_name), vals in grouped.items():
         expected_q = expected_per_day_block.get((day_key, blk_name), 0)
         if expected_q > 0 and (len(vals) / expected_q) >= cfg.load_profile_min_day_coverage:
+            day_mean = float(np.mean(vals))
+            if not math.isfinite(day_mean) or day_mean < 50.0:
+                continue
             d_obj = date.fromisoformat(day_key)
             age_days = max(1, (local_today - d_obj).days)
             recency_weight = 0.5 ** ((age_days - 1) / half_life)
-            daily_means[blk_name].append((float(np.mean(vals)), recency_weight))
+            daily_means[blk_name].append((day_mean, recency_weight))
 
     def _compute_weighted_trimean_and_quantiles(
         samples: list[tuple[float, float]],
@@ -557,6 +567,15 @@ def calibrate_measured_rte(
 
     elapsed = ts_now - snap.rte_anchor_ts
     min_chg = max(float(cal_cfg.rte_min_charged_kwh), 1e-6)
+    if elapsed > timedelta(days=cal_cfg.rte_max_days):
+        logger.info(
+            "RTE anchor window exceeded rte_max_days (%d d; dChg=%.2f kWh); re-anchoring so "
+            "long-term standby self-discharge does not bias marginal measured_rte",
+            cal_cfg.rte_max_days,
+            delta_chg,
+        )
+        _set_anchor()
+        return old_rte, False
     if elapsed < timedelta(days=cal_cfg.rte_min_days) or delta_chg < min_chg or delta_chg <= 0.0:
         return old_rte, False
 

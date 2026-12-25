@@ -937,3 +937,65 @@ def test_load_profile_recency_weighted_p25_p50_p75_and_export_savings() -> None:
         assert sav == pytest.approx(0.075 * 0.50 + 0.125 * 0.30, abs=1e-4)
     finally:
         st.close()
+
+
+def test_pv_lag_negative_quarter_noise_does_not_bias_daytime_load_profile() -> None:
+    """Symmetric PV lag noise (-20 W / +420 W around true 200 W) cancels out instead of truncating at 50 W."""
+    from zoneinfo import ZoneInfo
+
+    st = Storage(":memory:")
+    cfg = CalibrationConfig(load_profile_window_days=7, load_profile_min_days=3)
+    tz = ZoneInfo("Europe/Amsterdam")
+    now_local = datetime(2027, 6, 15, 3, 15, tzinfo=tz)
+    now_utc = now_local.astimezone(timezone.utc)
+    try:
+        for age_days in range(1, 5):
+            d_local = now_local.date() - timedelta(days=age_days)
+            day_start = datetime(d_local.year, d_local.month, d_local.day, 0, 0, tzinfo=tz)
+            for q in range(96):
+                t_local = day_start + timedelta(minutes=15 * q)
+                if 12 <= t_local.hour < 17:
+                    # True house load = 200 W, PV = 2000 W, alternating +-220 W PV sampling lag
+                    # Even quarters: p_house = -20 W; odd quarters: p_house = +420 W -> exact mean = 200 W!
+                    pv_act = 2000.0
+                    grid_w = -2020.0 if (q % 2 == 0) else -1580.0
+                else:
+                    pv_act = 0.0
+                    grid_w = 350.0
+                st.upsert_telemetry_15m(
+                    t_local.astimezone(timezone.utc),
+                    grid_avg_w=grid_w,
+                    pv_actual_w=pv_act,
+                    pv_forecast_raw_w=pv_act,
+                    batt_ac_avg_w=0.0,
+                    ev_charging=False,
+                )
+
+        prof = calibrate_load_profile_w(st, cfg, tz_name="Europe/Amsterdam", now_utc=now_utc)
+        assert prof["afternoon"] == pytest.approx(200.0, abs=1.0)
+    finally:
+        st.close()
+
+
+def test_measured_rte_reanchors_after_rte_max_days_without_updating() -> None:
+    """A stale >rte_max_days winter window re-anchors cleanly so standby self-discharge never biases RTE."""
+    st = Storage(":memory:")
+    cfg = CalibrationConfig(rte_min_days=7, rte_max_days=21, rte_min_charged_kwh=15.0)
+    batt_cfg = BatteryConfig()
+    t0 = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+    try:
+        calibrate_measured_rte(
+            st, cfg, batt_cfg, current_soc_pct=50.0, current_chg_kwh=10.0, current_dis_kwh=8.0,
+            ac_power_w=0, soc_is_clean=True, now_utc=t0,
+        )
+        # 25 days later (> 21d max), even with 16 kWh charged and low apparent RTE from standby drain -> re-anchor only
+        t_late = t0 + timedelta(days=25)
+        rte, updated = calibrate_measured_rte(
+            st, cfg, batt_cfg, current_soc_pct=50.0, current_chg_kwh=26.0, current_dis_kwh=18.0,
+            ac_power_w=0, soc_is_clean=True, now_utc=t_late,
+        )
+        assert updated is False
+        assert rte == pytest.approx(0.80)
+        assert st.load_calibration(cfg).rte_anchor_ts == t_late
+    finally:
+        st.close()

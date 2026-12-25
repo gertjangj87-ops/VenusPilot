@@ -55,6 +55,7 @@ from venuspilot.core.logging_utils import (
 from venuspilot.core.models import (
     BatteryMode,
     BatteryTelemetry,
+    CalibrationSnapshot,
     PlanResult,
     PriceSlot,
     PvForecastSlot,
@@ -257,11 +258,27 @@ class QuarterAccumulator:
         else:
             grid_avg_w = self._avg(self.grid_samples)
 
+        batt_ac_avg_w = self._avg(self.batt_ac_samples)
+        if (
+            final
+            and batt_ac_avg_w is not None
+            and len(self.grid_samples) >= 6
+            and len(self.batt_ac_samples) < 0.5 * len(self.grid_samples)
+        ):
+            logger.warning(
+                "Discarding partial-quarter batt_ac_avg_w for %s (%d/%d polls); prevents mismatch "
+                "against full-quarter DSMR grid_avg_w",
+                self.slot_start.isoformat(),
+                len(self.batt_ac_samples),
+                len(self.grid_samples),
+            )
+            batt_ac_avg_w = None
+
         storage.upsert_telemetry_15m(
             self.slot_start,
             grid_avg_w=grid_avg_w,
             pv_actual_w=self._avg(self.pv_samples),
-            batt_ac_avg_w=self._avg(self.batt_ac_samples),
+            batt_ac_avg_w=batt_ac_avg_w,
             soc_start_pct=self.soc_start,
             soc_end_pct=self.soc_end,
             chg_kwh_counter=self.chg_kwh_counter,
@@ -397,6 +414,7 @@ class VenusPilotEngine:
         self._balanced_local_day: str | None = None
         self._last_calibration_day: str | None = self.storage.get_state_text("last_calibration_day")
         self._last_backup_day: str | None = self.storage.get_state_text("last_backup_day")
+        self._reset_rte_anchor_if_battery_type_changed()
         self._restore_simulator_state_sync()
         self._stop_event = asyncio.Event()
         self._os_watchdog_stop = threading.Event()
@@ -619,6 +637,30 @@ class VenusPilotEngine:
             return
         self.storage.set_state("balance_high_soc_elapsed_s", value_num=cur_s, now_utc=now_utc)
         self._persisted_balance_elapsed_s = cur_s
+
+    def _reset_rte_anchor_if_battery_type_changed(self) -> None:
+        """Clear RTE anchor when switching battery adapter type (e.g. simulator -> marstek_venus_e3)."""
+        cur_type = self.settings.battery.type
+        prev_type = self.storage.get_state_text("last_battery_type")
+        if prev_type is not None and prev_type != cur_type:
+            logger.info(
+                "Battery adapter type changed (%s -> %s); resetting RTE anchor so lifetime kWh "
+                "counters are never mixed across drivers",
+                prev_type,
+                cur_type,
+                extra={"event": "battery_type_change"},
+            )
+            self.storage.set_states_atomic(
+                [
+                    ("rte_anchor_ts", None, None),
+                    ("rte_anchor_soc", None, None),
+                    ("rte_anchor_chg_kwh", None, None),
+                    ("rte_anchor_dis_kwh", None, None),
+                    ("last_battery_type", None, cur_type),
+                ]
+            )
+        elif prev_type is None:
+            self.storage.set_state("last_battery_type", value_text=cur_type)
 
     def _restore_simulator_state_sync(self) -> None:
         if not getattr(self.battery.capabilities, "is_simulated", False):
@@ -1866,6 +1908,73 @@ class VenusPilotEngine:
                     cached["stale"] = True
             return cached
 
+    def _pv_summary_dict(
+        self,
+        *,
+        now_utc: datetime | None = None,
+        now_mono: float | None = None,
+        cal: CalibrationSnapshot | None = None,
+    ) -> dict[str, Any]:
+        """Compact solar PV summary (live push, current forecast, today/tomorrow kWh totals)."""
+        ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        ts_mono = now_mono if now_mono is not None else time.monotonic()
+        live_w = self._fresh_pv_w(now_mono=ts_mono)
+        pv_age_s: float | None = None
+        if self._latest_pv_mono is not None:
+            pv_age_s = round(max(0.0, ts_mono - self._latest_pv_mono), 1)
+
+        pv_factor = (
+            cal.pv_factor
+            if cal is not None
+            else self.storage.load_calibration(self.settings.calibration).pv_factor
+        )
+        cur_q = floor_quarter(ts_now)
+        fc_now_w: float | None = None
+        if cur_q in self._pv_forecast:
+            fc_now_w = round(max(0.0, self._pv_forecast[cur_q].raw_w * pv_factor), 1)
+        elif self.latest_plan is not None and self.latest_plan.slots:
+            fc_now_w = round(max(0.0, self.latest_plan.slots[0].pv_pred_w), 1)
+
+        local_today = ts_now.astimezone(self.tz).date()
+        local_tomorrow = local_today + timedelta(days=1)
+        today_pred_kwh = 0.0
+        tomorrow_pred_kwh = 0.0
+        for slot_dt, fc_slot in self._pv_forecast.items():
+            d_loc = slot_dt.astimezone(self.tz).date()
+            if d_loc == local_today:
+                today_pred_kwh += max(0.0, fc_slot.raw_w * pv_factor) * 0.25 / 1000.0
+            elif d_loc == local_tomorrow:
+                tomorrow_pred_kwh += max(0.0, fc_slot.raw_w * pv_factor) * 0.25 / 1000.0
+
+        day_start_local = datetime(local_today.year, local_today.month, local_today.day, 0, 0, tzinfo=self.tz)
+        day_end_local = day_start_local + timedelta(days=1)
+        today_rows = self.storage.get_telemetry_range(
+            day_start_local.astimezone(timezone.utc),
+            day_end_local.astimezone(timezone.utc),
+        )
+        today_actual_kwh: float | None = None
+        act_sum = 0.0
+        has_act = False
+        for row in today_rows:
+            v = row.get("pv_actual_w")
+            if v is not None and math.isfinite(float(v)):
+                has_act = True
+                act_sum += max(0.0, float(v)) * 0.25 / 1000.0
+        if has_act:
+            today_actual_kwh = round(act_sum, 2)
+
+        configured_kwp = round(sum(max(0.0, p.kwp) for p in self.settings.solar.planes), 2)
+        return {
+            "configured_kwp": configured_kwp,
+            "live_w": round(live_w, 1) if live_w is not None else None,
+            "age_s": pv_age_s,
+            "forecast_now_w": fc_now_w,
+            "today_pred_kwh": round(today_pred_kwh, 2),
+            "today_actual_kwh": today_actual_kwh,
+            "tomorrow_pred_kwh": round(tomorrow_pred_kwh, 2),
+            "pv_factor": round(pv_factor, 4),
+        }
+
     def _battery_status_dict(self, *, now_utc: datetime | None = None) -> dict[str, Any]:
         """Unified battery telemetry snapshot shared by `/api/live` and `/api/status`."""
         ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -1909,12 +2018,15 @@ class VenusPilotEngine:
         if grid_w is not None:
             if is_sim:
                 # Real P1 does not physically include the virtual battery, so house load is grid_w (+ pv_w)
-                home_net_load_w = round(grid_w + pv_w, 1) if pv_w is not None else round(grid_w, 1)
+                raw_home = (grid_w + pv_w) if pv_w is not None else max(0.0, grid_w)
+                home_net_load_w = round(raw_home, 1)
                 simulated_grid_w = round(grid_w + batt_ac_w, 1)
             elif pv_w is not None:
                 home_net_load_w = round(grid_w + pv_w - batt_ac_w, 1)
             else:
-                home_net_load_w = round(grid_w - batt_ac_w, 1)
+                home_net_load_w = round(max(0.0, grid_w - batt_ac_w), 1)
+
+        pv_summary = await asyncio.to_thread(self._pv_summary_dict, now_utc=now_utc, now_mono=now_mono)
 
         return {
             "timestamp_utc": now_utc.isoformat(),
@@ -1938,6 +2050,7 @@ class VenusPilotEngine:
             "p1": p1,
             "simulated_grid_w": simulated_grid_w,
             "latest_pv_w": pv_w,
+            "pv": pv_summary,
             "home_net_load_w": home_net_load_w,
             "home_load_includes_pv": pv_w is not None,
             "battery": self._battery_status_dict(now_utc=now_utc),
@@ -1970,6 +2083,7 @@ class VenusPilotEngine:
             "alarms": self.alarms_dict(),
             "battery": self._battery_status_dict(now_utc=now_utc),
             "p1": self.latest_p1,
+            "pv": self._pv_summary_dict(now_utc=now_utc, cal=cal),
             "calibration": {
                 "base_load_w": cal.base_load_w,
                 "load_profile_w": cal.load_profile_w,
@@ -2030,6 +2144,7 @@ class VenusPilotEngine:
                 "soc_pct": tel.soc_filtered_pct if tel else None,
                 "ac_power_w": tel.ac_power_w if tel else None,
             },
+            "pv": self._pv_summary_dict(cal=cal),
             "calibration": {
                 "base_load_w": cal.base_load_w,
                 "load_profile_w": cal.load_profile_w,
