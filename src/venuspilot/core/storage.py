@@ -228,16 +228,23 @@ class Storage:
             )
             return max(cur1.rowcount, 0) + max(cur2.rowcount, 0)
 
-    def backfill_insights_pv(self, rows: list[tuple[datetime, float]]) -> int:
-        """Backfill Homey PV power without ever overwriting existing live 15m data.
+    def backfill_pv_15m(self, rows: list[tuple[datetime, float]]) -> int:
+        """Backfill 15-minute PV power without ever overwriting existing live 15m data.
 
+        Filters out non-finite or negative values, then:
         1. `INSERT OR IGNORE` creates missing historical rows.
         2. Targeted `UPDATE ... WHERE pv_actual_w IS NULL` fills PV only on rows
            that did not yet have live-polled PV data.
         """
         if not rows:
             return 0
-        params = [(_iso(ts), val) for ts, val in rows]
+        params = [
+            (_iso(ts), float(val))
+            for ts, val in rows
+            if isinstance(val, (int, float)) and math.isfinite(float(val)) and float(val) >= 0.0
+        ]
+        if not params:
+            return 0
         with self._lock, self._conn:
             cur1 = self._conn.executemany(
                 "INSERT OR IGNORE INTO telemetry_15m (slot_start, pv_actual_w) VALUES (?, ?)",
@@ -248,6 +255,9 @@ class Storage:
                 [(val, key) for key, val in params],
             )
             return max(cur1.rowcount, 0) + max(cur2.rowcount, 0)
+
+    # Backwards-compatible alias for existing tests
+    backfill_insights_pv = backfill_pv_15m
 
     def has_any_modbus_telemetry(self) -> bool:
         """Return True once at least one telemetry row contains live Modbus battery power."""

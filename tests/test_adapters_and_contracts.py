@@ -11,7 +11,6 @@ import respx
 from contracts.battery_contract import BatteryDriverContractTests
 from contracts.meter_contract import MeterProviderContractTests
 from contracts.price_contract import PriceProviderContractTests
-from contracts.smarthome_contract import SmartHomeAdapterContractTests
 from contracts.solar_contract import SolarProviderContractTests
 from test_modbus import _FakeModbusClient
 from venuspilot.adapters.batteries.base import BatteryCapabilities
@@ -27,17 +26,13 @@ from venuspilot.adapters.registry import (
     create_battery_driver,
     create_meter_provider,
     create_price_provider,
-    create_smarthome_adapter,
     create_solar_provider,
     list_adapters,
 )
-from venuspilot.adapters.smarthome.homey.adapter import HomeySmartHomeAdapter
-from venuspilot.adapters.smarthome.none.adapter import NullSmartHomeAdapter
 from venuspilot.adapters.solar.none.provider import NullSolarProvider
 from venuspilot.adapters.solar.open_meteo.provider import OPEN_METEO_URL, OpenMeteoSolarProvider
 from venuspilot.core.config import (
     BatteryConfig,
-    HomeyConfig,
     LocationConfig,
     ModbusConfig,
     PvPlaneConfig,
@@ -153,17 +148,6 @@ class TestP1BridgeHttpMeterContract(MeterProviderContractTests):
         return provider, reading
 
 
-class TestHomeySmartHomeContract(SmartHomeAdapterContractTests):
-    def make_adapter(self) -> HomeySmartHomeAdapter:
-        # Unconfigured Homey adapter must safely no-op without raising
-        return HomeySmartHomeAdapter(HomeyConfig())
-
-
-class TestNullSmartHomeContract(SmartHomeAdapterContractTests):
-    def make_adapter(self) -> NullSmartHomeAdapter:
-        return NullSmartHomeAdapter()
-
-
 def test_registry_lists_all_builtin_adapters_and_rejects_unknown() -> None:
     grouped = list_adapters()
     assert {m.name for m in grouped["battery"]} >= {"marstek_venus_e3", "simulator"}
@@ -171,7 +155,7 @@ def test_registry_lists_all_builtin_adapters_and_rejects_unknown() -> None:
     assert {m.name for m in grouped["solar"]} >= {"open_meteo", "none"}
     assert {m.name for m in grouped["meter"]} >= {"p1_bridge_http"}
     assert {m.name for m in grouped["p1_source"]} >= {"homey_dongle_ws"}
-    assert {m.name for m in grouped["smarthome"]} >= {"homey", "none"}
+    assert "smarthome" not in grouped
 
     s = Settings.model_validate(
         {
@@ -179,14 +163,12 @@ def test_registry_lists_all_builtin_adapters_and_rejects_unknown() -> None:
             "prices": {"type": "energyzero_nl"},
             "solar": {"type": "none"},
             "meter": {"type": "p1_bridge_http"},
-            "smarthome": {"type": "none"},
         }
     )
     assert isinstance(create_battery_driver(s), SimulatedBatteryDriver)
     assert isinstance(create_price_provider(s), EnergyZeroNlPriceProvider)
     assert isinstance(create_solar_provider(s), NullSolarProvider)
     assert isinstance(create_meter_provider(s), P1BridgeHttpMeterProvider)
-    assert isinstance(create_smarthome_adapter(s), NullSmartHomeAdapter)
 
     s_bad = Settings.model_validate({"battery": {"type": "nonexistent_battery"}})
     with pytest.raises(KeyError, match="Unknown battery adapter"):
@@ -201,7 +183,6 @@ def test_config_supports_both_modular_schema_and_legacy_v01_backwards_compatibil
     assert modular.prices.type == "energyzero_nl"
     assert modular.solar.type == "open_meteo"
     assert modular.meter.type == "p1_bridge_http"
-    assert modular.smarthome.type == "homey"
 
     # 2. Legacy v0.1 flat config.yaml remains 100% compatible
     legacy_file = tmp_path / "legacy.yaml"
@@ -222,8 +203,6 @@ modbus:
   dry_run: false
 p1_bridge:
   venuspilot_p1_url: "http://custom-p1:8081/api/p1"
-homey:
-  base_url: "http://10.0.0.10"
 """,
         encoding="utf-8",
     )
@@ -232,7 +211,6 @@ homey:
     assert legacy.prices.tariff.buy_markup_eur_kwh == pytest.approx(0.025)
     assert legacy.modbus.host == "10.0.0.50"
     assert legacy.meter.url == "http://custom-p1:8081/api/p1"
-    assert legacy.homey.base_url == "http://10.0.0.10"
 
     # 3. Tariff model factory
     assert isinstance(build_tariff_model(TariffConfig(type="nl_dynamic_2027")), NlDynamic2027Tariff)
@@ -249,7 +227,6 @@ async def test_engine_honors_battery_capabilities_disabling_export(tmp_path) -> 
         {
             "battery": {"type": "simulator"},
             "solar": {"type": "none"},
-            "smarthome": {"type": "none"},
             "planner": {"allow_grid_export_arbitrage": True},
             "storage": {"db_path": str(tmp_path / "cap.db")},
         }

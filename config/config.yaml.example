@@ -98,42 +98,7 @@ meter:
     stale_http_mode: "503"       # "503" (fail-safe) or "zero" (HTTP 200 with 0 W)
     max_plausible_power_w: 30000.0
 
-# 5. Smart-Home & Notification Adapter (`adapters/smarthome/`)
-# Set `type: "none"` for standalone / headless operation (uses built-in /schedule + API).
-smarthome:
-  type: "homey"                  # Built-in: "homey" | "none"
-  options:
-    base_url: "http://192.168.1.10"
-    api_key: ""                  # Set via HOMEY_API_KEY in .env
-    avd_device_id: ""            # Set via HOMEY_AVD_DEVICE_ID in .env
-    push_interval_s: 60
-    homey_webhook_path: "/webhook"
-    alert_webhook_event: "venuspilot_alert"
-    alert_cooldown_s: 1800
-    homey_power_invert_sign: false
-    # Optional EV charger polling fallback (catches missed EV webhooks)
-    ev_device_id: ""
-    ev_power_capability: "measure_power"
-    ev_active_threshold_w: 500.0
-    ev_poll_interval_s: 600
-    ev_idle_poll_interval_s: 180
-    avd_capabilities:
-      soc: "measure_battery"
-      power: "measure_power"
-      mode: "string_mode"
-      base_load: "number_base_load"
-      pv_factor: "number_pv_factor"
-      rte: "number_rte"
-      savings_today: "number_savings_today"
-    insights:
-      grid_power_uri: ""
-      grid_power_id: ""
-      pv_power_uri: ""
-      pv_power_id: ""
-      pv_live_device_id: ""
-      pv_live_capability: "measure_power"
-
-# 6. Strategic LP Planner & EV Safety
+# 5. Strategic LP Planner & EV Safety
 planner:
   horizon_quarters: 144          # Up to 36 hours
   mode_threshold_kwh: 0.025      # Min. 25 Wh per 15 min (~100 W avg)

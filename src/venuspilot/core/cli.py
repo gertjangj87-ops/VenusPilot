@@ -1,4 +1,4 @@
-"""CLI diagnostics for VenusPilot (`probe-modbus`, `probe-homey`, `plan-once`, `report`, `regret`)."""
+"""CLI diagnostics for VenusPilot (`list-adapters`, `probe-battery`, `plan-once`, `report`, `regret`)."""
 
 from __future__ import annotations
 
@@ -6,10 +6,7 @@ import argparse
 import asyncio
 import logging
 from datetime import datetime, timezone
-from urllib.parse import quote
 from zoneinfo import ZoneInfo
-
-import httpx
 
 from venuspilot import __version__
 from venuspilot.adapters.registry import (
@@ -18,7 +15,6 @@ from venuspilot.adapters.registry import (
     list_adapters,
 )
 from venuspilot.core.config import Settings, load_settings
-from venuspilot.fetcher import fetch_homey_insights_7d
 from venuspilot.modbus import (
     FORCE_MODE_CHARGE,
     FORCE_MODE_STOP,
@@ -239,84 +235,6 @@ async def _cmd_plan_once(*, config_path: str | None, soc_pct: float, ev: bool) -
     return 0
 
 
-async def _cmd_probe_homey(*, config_path: str | None) -> int:
-    """Read-only diagnostic check for Homey Pro Local API token, AVD device, and Insights."""
-    settings = load_settings(config_path)
-    h = settings.homey
-    print("=== Homey Local API Probe (read-only) ===")
-    print(f"  Base URL     : {h.base_url or '(not set)'}")
-    print(f"  Webhook path : {h.homey_webhook_path} (event={h.alert_webhook_event})")
-    print(f"  AVD device   : {h.avd_device_id or '(not set)'}")
-
-    if not h.base_url or not h.api_key:
-        print("ERROR: Set HOMEY_BASE_URL and HOMEY_API_KEY in .env or config.yaml.")
-        return 1
-
-    base = h.base_url.rstrip("/")
-    headers = {"Authorization": f"Bearer {h.api_key}"}
-    exit_code = 0
-
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        # 1. Read-only check on Bearer token + AVD device capabilities
-        if h.avd_device_id:
-            url = f"{base}/api/manager/devices/device/{quote(h.avd_device_id, safe='')}"
-            try:
-                resp = await client.get(url, headers=headers)
-                resp.raise_for_status()
-                device = resp.json()
-                caps_obj = device.get("capabilitiesObj") or {}
-                print(f"  [OK] Bearer token valid; AVD found: {device.get('name', '?')!r}")
-                mapped = {
-                    "soc": h.avd_capabilities.soc,
-                    "power": h.avd_capabilities.power,
-                    "mode": h.avd_capabilities.mode,
-                    "base_load": h.avd_capabilities.base_load,
-                    "pv_factor": h.avd_capabilities.pv_factor,
-                    "rte": h.avd_capabilities.rte,
-                    "savings_today": h.avd_capabilities.savings_today,
-                }
-                for field_name, cap_id in mapped.items():
-                    if cap_id in caps_obj:
-                        val = caps_obj[cap_id].get("value")
-                        print(f"    - {field_name:<14} ({cap_id}): OK (current value={val!r})")
-                    else:
-                        print(f"    - {field_name:<14} ({cap_id}): MISSING on AVD!")
-                        exit_code = 1
-            except Exception as exc:
-                print(f"  [ERROR] AVD / Bearer token check failed ({url}): {exc}")
-                exit_code = 1
-        else:
-            # Generic read-only token check via devices list
-            url = f"{base}/api/manager/devices/device"
-            try:
-                resp = await client.get(url, headers=headers)
-                resp.raise_for_status()
-                data = resp.json()
-                count = len(data) if isinstance(data, dict) else 0
-                print(f"  [OK] Bearer token valid ({count} Homey devices visible; no AVD ID configured)")
-            except Exception as exc:
-                print(f"  [ERROR] Bearer token check failed ({url}): {exc}")
-                exit_code = 1
-
-        # 2. Read-only check on 1 Insights log (grid first, else pv)
-        ins = h.insights
-        target_uri = ins.grid_power_uri or ins.pv_power_uri
-        target_id = ins.grid_power_id or ins.pv_power_id
-        target_label = "grid_power" if ins.grid_power_uri else "pv_power"
-        if target_uri and target_id:
-            try:
-                rows = await fetch_homey_insights_7d(h, target_uri, target_id, client=client)
-                sample = f"latest={rows[-1][0].isoformat()} ({rows[-1][1]} W)" if rows else "empty"
-                print(f"  [OK] Insights ({target_label}: {target_uri}/{target_id}): {len(rows)} quarters ({sample})")
-            except Exception as exc:
-                print(f"  [ERROR] Insights check failed ({target_uri}/{target_id}): {exc}")
-                exit_code = 1
-        else:
-            print("  [SKIP] No Homey Insights URI/ID configured (optional)")
-
-    return exit_code
-
-
 def render_report(
     storage: Storage,
     settings: Settings,
@@ -453,7 +371,7 @@ def main() -> None:
     parser.add_argument("--config", default=None, help="Path to config.yaml")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("list-adapters", help="List all registered battery, price, solar, meter, and smart-home adapters")
+    sub.add_parser("list-adapters", help="List all registered battery, price, solar, and meter adapters")
 
     p_probe = sub.add_parser(
         "probe-modbus",
@@ -474,12 +392,6 @@ def main() -> None:
     p_plan = sub.add_parser("plan-once", help="Fetch live prices + solar forecast and display LP schedule")
     p_plan.add_argument("--soc", type=float, default=40.0, help="Current SoC (%) for simulation")
     p_plan.add_argument("--ev", action="store_true", help="Simulate active EV charging session")
-
-    sub.add_parser(
-        "probe-homey",
-        aliases=["probe-smarthome"],
-        help="Read-only check for smart-home API credentials, status device, and history",
-    )
 
     p_report = sub.add_parser(
         "report",
@@ -515,9 +427,6 @@ def main() -> None:
         raise SystemExit(rc)
     if args.command == "plan-once":
         rc = asyncio.run(_cmd_plan_once(config_path=args.config, soc_pct=args.soc, ev=args.ev))
-        raise SystemExit(rc)
-    if args.command in {"probe-homey", "probe-smarthome"}:
-        rc = asyncio.run(_cmd_probe_homey(config_path=args.config))
         raise SystemExit(rc)
     if args.command == "report":
         rc = _cmd_report(config_path=args.config, days=max(1, args.days))

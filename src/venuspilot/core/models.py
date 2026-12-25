@@ -179,19 +179,6 @@ class MeterReading:
 P1Reading = MeterReading
 
 
-@dataclass(frozen=True)
-class StatusSnapshot:
-    """Compact status payload pushed periodically to any `SmartHomeAdapter`."""
-
-    soc_pct: float
-    power_w: int  # Positive = charging, negative = discharging
-    mode_label: str
-    base_load_w: float
-    pv_factor: float
-    rte_pct: float
-    savings_today_eur: float
-
-
 @dataclass
 class CalibrationSnapshot:
     """Current self-calibrating model parameters stored in SQLite."""
