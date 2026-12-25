@@ -22,6 +22,7 @@ class BatteryCapabilities:
     supports_target_soc_hardware: bool = True
     absorbs_pv_in_hold: bool = True
     min_power_step_w: int = 50
+    is_simulated: bool = False
 
 
 @runtime_checkable

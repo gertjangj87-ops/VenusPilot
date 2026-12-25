@@ -259,3 +259,137 @@ async def test_engine_honors_battery_capabilities_disabling_export(tmp_path) -> 
         assert any(s.mode == BatteryMode.DISCHARGE for s in plan.slots[:8])
     finally:
         await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_simulator_full_cycle_in_dry_run_mode() -> None:
+    """SimulatedBatteryDriver actively simulates charging, discharging, PV absorption & SoC even in dry_run=True."""
+    from venuspilot.core.safety import ModeCommand
+
+    cfg = BatteryConfig(usable_capacity_kwh=4.70, min_soc_pct=12.0, max_soc_pct=100.0, max_charge_w=800, max_discharge_w=800)
+    sim = SimulatedBatteryDriver(cfg, initial_soc_pct=50.0, dry_run=True, rte=0.80, idle_loss_w=0.0)
+    assert sim.capabilities.is_simulated is True
+
+    # 1. CHARGE in dry_run=True: zero hardware writes, yet SoC rises & stops cleanly at target_soc_pct
+    ok, wrote = await sim.apply_mode(ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=800, target_soc_pct=55, reason="cheap"))
+    assert ok is True and wrote is False
+    assert sim.consume_write_register_calls() == 0
+
+    t0 = await sim.poll(now_mono=0.0)
+    assert t0.ac_power_w == 800
+    assert t0.soc_filtered_pct == pytest.approx(50.0, abs=0.1)
+
+    # Advance 15 minutes (900s): 800W * 0.25h * 0.80 = 0.16 kWh -> +3.0% SoC
+    t1 = await sim.poll(now_mono=900.0)
+    assert t1.soc_filtered_pct > 52.5
+    assert t1.total_charge_kwh == pytest.approx(0.20, abs=0.01)
+
+    # Advance another 15 minutes: hits 55% target_soc_pct and stops automatically
+    t2 = await sim.poll(now_mono=1800.0)
+    assert t2.soc_filtered_pct == pytest.approx(55.0, abs=0.2)
+    assert t2.charge_stopped_by_bms is True
+    assert t2.force_mode_reg == 0
+
+    # 2. DISCHARGE (self-consumption) against real P1 import (+500 W): discharges -500 W & lowers SoC
+    await sim.apply_mode(ModeCommand(mode=BatteryMode.DISCHARGE, reason="evening peak"))
+    sim.update_grid_context(500.0)
+    t3 = await sim.poll(now_mono=2700.0)
+    assert t3.ac_power_w == -500
+    assert t3.soc_filtered_pct < t2.soc_filtered_pct
+    assert t3.total_discharge_kwh > 0.10
+
+    # 3. HOLD blocks discharge on positive import (+500 W), but absorbs PV export (-600 W)
+    await sim.apply_mode(ModeCommand(mode=BatteryMode.HOLD, reason="save for peak"))
+    sim.update_grid_context(500.0)
+    t4 = await sim.poll(now_mono=3600.0)
+    assert t4.ac_power_w == 0
+
+    sim.update_grid_context(-600.0)
+    t5 = await sim.poll(now_mono=4500.0)
+    assert t5.ac_power_w == 600
+    assert t5.soc_filtered_pct > t4.soc_filtered_pct
+
+    # 4. EXPORT force-discharges down to target_soc_pct
+    await sim.apply_mode(ModeCommand(mode=BatteryMode.EXPORT, discharge_power_w=800, target_soc_pct=50, reason="export spike"))
+    t6 = await sim.poll(now_mono=5400.0)
+    assert t6.ac_power_w < 0
+    assert t6.soc_filtered_pct < t5.soc_filtered_pct
+
+
+@pytest.mark.asyncio
+async def test_simulator_state_persists_across_engine_restarts(tmp_path) -> None:
+    """Simulated battery SoC and kWh counters survive container restarts via SQLite."""
+    from venuspilot.core.safety import ModeCommand
+
+    db_path = str(tmp_path / "sim_persist.db")
+    settings = Settings.model_validate(
+        {
+            "battery": {"type": "simulator", "driver": {"initial_soc_pct": 40.0, "idle_loss_w": 0.0}},
+            "modbus": {"dry_run": True},
+            "solar": {"type": "none"},
+            "storage": {"db_path": db_path},
+        }
+    )
+
+    eng1 = VenusPilotEngine(settings)
+    await eng1.battery.apply_mode(ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=800, target_soc_pct=80, reason="test"))
+    await eng1.battery.poll(now_mono=0.0)
+    tel1 = await eng1.battery.poll(now_mono=900.0)
+    assert tel1.soc_filtered_pct > 42.0
+    assert tel1.total_charge_kwh > 0.15
+    await eng1.stop()
+
+    # Second engine instance on same DB restores exact SoC and counters
+    eng2 = VenusPilotEngine(settings)
+    try:
+        tel2 = await eng2.battery.poll(now_mono=10.0)
+        assert tel2.soc_filtered_pct == pytest.approx(tel1.soc_filtered_pct, abs=0.2)
+        assert tel2.total_charge_kwh == pytest.approx(tel1.total_charge_kwh, abs=0.01)
+    finally:
+        await eng2.stop()
+
+
+@pytest.mark.asyncio
+async def test_simulator_digital_twin_grid_math_in_engine(tmp_path) -> None:
+    """With a simulated battery + real P1 meter, home_net_load_w is never double-counted and simulated_grid_w balances."""
+    from venuspilot.core.models import MeterReading
+    from venuspilot.core.safety import ModeCommand
+
+    class _StaticMeter:
+        async def read(self, *, client=None):  # noqa: ARG002
+            return MeterReading(
+                power_w=600.0,
+                import_w=600.0,
+                export_w=0.0,
+                updated_at=datetime.now(timezone.utc),
+                stale=False,
+                age_s=0.5,
+            )
+
+    settings = Settings.model_validate(
+        {
+            "battery": {"type": "simulator", "driver": {"initial_soc_pct": 60.0, "idle_loss_w": 0.0}},
+            "modbus": {"dry_run": True},
+            "solar": {"type": "none"},
+            "storage": {"db_path": str(tmp_path / "twin.db")},
+        }
+    )
+    engine = VenusPilotEngine(settings, meter=_StaticMeter())
+    try:
+        await engine.battery.apply_mode(ModeCommand(mode=BatteryMode.DISCHARGE, reason="cover 600W load"))
+        await engine.poll_once()
+
+        assert engine.latest_telemetry is not None
+        assert engine.latest_telemetry.ac_power_w == -600
+        # Accumulator received simulated grid power (600 + (-600) = 0 W), NOT raw 600 W
+        assert engine._accumulator.grid_samples[-1] == pytest.approx(0.0, abs=1.0)
+        assert engine._accumulator.batt_ac_samples[-1] == pytest.approx(-600.0, abs=1.0)
+
+        live = await engine.live_dict()
+        assert live["battery"]["simulated"] is True
+        assert live["battery"]["ac_power_w"] == -600
+        assert live["p1"]["power_w"] == pytest.approx(600.0)
+        assert live["home_net_load_w"] == pytest.approx(600.0)
+        assert live["simulated_grid_w"] == pytest.approx(0.0)
+    finally:
+        await engine.stop()
