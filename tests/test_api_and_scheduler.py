@@ -30,6 +30,8 @@ def _seed_engine(settings: Settings) -> VenusPilotEngine:
         value_text=now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
         now_utc=now_utc,
     )
+    if not settings.modbus.host:
+        settings.modbus.host = "192.168.1.50"
     driver = MarstekModbusDriver(settings.modbus, settings.battery)
     engine = VenusPilotEngine(settings, storage=storage, modbus=driver)
     # Seed peak-first prices so normal mode is DISCHARGE (and EV flips it to EV_PAUSE)
@@ -49,6 +51,25 @@ def _seed_engine(settings: Settings) -> VenusPilotEngine:
     engine._pv_fetched_at = datetime.now(timezone.utc)
     engine._tomorrow_available = True
     return engine
+
+
+@pytest.mark.asyncio
+async def test_pre_hardware_standby_skips_battery_polls_without_outage_alarms(tmp_path) -> None:
+    """PR 2: Empty battery host runs in pre-hardware standby with zero battery polls or outage alarms."""
+    settings = Settings()
+    settings.storage.db_path = str(tmp_path / "standby.db")
+    assert settings.modbus.host == ""
+    engine = VenusPilotEngine(settings)
+    assert engine.battery.is_configured is False
+    try:
+        await engine.poll_once()
+        assert engine.latest_telemetry is None
+        assert engine.battery.poll_attempts == 0
+        assert engine.alarms_dict()["battery_unreachable"] is False
+        st = engine.status_dict()
+        assert st["battery"]["soc_pct"] is None
+    finally:
+        await engine.stop()
 
 
 @pytest.mark.asyncio

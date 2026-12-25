@@ -18,6 +18,8 @@ from venuspilot.core.config import Settings, load_settings
 from venuspilot.modbus import (
     FORCE_MODE_CHARGE,
     FORCE_MODE_STOP,
+    REG_BATT_SOC,
+    REG_BATT_SOC_GEN3,
     REG_FORCE_CHARGE_W,
     REG_FORCE_MODE,
     REG_MAX_DISCHARGE_W,
@@ -55,15 +57,35 @@ async def _cmd_probe_modbus(
         async with driver._lock:
             await driver._ensure_connected()
             raw_energy = await driver._read_regs(REG_TOTAL_CHARGE_KWH, 4)
+            soc_32104_raw: int | None = None
+            soc_34002_raw: int | None = None
+            try:
+                soc_32104_raw = (await driver._read_regs(REG_BATT_SOC, 1))[0]
+            except Exception as exc:
+                print(f"  [WARN] Could not read legacy SoC reg 32104: {exc}")
+            try:
+                soc_34002_raw = (await driver._read_regs(REG_BATT_SOC_GEN3, 1))[0]
+            except Exception as exc:
+                print(f"  [WARN] Could not read Gen 3 SoC reg 34002: {exc}")
         raw_chg_u32 = _to_uint32(raw_energy[0], raw_energy[1])
         raw_dis_u32 = _to_uint32(raw_energy[2], raw_energy[3])
 
         print("\n=== Live Modbus Registers (read-only) ===")
         print("  Decode order          : byteorder=big, wordorder=big (MSW-first, standard Modbus)")
+        print(f"  Active SoC mode       : {settings.modbus.soc_register_mode} -> {tel.soc_raw_pct:.1f} %")
         print(f"  32100 Battery Voltage : {tel.battery_voltage_v:.2f} V")
         print(f"  32101 Battery Current : {tel.battery_current_a:+.2f} A")
         print(f"  32102-32103 DC Power  : {tel.battery_power_dc_w:+d} W")
-        print(f"  32104 SoC             : {tel.soc_raw_pct:.0f} %")
+        print(
+            f"  32104 SoC (legacy x1%): {soc_32104_raw} %"
+            if soc_32104_raw is not None
+            else "  32104 SoC (legacy x1%): (unreadable)"
+        )
+        print(
+            f"  34002 SoC (Gen3 x0.1%): {soc_34002_raw * 0.1:.1f} % (raw={soc_34002_raw})"
+            if soc_34002_raw is not None
+            else "  34002 SoC (Gen3 x0.1%): (unreadable)"
+        )
         print(f"  32200 AC Voltage      : {tel.ac_voltage_v:.1f} V")
         print(
             f"  32202-32203 AC Power  : {tel.ac_power_w:+d} W  "
@@ -90,6 +112,7 @@ async def _cmd_probe_modbus(
 
         if test_neutral:
             orig_rs485 = tel.rs485_control_reg
+            orig_force = tel.force_mode_reg
             orig_work = tel.user_work_mode_reg
             orig_max_dis = tel.max_discharge_reg
             print("\n=== Live test: HOLD via 44003 = 0 in Self-Consumption ===")
@@ -120,6 +143,8 @@ async def _cmd_probe_modbus(
                     await driver._write_reg(REG_MAX_DISCHARGE_W, orig_max_dis)
                     await driver._write_reg(REG_USER_WORK_MODE, orig_work)
                     await driver._write_reg(REG_RS485_CONTROL, orig_rs485)
+                    if orig_force != FORCE_MODE_STOP and orig_rs485 == RS485_ENABLE:
+                        await driver._write_reg(REG_FORCE_MODE, orig_force)
 
         if test_charge_order:
             orig_rs485 = tel.rs485_control_reg
@@ -131,13 +156,13 @@ async def _cmd_probe_modbus(
                 f"\n=== Live test: CHARGE write sequence (100 W, target_soc={safe_target_soc}%, restored immediately) ==="
             )
             try:
-                # Test A: 42020, 42011 -> 42000=0x55AA -> 42010=1 (default: enable_rs485_before_force_mode=true)
-                print("  Test A: 42020 -> 42011 -> 42000=0x55AA -> 42010=1 ...")
+                # Test A (MOD-05): 42000=0x55AA -> 42020 -> 42011 -> 42010=1 (default: enable_rs485_before_force_mode=true)
+                print("  Test A: 42000=0x55AA -> 42020 -> 42011 -> 42010=1 ...")
                 async with driver._lock:
                     await driver._ensure_connected()
+                    await driver._write_reg(REG_RS485_CONTROL, RS485_ENABLE)
                     await driver._write_reg(REG_FORCE_CHARGE_W, 100)
                     await driver._write_reg(REG_TARGET_SOC, safe_target_soc)
-                    await driver._write_reg(REG_RS485_CONTROL, RS485_ENABLE)
                     await driver._write_reg(REG_FORCE_MODE, FORCE_MODE_CHARGE)
                 await asyncio.sleep(3.0)
                 chk_a = await driver.poll()

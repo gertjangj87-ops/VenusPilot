@@ -34,7 +34,8 @@ logger = logging.getLogger("venuspilot.modbus")
 REG_BATT_VOLTAGE = 32100        # uint16 * 0.01 V
 REG_BATT_CURRENT = 32101        # int16  * 0.01 A
 REG_BATT_POWER_DC = 32102       # int32  * 1 W (32102..32103)
-REG_BATT_SOC = 32104            # uint16 * 1 %
+REG_BATT_SOC = 32104            # uint16 * 1 % (legacy / Gen 2)
+REG_BATT_SOC_GEN3 = 34002       # uint16 * 0.1 % (Gen 3 V144+ high-resolution SoC)
 REG_AC_VOLTAGE = 32200          # uint16 * 0.1 V
 REG_AC_POWER = 32202            # int32  * 1 W (32202..32203)
 REG_TOTAL_CHARGE_KWH = 33000    # uint32 * 0.01 kWh (33000..33001)
@@ -101,6 +102,7 @@ class MarstekModbusDriver:
         # a running asyncio event loop when instantiating `AsyncModbusTcpClient`.
         self._client: Any | None = client
         self._lock = asyncio.Lock()
+        self._apply_lock = asyncio.Lock()  # Serializes full apply_mode() incl. readback_delay_s & retries (MOD-01)
         self.soc_filter = SocGlitchFilter(
             max_jump_pct=modbus_cfg.soc_glitch_max_jump_pct,
             confirm_reads=modbus_cfg.soc_glitch_confirm_reads,
@@ -129,6 +131,11 @@ class MarstekModbusDriver:
         count = self._write_register_calls
         self._write_register_calls = 0
         return count
+
+    @property
+    def is_configured(self) -> bool:
+        """True if a Modbus host is configured (or an injected client is provided for tests)."""
+        return bool(self.cfg.host.strip()) or self._client is not None
 
     @property
     def last_verified_registers(self) -> dict[int, int]:
@@ -246,6 +253,13 @@ class MarstekModbusDriver:
         if resp is None or resp.isError():
             raise IOError(f"Modbus write error at reg {address} value={value}: {resp}")
 
+    async def _read_soc_raw_pct(self) -> float:
+        """Read raw SoC (%) using configured Gen 3 (`34002 * 0.1%`) or legacy (`32104 * 1%`) register."""
+        if self.cfg.soc_register_mode == "gen3_34002":
+            raw_u16 = (await self._read_regs(REG_BATT_SOC_GEN3, 1))[0]
+            return round(raw_u16 * 0.1, 1)
+        return float((await self._read_regs(REG_BATT_SOC, 1))[0])
+
     async def poll(
         self,
         *,
@@ -264,9 +278,14 @@ class MarstekModbusDriver:
         async with self._lock:
             try:
                 await self._ensure_connected()
-                batt_block = await self._read_regs(REG_BATT_VOLTAGE, 5)    # 32100..32104
+                # Split non-contiguous / Gen 3 blocks cleanly so no undocumented gap registers are read (MOD-04)
+                batt_block = await self._read_regs(REG_BATT_VOLTAGE, 4)    # 32100..32103
                 await self._inter_request_pause()
-                ac_block = await self._read_regs(REG_AC_VOLTAGE, 4)        # 32200..32203
+                soc_raw = await self._read_soc_raw_pct()                   # 34002 (x0.1%) or 32104 (x1%)
+                await self._inter_request_pause()
+                ac_v_reg = (await self._read_regs(REG_AC_VOLTAGE, 1))[0]   # 32200
+                await self._inter_request_pause()
+                ac_pwr_regs = await self._read_regs(REG_AC_POWER, 2)       # 32202..32203
                 await self._inter_request_pause()
                 energy_block = await self._read_regs(REG_TOTAL_CHARGE_KWH, 4)  # 33000..33003
                 await self._inter_request_pause()
@@ -292,10 +311,9 @@ class MarstekModbusDriver:
         batt_v = round(batt_block[0] * 0.01, 2)
         batt_a = round(_to_int16(batt_block[1]) * 0.01, 2)
         batt_dc_w = _to_int32(batt_block[2], batt_block[3])
-        soc_raw = float(batt_block[4])
 
-        ac_v = round(ac_block[0] * 0.1, 1)
-        ac_w = _to_int32(ac_block[2], ac_block[3])
+        ac_v = round(ac_v_reg * 0.1, 1)
+        ac_w = _to_int32(ac_pwr_regs[0], ac_pwr_regs[1])
         if self.cfg.ac_power_invert_sign:
             ac_w = -ac_w
 
@@ -331,6 +349,14 @@ class MarstekModbusDriver:
         }
         self._reconcile_polled_registers(polled_ctrl, soc_filtered=soc_filtered, now_mono=ts_mono)
 
+        charge_stopped_by_bms = (
+            not self.cfg.dry_run
+            and self._last_applied is not None
+            and self._last_applied.mode == BatteryMode.CHARGE
+            and force_block[0] == FORCE_MODE_STOP
+            and soc_filtered >= 98.0
+        )
+
         return ModbusTelemetry(
             timestamp=ts_now,
             battery_voltage_v=batt_v,
@@ -343,6 +369,7 @@ class MarstekModbusDriver:
             total_charge_kwh=total_chg,
             total_discharge_kwh=total_dis,
             inverter_state=inv_state,
+            charge_stopped_by_bms=charge_stopped_by_bms,
             rs485_control_reg=rs485_ctrl,
             force_mode_reg=force_block[0],
             target_soc_reg=force_block[1],
@@ -399,9 +426,15 @@ class MarstekModbusDriver:
                 return
 
         if cmd.mode == BatteryMode.EXPORT:
+            exp_floor = int(
+                max(
+                    self.battery_cfg.min_soc_pct,
+                    min(self.battery_cfg.max_soc_pct, cmd.target_soc_pct),
+                )
+            )
             if (
                 polled_ctrl.get(REG_FORCE_MODE) == FORCE_MODE_STOP
-                and soc_filtered <= (self.battery_cfg.min_soc_pct + 1.0)
+                and soc_filtered <= (exp_floor + 1.0)
             ):
                 self._last_verified_registers = dict(polled_ctrl)
                 self.reset_drift_circuit_breaker()
@@ -530,12 +563,13 @@ class MarstekModbusDriver:
                     min(self.battery_cfg.max_soc_pct, cmd.target_soc_pct),
                 )
             )
-            # Always write 42020 (power) and 42011 (TARGET_SOC) first!
+            # MOD-05: Always enable RS485 (42000=0x55AA) FIRST before writing 42011/42020,
+            # and ALWAYS write 42010 (FORCE_MODE) last!
             if self.cfg.enable_rs485_before_force_mode:
                 return [
+                    (REG_RS485_CONTROL, RS485_ENABLE),
                     (REG_FORCE_CHARGE_W, chg_w),
                     (REG_TARGET_SOC, target_soc),
-                    (REG_RS485_CONTROL, RS485_ENABLE),
                     (REG_FORCE_MODE, FORCE_MODE_CHARGE),
                 ]
             return [
@@ -551,15 +585,26 @@ class MarstekModbusDriver:
                 desired_dis_w,
                 self.battery_cfg.max_discharge_w,
             )
-            # Always write 42021 (force discharge power) BEFORE activating 42010=2!
+            target_soc = int(
+                max(
+                    self.battery_cfg.min_soc_pct,
+                    min(self.battery_cfg.max_soc_pct, cmd.target_soc_pct),
+                )
+            )
+            # MOD-05 & MOD-06: Restore 44003 (clears any previous HOLD=0), enable 42000=0x55AA first,
+            # write 42021 (power) + 42011 (target floor SoC), and activate 42010=2 LAST!
             if self.cfg.enable_rs485_before_force_mode:
                 return [
-                    (REG_FORCE_DISCHARGE_W, dis_w),
+                    (REG_MAX_DISCHARGE_W, max_dis),
                     (REG_RS485_CONTROL, RS485_ENABLE),
+                    (REG_FORCE_DISCHARGE_W, dis_w),
+                    (REG_TARGET_SOC, target_soc),
                     (REG_FORCE_MODE, FORCE_MODE_DISCHARGE),
                 ]
             return [
+                (REG_MAX_DISCHARGE_W, max_dis),
                 (REG_FORCE_DISCHARGE_W, dis_w),
+                (REG_TARGET_SOC, target_soc),
                 (REG_FORCE_MODE, FORCE_MODE_DISCHARGE),
                 (REG_RS485_CONTROL, RS485_ENABLE),
             ]
@@ -664,24 +709,60 @@ class MarstekModbusDriver:
                 desired_dis_w,
                 self.battery_cfg.max_discharge_w,
             )
-            if force_mode == FORCE_MODE_STOP and current_soc <= (self.battery_cfg.min_soc_pct + 1.0):
-                logger.info(
-                    "EXPORT read-back: 42010=0 accepted as min SoC cutoff reached (SoC=%.1f%% <= %.1f%%)",
-                    current_soc,
+            exp_soc = int(
+                max(
                     self.battery_cfg.min_soc_pct,
+                    min(self.battery_cfg.max_soc_pct, cmd.target_soc_pct),
                 )
-                return True, f"min_soc_reached (soc={current_soc:.1f}%)"
+            )
+            if force_mode == FORCE_MODE_STOP and current_soc <= (exp_soc + 1.0):
+                logger.info(
+                    "EXPORT read-back: 42010=0 accepted as target/min SoC cutoff reached (SoC=%.1f%% <= %d%%)",
+                    current_soc,
+                    exp_soc,
+                )
+                return True, f"min_soc_reached (soc={current_soc:.1f}% <= {exp_soc}%)"
             ok = (
-                rs485_ctrl == RS485_ENABLE
+                max_dis_w == expected_max_dis
+                and rs485_ctrl == RS485_ENABLE
                 and force_mode == FORCE_MODE_DISCHARGE
+                and target_soc == exp_soc
                 and force_dis_w == exp_dis_w
             )
             return ok, (
-                f"rs485={rs485_ctrl:#x} force_mode={force_mode} "
-                f"dis_w={force_dis_w} soc={current_soc:.1f}%"
+                f"max_dis={max_dis_w} rs485={rs485_ctrl:#x} force_mode={force_mode} "
+                f"target_soc={target_soc} dis_w={force_dis_w} soc={current_soc:.1f}%"
             )
 
         return False, "unknown mode"
+
+    def _is_target_cutoff_satisfied(self, cmd: ModeCommand, full_writes: list[tuple[int, int]]) -> bool:
+        """MOD-02: Avoid re-writing 42010=1/2 every 15m after firmware auto-stopped at target/min SoC."""
+        if not self._last_verified_registers:
+            return False
+        if self._last_verified_registers.get(REG_FORCE_MODE) != FORCE_MODE_STOP:
+            return False
+        soc = self.soc_filter.last_valid_soc
+        if soc is None:
+            return False
+        non_force_match = all(
+            self._last_verified_registers.get(addr) == val
+            for addr, val in full_writes
+            if addr != REG_FORCE_MODE
+        )
+        if not non_force_match:
+            return False
+        exp_soc = int(
+            max(
+                self.battery_cfg.min_soc_pct,
+                min(self.battery_cfg.max_soc_pct, cmd.target_soc_pct),
+            )
+        )
+        if cmd.mode == BatteryMode.CHARGE:
+            return soc >= (exp_soc - 1.0) or (exp_soc >= 100 and soc >= 98.0) or soc >= 99.0
+        if cmd.mode == BatteryMode.EXPORT:
+            return soc <= (exp_soc + 1.0)
+        return False
 
     async def apply_mode(
         self,
@@ -694,18 +775,30 @@ class MarstekModbusDriver:
 
         Returns `(verified_ok, did_write)`.
         In Shadow Mode (`dry_run=True`), logs exact register diff and writes NOTHING.
+        Serialized across concurrent callers via `self._apply_lock` (MOD-01).
         """
-        # Reset drift circuit breaker ONLY when forced OR when a genuinely different command is attempted
-        # (keyed on `_last_attempted`, NOT `_last_applied`, so repeated failures of a new command stay gated!).
-        if force or (self._last_attempted is not None and cmd != self._last_attempted):
+        async with self._apply_lock:
+            return await self._apply_mode_serialized(cmd, force=force, now_mono=now_mono)
+
+    async def _apply_mode_serialized(
+        self,
+        cmd: ModeCommand,
+        *,
+        force: bool = False,
+        now_mono: float | None = None,
+    ) -> tuple[bool, bool]:
+        # MOD-03 & M3: Reset drift circuit breaker ONLY when forced OR on a genuine mode change
+        # (NOT on a 1% target_soc_pct shift for the same failing mode!).
+        if force or (self._last_attempted is not None and cmd.mode != self._last_attempted.mode):
             self.reset_drift_circuit_breaker()
 
         full_writes = self.build_register_writes(cmd)
         cache_matches_all = bool(self._last_verified_registers) and all(
             self._last_verified_registers.get(addr) == val for addr, val in full_writes
         )
-        if not force and self._last_applied == cmd and cache_matches_all:
+        if not force and (cache_matches_all or (self._last_applied == cmd and self._is_target_cutoff_satisfied(cmd, full_writes))):
             self._last_attempted = cmd
+            self._last_applied = cmd
             return True, False
 
         ts_mono = now_mono if now_mono is not None else time.monotonic()
@@ -805,7 +898,7 @@ class MarstekModbusDriver:
                 async with self._lock:
                     try:
                         await self._ensure_connected()
-                        soc_raw = float((await self._read_regs(REG_BATT_SOC, 1))[0])
+                        soc_raw = await self._read_soc_raw_pct()
                         await self._inter_request_pause()
                         rs485_ctrl = (await self._read_regs(REG_RS485_CONTROL, 1))[0]
                         await self._inter_request_pause()

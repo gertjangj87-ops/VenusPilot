@@ -179,7 +179,8 @@ def test_config_supports_both_modular_schema_and_legacy_v01_backwards_compatibil
     # 1. New modular config.yaml.example loads cleanly
     modular = load_settings("config/config.yaml.example")
     assert modular.battery.type == "marstek_venus_e3"
-    assert modular.modbus.host == "192.168.1.50"
+    assert modular.modbus.host == ""
+    assert modular.modbus.soc_register_mode == "gen3_34002"
     assert modular.prices.type == "energyzero_nl"
     assert modular.solar.type == "open_meteo"
     assert modular.meter.type == "p1_bridge_http"

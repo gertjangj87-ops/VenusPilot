@@ -34,9 +34,10 @@ battery:
   power_step_w: 50
   # Driver-specific settings (for `marstek_venus_e3` over Modbus TCP :502)
   driver:
-    host: "192.168.1.50"
+    host: ""                     # e.g. "192.168.1.50" — leave empty for pre-hardware standby
     port: 502
     unit_id: 1
+    soc_register_mode: "gen3_34002"  # "gen3_34002" (34002 * 0.1%, V144+) | "legacy_32104" (32104 * 1%)
     timeout_s: 2.0
     retries: 0
     inter_request_delay_ms: 50

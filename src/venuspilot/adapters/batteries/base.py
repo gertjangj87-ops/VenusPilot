@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Protocol, runtime_checkable
 
 from venuspilot.core.models import BatteryTelemetry
@@ -39,12 +40,20 @@ class BatteryDriver(Protocol):
     poll_successes: int
 
     @property
+    def is_configured(self) -> bool: ...
+
+    @property
     def drift_circuit_open(self) -> bool: ...
 
     @property
     def uptime_pct(self) -> float: ...
 
-    async def poll(self, *, now_mono: float | None = None) -> BatteryTelemetry: ...
+    async def poll(
+        self,
+        *,
+        now_utc: datetime | None = None,
+        now_mono: float | None = None,
+    ) -> BatteryTelemetry: ...
 
     async def apply_mode(
         self,
@@ -54,7 +63,9 @@ class BatteryDriver(Protocol):
         now_mono: float | None = None,
     ) -> tuple[bool, bool]: ...
 
-    def check_outage(self, *, now_mono: float | None = None) -> tuple[bool, float]: ...
+    def check_outage(self, *, now_mono: float | None = None) -> tuple[bool, bool]: ...
+
+    def reset_daily_uptime(self) -> None: ...
 
     def consume_drift(self) -> bool: ...
 

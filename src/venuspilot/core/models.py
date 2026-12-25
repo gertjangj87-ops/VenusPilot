@@ -138,6 +138,7 @@ class BatteryTelemetry:
     total_charge_kwh: float
     total_discharge_kwh: float
     inverter_state: int = 0
+    charge_stopped_by_bms: bool = False
     # Optional vendor-specific control register read-backs (populated by Modbus drivers)
     rs485_control_reg: int = 0
     force_mode_reg: int = 0
