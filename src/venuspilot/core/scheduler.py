@@ -269,7 +269,7 @@ class QuarterAccumulator:
 
 
 class OverrideConflictError(Exception):
-    """Raised when a manual CHARGE override conflicts with active EV grid-charge protection."""
+    """Raised when a manual override conflicts with active EV charging safety interlocks."""
 
 
 @dataclass
@@ -279,6 +279,7 @@ class ManualOverride:
     charge_power_w: int = 0
     discharge_power_w: int = 0
     target_soc_pct: int = 100
+    forced: bool = False
 
 
 class VenusPilotEngine:
@@ -706,6 +707,20 @@ class VenusPilotEngine:
                     )
                 await asyncio.to_thread(self.storage.set_states_atomic, state_items, now_utc=now_utc)
                 if not was_charging:
+                    # H2/§3.4: Auto-abort conflicting non-forced overrides when EV charging starts
+                    active_ov = self._active_override(now_utc)
+                    if active_ov is not None and not active_ov.forced:
+                        conflicts_ev = active_ov.mode in {BatteryMode.DISCHARGE, BatteryMode.EXPORT} or (
+                            active_ov.mode == BatteryMode.CHARGE
+                            and self.settings.planner.ev_block_grid_charging
+                        )
+                        if conflicts_ev:
+                            logger.warning(
+                                "EV charging started -> auto-aborting conflicting manual override %s",
+                                active_ov.mode.value,
+                                extra={"event": "ev_override_aborted"},
+                            )
+                            self.override = None
                     logger.info(
                         "EV charging started (%.0f W) -> immediate replan",
                         self.ev_power_w,
@@ -867,33 +882,46 @@ class VenusPilotEngine:
                     raise ValueError("charge_power_w cannot be 0 when mode is CHARGE; use HOLD instead")
                 if parsed_mode == BatteryMode.EXPORT and discharge_power_w == 0:
                     raise ValueError("discharge_power_w cannot be 0 when mode is EXPORT; use HOLD instead")
-                if (
-                    parsed_mode == BatteryMode.CHARGE
-                    and self.settings.planner.ev_block_grid_charging
-                    and self.ev_charging
-                ):
-                    if not force:
-                        raise OverrideConflictError(
-                            "Cannot override to CHARGE while EV is charging and ev_block_grid_charging=true "
-                            "(pass force=true to bypass fuse protection)"
-                        )
-                    logger.warning(
-                        "FORCED manual override CHARGE accepted while EV is charging and ev_block_grid_charging=true!"
+
+                battery_caps = getattr(self.battery, "capabilities", None)
+                if parsed_mode == BatteryMode.EXPORT and battery_caps is not None and not battery_caps.supports_export:
+                    raise ValueError("EXPORT mode is not supported by the configured battery adapter")
+
+                if self.ev_charging:
+                    ev_conflict = parsed_mode in {BatteryMode.DISCHARGE, BatteryMode.EXPORT} or (
+                        parsed_mode == BatteryMode.CHARGE and self.settings.planner.ev_block_grid_charging
                     )
+                    if ev_conflict:
+                        if not force:
+                            raise OverrideConflictError(
+                                f"Cannot override to {parsed_mode.value} while EV is charging "
+                                "(pass force=true to bypass EV safety interlock)"
+                            )
+                        logger.warning(
+                            "FORCED manual override %s accepted while EV is charging!",
+                            parsed_mode.value,
+                        )
 
                 until = datetime.now(timezone.utc) + timedelta(minutes=max(1, duration_minutes))
-                eff_charge_w = (
+                eff_charge_w = min(
+                    self.settings.battery.max_charge_w,
                     self.settings.battery.max_charge_w
                     if charge_power_w is None
-                    else int(charge_power_w)
+                    else max(0, int(charge_power_w)),
                 )
-                eff_discharge_w = (
+                eff_discharge_w = min(
+                    self.settings.battery.max_discharge_w,
                     self.settings.battery.max_discharge_w
                     if discharge_power_w is None
-                    else int(discharge_power_w)
+                    else max(0, int(discharge_power_w)),
+                )
+                default_target_soc = (
+                    int(round(self.settings.battery.min_soc_pct))
+                    if parsed_mode == BatteryMode.EXPORT
+                    else int(self.settings.battery.max_soc_pct)
                 )
                 eff_target_soc = (
-                    int(self.settings.battery.max_soc_pct)
+                    default_target_soc
                     if target_soc_pct is None
                     else int(target_soc_pct)
                 )
@@ -903,6 +931,7 @@ class VenusPilotEngine:
                     charge_power_w=eff_charge_w,
                     discharge_power_w=eff_discharge_w,
                     target_soc_pct=eff_target_soc,
+                    forced=bool(force),
                 )
                 if self.ev_charging:
                     logger.warning(
@@ -1264,6 +1293,15 @@ class VenusPilotEngine:
             plan, _ = await self._replan_and_apply_locked()
         return plan
 
+    def _safe_fallback_command(self, reason: str, *, now_utc: datetime | None = None) -> ModeCommand:
+        """Fail-closed fallback mode when prices or LP fail: respect EV_PAUSE and active HOLD overrides (H2)."""
+        if self.ev_charging:
+            return ModeCommand(mode=BatteryMode.EV_PAUSE, reason=f"{reason} (EV charging active)")
+        active_ov = self._active_override(now_utc)
+        if active_ov is not None and active_ov.mode == BatteryMode.HOLD:
+            return ModeCommand(mode=BatteryMode.HOLD, reason=f"{reason} (HOLD override active)")
+        return ModeCommand(mode=BatteryMode.DISCHARGE, reason=reason)
+
     async def _replan_and_apply_locked(self) -> tuple[PlanResult | None, bool]:
         now_utc = datetime.now(timezone.utc)
         try:
@@ -1271,17 +1309,15 @@ class VenusPilotEngine:
             active_prices = [s for s in self._price_slots if s.start_utc >= current_q]
             if not active_prices:
                 self._alarm_epex_fallback = True
+                fb_cmd = self._safe_fallback_command(
+                    "Fallback — no current EPEX prices available", now_utc=now_utc
+                )
                 logger.warning(
-                    "No active EPEX price slots available (cache exhausted); "
-                    "falling back to safe DISCHARGE (self-consumption)",
+                    "No active EPEX price slots available (cache exhausted); falling back safely to %s",
+                    fb_cmd.mode.value,
                     extra={"event": "epex_cache_empty"},
                 )
-                await self._apply_command(
-                    ModeCommand(
-                        mode=BatteryMode.DISCHARGE,
-                        reason="Fallback — no current EPEX prices available",
-                    )
-                )
+                await self._apply_command(fb_cmd)
                 self.last_plan_at = now_utc
                 self._last_plan_at_mono = time.monotonic()
                 return None, True
@@ -1331,17 +1367,14 @@ class VenusPilotEngine:
                 )
             except (RuntimeError, ValueError) as exc:
                 self._alarm_planner_error = True
+                fb_cmd = self._safe_fallback_command("Fallback — LP planner error", now_utc=now_utc)
                 logger.error(
-                    "LP planner failed (%s); falling back safely to DISCHARGE (self-consumption)",
+                    "LP planner failed (%s); falling back safely to %s",
                     exc,
+                    fb_cmd.mode.value,
                     extra={"event": "planner_error"},
                 )
-                await self._apply_command(
-                    ModeCommand(
-                        mode=BatteryMode.DISCHARGE,
-                        reason="Fallback — LP planner error",
-                    )
-                )
+                await self._apply_command(fb_cmd)
                 self.last_plan_at = now_utc
                 self._last_plan_at_mono = time.monotonic()
                 return None, True

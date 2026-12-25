@@ -435,7 +435,7 @@ async def test_override_warns_during_ev_and_persisted_ev_debounce_survives_resta
     try:
         await engine.handle_ev_event(charging=True, power_w=7400)
         with caplog.at_level("WARNING", logger="venuspilot.scheduler"):
-            ov = await engine.set_override(mode="DISCHARGE", duration_minutes=30)
+            ov = await engine.set_override(mode="DISCHARGE", duration_minutes=30, force=True)
         assert ov["ev_charging_active"] is True
         assert ov["active_mode"] == "DISCHARGE"
         assert any("EV_PAUSE" in r.message for r in caplog.records)
@@ -1120,5 +1120,94 @@ async def test_api_override_export_and_quantiles_in_status(tmp_path) -> None:
         assert r_st.status_code == 200
         q_map = r_st.json()["calibration"]["load_profile_quantiles"]
         assert "night" in q_map and {"p25", "p50", "p75"} <= set(q_map["night"].keys())
+    finally:
+        await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_pr4_strict_bool_empty_marstek_host_and_ev_override_interlocks(tmp_path, monkeypatch) -> None:
+    """PR 4: Strict DRY_RUN bool, empty MARSTEK_HOST= standby, EV_PAUSE fallback, and 409 override interlocks."""
+    from pydantic import ValidationError
+    from venuspilot.config import LocationConfig, ModbusConfig, TariffConfig, load_settings
+
+    # 1. Strict boolean parsing rejects typos like DRY_RUN=tru
+    cfg_file = tmp_path / "cfg.yaml"
+    cfg_file.write_text('battery:\n  driver:\n    host: "192.168.1.50"\n', encoding="utf-8")
+    monkeypatch.setenv("CONFIG_PATH", str(cfg_file))
+    monkeypatch.setenv("DRY_RUN", "tru")
+    with pytest.raises(ValueError, match="Invalid boolean value"):
+        load_settings()
+
+    # 2. Explicit empty MARSTEK_HOST= clears host to "" (pre-hardware standby)
+    monkeypatch.setenv("DRY_RUN", "true")
+    monkeypatch.setenv("MARSTEK_HOST", "")
+    s_empty = load_settings()
+    assert s_empty.modbus.host == ""
+
+    # 3. Extra Pydantic validators
+    with pytest.raises(ValidationError):
+        LocationConfig(timezone="Mars/Olympus_Mons")
+    with pytest.raises(ValidationError):
+        ModbusConfig(balance_soft_days=15, balance_hard_days=14)
+    with pytest.raises(ValidationError):
+        TariffConfig(type="fixed")
+
+    # 4. EV_PAUSE fail-closed fallback & override interlocks
+    settings = Settings()
+    settings.modbus.dry_run = True
+    settings.api.webhook_secret = "sec"
+    settings.planner.ev_release_debounce_s = 0
+    engine = _seed_engine(settings)
+    app = create_app(engine, manage_lifecycle=False)
+    client = TestClient(app)
+
+    async def _noop_refresh(*, force: bool = False) -> None:
+        return None
+
+    monkeypatch.setattr(engine, "_refresh_external_forecasts", _noop_refresh)
+    try:
+        # Start EV charging -> DISCHARGE and EXPORT overrides MUST be rejected with 409 unless force=true
+        await engine.handle_ev_event(charging=True, power_w=7400)
+        assert engine.active_mode == BatteryMode.EV_PAUSE
+
+        r_dis = client.post(
+            "/api/override",
+            headers={"X-API-Key": "sec"},
+            json={"mode": "DISCHARGE", "duration_minutes": 30},
+        )
+        assert r_dis.status_code == 409
+
+        r_exp = client.post(
+            "/api/override",
+            headers={"X-API-Key": "sec"},
+            json={"mode": "EXPORT", "duration_minutes": 30},
+        )
+        assert r_exp.status_code == 409
+
+        # HOLD override IS allowed during EV charging
+        r_hold = client.post(
+            "/api/override",
+            headers={"X-API-Key": "sec"},
+            json={"mode": "HOLD", "duration_minutes": 30},
+        )
+        assert r_hold.status_code == 200
+
+        # Empty EPEX cache while EV is charging MUST fall back to EV_PAUSE (never DISCHARGE!)
+        engine._price_slots = []
+        await engine.replan_and_apply()
+        assert engine.active_mode == BatteryMode.EV_PAUSE
+
+        # Stop EV, set non-forced DISCHARGE override, then start EV -> override MUST auto-abort to EV_PAUSE!
+        await engine.handle_ev_event(charging=False)
+        r_dis2 = client.post(
+            "/api/override",
+            headers={"X-API-Key": "sec"},
+            json={"mode": "DISCHARGE", "duration_minutes": 30},
+        )
+        assert r_dis2.status_code == 200
+        assert engine.override is not None
+        await engine.handle_ev_event(charging=True, power_w=7400)
+        assert engine.override is None
+        assert engine.active_mode == BatteryMode.EV_PAUSE
     finally:
         await engine.stop()

@@ -516,11 +516,16 @@ def test_version_consistency_across_api_p1_bridge_and_cli(tmp_path) -> None:
     assert "/api/p1" in p1_schema["paths"]
     assert "/health" in p1_schema["paths"]
 
+    import os
+    from pathlib import Path
+
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
     proc = subprocess.run(
         [sys.executable, "-m", "venuspilot.cli", "--version"],
         capture_output=True,
         text=True,
         check=True,
+        env=env,
     )
     assert __version__ in proc.stdout
 

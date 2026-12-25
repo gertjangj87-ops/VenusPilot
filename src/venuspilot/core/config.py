@@ -6,6 +6,7 @@ import logging
 import os
 from pathlib import Path
 from typing import Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from pydantic import BaseModel, Field, model_validator
@@ -16,9 +17,17 @@ logger = logging.getLogger("venuspilot.config")
 
 
 class LocationConfig(BaseModel):
-    latitude: float = 52.10
-    longitude: float = 5.10
+    latitude: float = Field(default=52.10, ge=-90.0, le=90.0)
+    longitude: float = Field(default=5.10, ge=-180.0, le=180.0)
     timezone: str = "Europe/Amsterdam"
+
+    @model_validator(mode="after")
+    def _validate_timezone(self) -> LocationConfig:
+        try:
+            ZoneInfo(self.timezone)
+        except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
+            raise ValueError(f"Invalid IANA timezone {self.timezone!r}") from exc
+        return self
 
 
 class PvPlaneConfig(BaseModel):
@@ -107,6 +116,15 @@ class TariffConfig(BaseModel):
     sell_bonus_eur_kwh: float = Field(default=0.0200)
     fixed_buy_eur_kwh: float | None = None
     fixed_sell_eur_kwh: float | None = None
+
+    @model_validator(mode="after")
+    def _validate_fixed_tariff(self) -> TariffConfig:
+        if self.type == "fixed":
+            if self.fixed_buy_eur_kwh is None or self.fixed_sell_eur_kwh is None:
+                raise ValueError(
+                    "TariffConfig(type='fixed') requires both fixed_buy_eur_kwh and fixed_sell_eur_kwh"
+                )
+        return self
 
     def buy_price(self, epex_bare: float) -> float:
         from venuspilot.adapters.prices.tariffs import build_tariff_model
@@ -309,6 +327,14 @@ class ModbusConfig(BaseModel):
     balance_taper_minutes: int = Field(default=10, ge=1)
     balance_timeout_minutes: int = Field(default=120, ge=10)
 
+    @model_validator(mode="after")
+    def _validate_balance_days(self) -> ModbusConfig:
+        if self.balance_soft_days > self.balance_hard_days:
+            raise ValueError(
+                f"balance_soft_days ({self.balance_soft_days}) cannot exceed balance_hard_days ({self.balance_hard_days})"
+            )
+        return self
+
 
 class P1BridgeConfig(BaseModel):
     source_type: str = "homey_dongle_ws"
@@ -414,17 +440,39 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def _post_sync_aliases(self) -> Settings:
-        # Ensure typed mirror sections stay consistent after programmatic instantiation
-        self.prices.tariff = self.tariff
-        self.solar.planes = self.pv_planes
-        if self.meter.type == "p1_bridge_http":
+        # Ensure typed mirror sections stay consistent after programmatic instantiation (M1: respect model_fields_set)
+        if "prices" in self.model_fields_set and "tariff" not in self.model_fields_set:
+            self.tariff = self.prices.tariff
+        else:
+            self.prices.tariff = self.tariff
+
+        if "solar" in self.model_fields_set and "pv_planes" not in self.model_fields_set:
+            self.pv_planes = self.solar.planes
+        else:
+            self.solar.planes = self.pv_planes
+
+        if "meter" in self.model_fields_set and "p1_bridge" not in self.model_fields_set:
+            self.p1_bridge.venuspilot_p1_url = self.meter.url
+            self.p1_bridge.p1_stale_alert_after_s = self.meter.stale_alert_after_s
+        elif self.meter.type == "p1_bridge_http":
             self.meter.url = self.p1_bridge.venuspilot_p1_url
             self.meter.stale_alert_after_s = self.p1_bridge.p1_stale_alert_after_s
+
+        # H1: Keep dry_run unified across `modbus.dry_run` and `battery.driver["dry_run"]` for ALL battery adapters
+        if "dry_run" in self.battery.driver and "modbus" not in self.model_fields_set:
+            drv_dry = self.battery.driver["dry_run"]
+            self.modbus.dry_run = _parse_bool(drv_dry) if isinstance(drv_dry, str) else bool(drv_dry)
+        self.battery.driver["dry_run"] = bool(self.modbus.dry_run)
         return self
 
 
 def _parse_bool(val: str) -> bool:
-    return val.strip().lower() in {"1", "true", "yes", "on"}
+    norm = val.strip().lower()
+    if norm in {"1", "true", "yes", "on"}:
+        return True
+    if norm in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"Invalid boolean value {val!r}; expected true/false, 1/0, yes/no, or on/off")
 
 
 def load_settings(config_path: str | Path | None = None) -> Settings:
@@ -463,11 +511,14 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         settings.solar.type = v.strip()
     if v := os.getenv("METER_TYPE"):
         settings.meter.type = v.strip()
-    if (v := os.getenv("DRY_RUN")) is not None and v != "":
-        settings.modbus.dry_run = _parse_bool(v)
-        settings.battery.driver["dry_run"] = settings.modbus.dry_run
-    if v := os.getenv("MARSTEK_HOST"):
-        settings.modbus.host = v
+    if (v := os.getenv("DRY_RUN")) is not None and v.strip() != "":
+        dry_val = _parse_bool(v)
+        settings.modbus.dry_run = dry_val
+        settings.battery.driver["dry_run"] = dry_val
+    if "MARSTEK_HOST" in os.environ:
+        # Explicit empty MARSTEK_HOST= in .env intentionally clears host (pre-hardware standby)
+        settings.modbus.host = os.environ["MARSTEK_HOST"].strip()
+        settings.battery.driver["host"] = settings.modbus.host
     if v := os.getenv("MARSTEK_PORT"):
         settings.modbus.port = int(v)
     if v := os.getenv("MARSTEK_UNIT_ID"):
