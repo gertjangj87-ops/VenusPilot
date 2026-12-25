@@ -4,7 +4,7 @@ Thank you for helping grow **VenusPilot** into a reliable, open-source local hom
 
 VenusPilot is intentionally built around a **KISS Core + Adapters** design:
 - Keep `src/venuspilot/core/` small, deterministic, vendor-neutral, and easy to audit.
-- Put every hardware, price-feed, weather, smart-meter, and smart-home integration inside its own folder under [`src/venuspilot/adapters/`](src/venuspilot/adapters/README.md).
+- Put every hardware, price-feed, weather, and smart-meter integration inside its own folder under [`src/venuspilot/adapters/`](src/venuspilot/adapters/README.md). Smart-home hubs integrate externally via the local REST API.
 
 ---
 
@@ -17,7 +17,6 @@ You do **not** need to edit core planner, calibration, or scheduler code to supp
    - Electricity prices / tariffs → [`src/venuspilot/adapters/prices/`](src/venuspilot/adapters/prices/README.md)
    - Solar forecast → [`src/venuspilot/adapters/solar/`](src/venuspilot/adapters/solar/README.md)
    - Smart meter / P1 source → [`src/venuspilot/adapters/meters/`](src/venuspilot/adapters/meters/README.md)
-   - Smart-home hub / notifications → [`src/venuspilot/adapters/smarthome/`](src/venuspilot/adapters/smarthome/README.md)
    - 1-second virtual meter sidecar → [`deploy/realtime_meter/`](deploy/realtime_meter/README.md)
 2. **Copy `_template.py`** into a new subfolder (e.g., `adapters/batteries/<vendor_model>/driver.py`), plus `__init__.py` and a short `README.md`.
 3. **Register your adapter** using the category decorator (`@register_battery`, `@register_price`, etc.) and add its module path to `_BUILTIN_MODULES` in `src/venuspilot/adapters/registry.py`.

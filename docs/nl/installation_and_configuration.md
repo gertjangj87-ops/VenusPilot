@@ -20,7 +20,7 @@ VenusPilot draait als één kerncontainer (`venuspilot`) met optionele 1-seconde
 | **Prijzen & tarief** (`prices.type`) | `energyzero_nl` (`nl_dynamic_2027`) | Tariefmodellen: `nl_dynamic_2027`, `fixed`, `passthrough` |
 | **Zonvoorspelling** (`solar.type`) | `open_meteo` (gratis, meerdere dakvlakken) | `none` (geen zonnepanelen — nul API-calls) |
 | **Slimme meter** (`meter.type`) | `p1_bridge_http` | Zie [adapters/meters/](../../src/venuspilot/adapters/meters/README.md) |
-| **Domotica** (`smarthome.type`) | `homey` (Local API + AVD + alerts) | `none` (standalone — ingebouwd `/schedule` + HTTP-API) |
+| **Dashboards & domotica** | Ingebouwd `/live` & `/schedule` + Pure REST API (`/api/*`) | Losse Homey SDK 3-app, Home Assistant REST, Node-RED |
 
 ---
 
@@ -31,6 +31,7 @@ VenusPilot draait als één kerncontainer (`venuspilot`) met optionele 1-seconde
 3. **Batterij voorbereiden (referentie: Marstek Venus E 3.0):**
    - Sluit bekabeld aan via UTP en controleer firmware `V144+` (update daarna niet blind).
    - Stel de **harde vermogenslimiet** in de officiële app in (bijv. `800 W` op een gedeelde groep).
+   - **NL 800 W-praktijk & waarschuwing Marstek app-limiet:** De 800 W-norm op een gedeelde 16 A-eindgroep draait om **ontladen/terugleveren** (stroom die de groep extra belast buiten de 16 A-automaat om). Asymmetrisch netladen (bijv. `max_charge_w: 1200`, `max_discharge_w: 800`) loopt elektrisch gewoon via de automaat — **maar let op:** als de officiële Marstek-app maar één gecombineerde hardwarelimiet (`800 W` vs. `2500 W`) kent, vervalt bij het verhogen naar `2500 W` de hardwarematige 800 W-ontlaadbegrenzing in de accu zelf! Verhoog de app-limiet daarom alleen op een eigen 16 A-groep, of wees je bewust dat ontlaadbegrenzing dan afhangt van de virtuele/CT-meter + VenusPilot.
    - Optionele gratis winst: zet de off-grid/back-up poort en Bluetooth uit in de app om het sluipverbruik te verlagen (~8 W i.p.v. ~18 W).
 4. **Slimme meter (referentie: DSMR P1-dongle):** Zorg dat je P1-dongle een lokale DSMR-stroom aanbiedt (bijv. Local API ingeschakeld op een Homey Energy Dongle).
 
@@ -49,16 +50,19 @@ cp config/astrameter/config.ini.example config/astrameter/config.ini  # alleen b
 
 ### 3.1 `.env` invullen (inloggegevens, IP's & profielen)
 
+**Voorrangscontract:** `config/config.yaml` bevat alle functionele instellingen (locatie, batterijlimieten, tarieven, dakvlakken, planner, kalibratie); `.env` bevat omgevingsvariabelen, secrets en host-overrides. Elke niet-lege variabele in `.env` wint van `config.yaml`. Een **lege** `MARSTEK_HOST=` zet VenusPilot expliciet in **pre-hardware standby** (nul batterij-polls).
+
 Belangrijkste instellingen in `.env`:
 
 - `COMPOSE_PROFILES`:
   - `p1-bridge,astrameter` *(standaard — virtuele CT002/Shelly over UDP)*
   - `p1-bridge,uni-meter` *(alternatieve virtuele meter — zie [deploy/realtime_meter/uni-meter/](../../deploy/realtime_meter/uni-meter/README.md))*
-  - `p1-bridge` of leeg *(bij een fysieke CT-klem of accu met eigen P1-aansluiting)*
-- `DRY_RUN=true` — **start altijd in Shadow Mode** (volledige planning en uitlezing, nul schrijfacties naar de accu).
-- `MARSTEK_HOST` / `HOMEY_DONGLE_WS_URL` — je vaste lokale IP-adressen.
-- `WEBHOOK_SECRET` — maak een willekeurig geheim (`openssl rand -hex 24`). Verplicht vóórdat je naar `DRY_RUN=false` gaat (beveiligde endpoints blokkeren in live mode als dit leeg is).
-- `HOMEY_BASE_URL`, `HOMEY_API_KEY`, `HOMEY_AVD_DEVICE_ID` — alleen nodig bij `smarthome.type: "homey"`.
+  - `p1-bridge` *(pre-hardware standby, of fysieke CT-klem voor de 1s-lus)*
+  - *(leeg)* *(alleen `venuspilot`)*
+- `DRY_RUN=true` — **start altijd in Shadow Mode** (strikte boolean: `true`/`false`; typfouten stoppen direct bij opstarten).
+- `MARSTEK_HOST=` — het vaste LAN-IP van je accu (bijv. `192.168.1.50`), of leeg laten voor pre-hardware standby.
+- `P1_DONGLE_WS_URL=ws://<dongle-ip>/ws` — exact WebSocket-adres van je DSMR P1-dongle (bijv. `ws://192.168.1.171/ws`; het oudere `HOMEY_DONGLE_WS_URL` blijft als fallback werken).
+- `WEBHOOK_SECRET` — maak een willekeurig geheim (`openssl rand -hex 24`). Verplicht vóórdat je naar `DRY_RUN=false` gaat (beveiligde endpoints blokkeren fail-closed met HTTP `503` als dit leeg is).
 
 ### 3.2 `config/config.yaml` controleren
 
@@ -72,9 +76,14 @@ Loop de modulaire secties in `config/config.yaml` langs:
   - `ev_block_grid_charging`: standaard `false` laat de accu meeladen tijdens goedkope EV-nachten (prima bij 3-fasen of dynamische load-balancing). **Zet op `true` bij een 1-fase aansluiting of gedeelde groep zonder dynamische load-balancing.**
   - `allow_grid_export_arbitrage`: standaard `true` schakelt `EXPORT` in op echt lucratieve spreads (zet `false` om alleen voor eigen huisverbruik te draaien).
 - **`calibration.load_profile_blocks`:** Vijf aaneengesloten dagdelen over `[0, 24)`. Alleenstaanden met laag nachtverbruik (~100 W) verlagen `min_w` van het `night`-blok best van `200` naar `80`.
-- **`smarthome`:** Kies `type: "homey"` (met optioneel `ev_device_id` en Insights-ID's) of `type: "none"` voor standalone gebruik.
 
-> **Upgraden vanaf een oudere platte `config.yaml`?** De oude secties (`modbus:`, `tariff:`, `pv_planes:`, `p1_bridge:`, `homey:`) blijven automatisch volledig ondersteund.
+> **Upgraden vanaf een oudere platte `config.yaml`?** De oude secties (`modbus:`, `tariff:`, `pv_planes:`, `p1_bridge:`) blijven automatisch volledig ondersteund.
+
+### 3.3 Pre-hardware standby & testen zonder fysieke accu
+
+Je kunt VenusPilot al **vóór** levering van je accu draaien om echte P1-data te verzamelen, je huisverbruik te kalibreren en het 36-uurs schema te bekijken:
+- **Pre-hardware standby (aanbevolen vóór levering):** Zet `COMPOSE_PROFILES=p1-bridge` en laat `MARSTEK_HOST=` leeg in `.env`. VenusPilot leest je P1-meter uit, kalibreert je verbruik en serveert `/live` en `/schedule` zonder batterij-fouten of outage-alarmen.
+- **Virtuele accu-simulatie:** Zet `BATTERY_TYPE=simulator` in `.env` om lokaal met een in-memory virtuele accu te testen.
 
 ---
 
@@ -92,16 +101,15 @@ Controleer daarna je adapters en hardware vóórdat je de 24/7-lus start:
 # 1. Bekijk alle geregistreerde adapters
 docker compose run --rm venuspilot python -m venuspilot.cli list-adapters
 
-# 2. Test batterijverbinding en firmwaregedrag (voor Marstek Venus E 3.0)
+# 2. Test batterijverbinding en firmwaregedrag (toont zowel Gen 3 34002 x0,1% als legacy 32104 SoC)
 docker compose run --rm venuspilot python -m venuspilot.cli probe-battery
 docker compose run --rm venuspilot python -m venuspilot.cli probe-battery --test-neutral --test-charge-order
 
 # 3. Draai een eenmalig 36-uurs plan op live prijzen en zonvoorspelling
-docker compose run --rm venuspilot python -m venuspilot.cli plan-once --soc 50
-
-# 4. Optioneel: controleer domotica-koppeling (bij smarthome.type = homey)
-docker compose run --rm venuspilot python -m venuspilot.cli probe-smarthome
+docker compose run --rm venuspilot python -m venuspilot.cli plan-once --soc 50 --use-db --all
 ```
+
+> **Waarom `plan-once` kan afwijken van `/schedule`:** Zonder `--use-db` gebruikt `plan-once` standaard startkalibratie zonder SQLite-balanshistorie (waardoor soft-balance niet triggert). Daarnaast werkt `mode_hysteresis_eur` alleen op het actieve kwartier (`t = 0`) t.o.v. de live vorige stand.
 
 ---
 
@@ -118,7 +126,7 @@ docker compose logs -f venuspilot
 Controleer deze vijf punten gedurende **24–48 uur** voordat je live schakelt:
 
 1. **Gezondheid & status:** `curl http://<host-ip>:8080/health` geeft HTTP `200` (`status: ok`) en `/api/status` toont logische batterij-SoC, vermogen en verse meterdata.
-2. **Dashboard:** Open `http://<host-ip>:8080/schedule` in je browser — prijsbalken, geplande standen, redenen en de badge `SHADOW MODE` worden netjes getoond.
+2. **Dashboards:** Open `http://<host-ip>:8080/live` (realtime energiestroom, 10m-grafiek & kalibratie) en `http://<host-ip>:8080/schedule` (36u-schema) in je browser — beide tonen de badge `SHADOW MODE` netjes.
 3. **1-seconde nul-op-de-meter:** Zet een waterkoker (~2 kW) aan en controleer dat de batterij (via fysieke CT of AstraMeter/`uni-meter`) binnen ~1 seconde bijregelt.
 4. **Beslissingen in Shadow Mode:** Kijk rond `13:05–13:15` (wanneer de prijzen van morgen binnenkomen) in `docker compose logs venuspilot` of de `[SHADOW MODE]`-meldingen logische `CHARGE` / `HOLD` / `DISCHARGE` / `EXPORT`-keuzes laten zien zonder fouten.
 5. **EV-webhook (als je een EV hebt):** Test `POST /api/ev` met `{"charging": true}` (`EV_PAUSE` schakelt direct in) en daarna `{"charging": false}` (laat na 45 s los).
@@ -164,18 +172,27 @@ curl -X POST http://<host-ip>:8080/api/override \
   -d '{"mode": "CHARGE", "duration_minutes": 90, "charge_power_w": 800, "target_soc_pct": 90}'
 ```
 
-### Dashboard insluiten
+### Live zonne-opwek aanleveren (`POST /api/pv`, optioneel)
 
-Sluit `http://<host-ip>:8080/schedule` in als web-/iframe-kaart in Home Assistant, Homey Dashboard of je browser (houd de poort op je lokale LAN of VPN zoals Tailscale).
+Heb je zonnepanelen en wil je dat VenusPilot `pv_factor` en de dagblokken (`morning`/`afternoon`) kalibreert, stuur dan elke 30–60 s het actuele PV-vermogen (of 15m-historie) vanaf je omvormer of domotica-hub:
+
+```bash
+curl -X POST http://<host-ip>:8080/api/pv \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: <JOUW_WEBHOOK_SECRET>" \
+  -d '{"power_w": 1450.0}'
+```
+
+### Dashboards insluiten & alarmen uitlezen
+
+- Sluit `http://<host-ip>:8080/live` of `http://<host-ip>:8080/schedule` in als web-/iframe-kaart in Homey Dashboard, Home Assistant of je browser (houd poort `8080` strikt op je lokale LAN of VPN zoals Tailscale).
+- Poll `GET /api/status` vanuit een domotica-hub (of een aparte Homey SDK 3-app) voor live telemetrie, kalibratie en gestructureerde `alarms` (`battery_unreachable`, `circuit_breaker_open`, `meter_stale`, `epex_fallback`, `planner_error`).
 
 <details>
-<summary><strong>Referentie-koppeling: Homey Pro / Self-Hosted (klik om uit te klappen)</strong></summary>
+<summary><strong>Proxmox / Debian 13 (Trixie) VM-tips (klik om uit te klappen)</strong></summary>
 
-1. **Local API Key aanmaken:** Homey Web App → *Instellingen → API Keys* → maak een sleutel aan met rechten op Apparaten, Insights en Logica. Vul die in bij `HOMEY_API_KEY` in `.env`.
-2. **Advanced Virtual Device (Device Capabilities-app):** Voeg 7 velden toe die overeenkomen met `smarthome.options.avd_capabilities` in `config.yaml` (`measure_battery`, `measure_power`, `string_mode`, `number_base_load`, `number_pv_factor`, `number_rte`, `number_savings_today`) en zet het apparaat-UUID in `HOMEY_AVD_DEVICE_ID`.
-3. **Alert-flow:** Maak een Flow op *Logica → Webhook `venuspilot_alert` ontvangen* en stuur een pushmelding met de meegeleverde `Tag`.
-4. **EV-flows:** Stuur via Logica HTTP `POST` naar `http://<host-ip>:8080/api/ev` met header `X-API-Key: <WEBHOOK_SECRET>` zodra je laadpaal start (`{"charging": true}`) en stopt (`{"charging": false}`). Vul optioneel `ev_device_id` in `config.yaml` in als polling-vangnet.
-5. **Controleren:** Draai `docker compose run --rm venuspilot python -m venuspilot.cli probe-smarthome`.
+- **NTP / `timedatectl`:** Installeer op een kale Debian 13-VM `dbus` en `systemd-timesyncd` (`sudo apt install -y dbus systemd-timesyncd`) zodat `timedatectl` werkt en de klok exact blijft lopen op de kwartiergrenzen.
+- **`qemu-guest-agent`:** Voer na `sudo apt install -y qemu-guest-agent` een **koude herstart** uit (`sudo poweroff` en daarna Start in Proxmox; een warme `reboot` activeert het virtio-serial kanaal niet).
 
 </details>
 
@@ -206,4 +223,4 @@ curl -H "X-API-Key: <JOUW_WEBHOOK_SECRET>" "http://<host-ip>:8080/api/logs?level
 | `probe-battery` krijgt time-out op Marstek | Wi-Fi i.p.v. UTP, verkeerd IP of een andere Modbus-client verbonden | Gebruik bekabeld UTP, check `MARSTEK_HOST` en zorg dat alleen VenusPilot `:502` gebruikt. |
 | `/health` geeft direct na start `503` | Normaal in de eerste seconden tijdens opstarten | Wacht max. 2 minuten; bekijk anders `docker compose logs venuspilot`. |
 | Accu blijft in `HOLD` tijdens zonnige piekuren | Verwachte zon dekt de last en prijs ligt onder de ontlaaddrempel | Kijk op `/schedule` voor de reden per kwartier; kalibratie leert in 3–7 dagen bij. |
-| `p1-bridge` meldt `stale` | P1-dongle onbereikbaar of Local API staat uit | Controleer `HOMEY_DONGLE_WS_URL` en `docker compose logs p1-bridge`. |
+| `p1-bridge` meldt `stale` | P1-dongle onbereikbaar of Local API staat uit | Controleer `P1_DONGLE_WS_URL` (`ws://<ip>/ws`) en `docker compose logs p1-bridge`. |

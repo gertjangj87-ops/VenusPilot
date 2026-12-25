@@ -46,7 +46,7 @@ VenusPilot follows **Semantic Versioning (SemVer)** for Git tags and matching **
 
 Do **not** tag `v1.0.0` until the software has been proven in real operation:
 
-1. `probe-battery --test-neutral --test-charge-order` (and `probe-smarthome` if using a smart-home adapter) succeed on your actual hardware.
+1. `probe-battery --test-neutral --test-charge-order` succeeds on your actual hardware.
 2. At least **48 hours of Shadow Mode (`DRY_RUN=true`)** with clean logs, accurate 15m price & solar fetches, working status updates, and verified EV webhook handling.
 3. At least **1–2 weeks of live operation (`DRY_RUN=false`)** with confirmed read-back (no unexplained drift trips), realistic `report` / `regret` numbers, and verified daily SQLite backups (`03:20`).
 
@@ -172,7 +172,7 @@ docker compose run --rm venuspilot python -m venuspilot.cli --version
 
 ### Instant Rollback
 
-Because `.env`, `config/config.yaml`, `deploy/realtime_meter/astrameter/config.ini`, and `data/` are git-ignored, rolling back to a previous tag is completely safe and takes under a minute:
+Because `.env`, `config/config.yaml`, `config/astrameter/config.ini`, `config/uni-meter/uni-meter.conf`, and `data/` are git-ignored, rolling back to a previous tag is completely safe and takes under a minute:
 
 ```bash
 git checkout v0.1.0-rc.2
