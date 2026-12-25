@@ -38,6 +38,18 @@
       margin-bottom: 10px;
     }
     .title { font-size: 15px; font-weight: 600; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .nav { display: flex; gap: 6px; align-items: center; }
+    .nav a {
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--card);
+    }
+    .nav a.active { color: #fff; background: #233140; border-color: #3b82f6; }
     .badge {
       font-size: 11px;
       font-weight: 600;
@@ -122,11 +134,15 @@
   <div class="header">
     <div class="title">
       <span>VenusPilot</span>
+      <nav class="nav" aria-label="Dashboard navigation">
+        <a href="live">Live</a>
+        <a href="schedule" class="active">36h Schedule</a>
+      </nav>
       <span id="mode-badge" class="badge HOLD">—</span>
       <span id="shadow-badge" class="badge shadow" style="display:none">SHADOW MODE</span>
       <span id="ev-badge" class="badge ev-flag" style="display:none">EV_PAUSE</span>
       <span id="override-badge" class="badge override-flag" style="display:none">OVERRIDE</span>
-      <span id="breaker-badge" class="badge breaker-flag" style="display:none">Modbus Circuit Breaker OPEN</span>
+      <span id="breaker-badge" class="badge breaker-flag" style="display:none">Battery Circuit Breaker OPEN</span>
     </div>
     <div id="updated-at" style="color:var(--muted);font-size:11px">Loading...</div>
   </div>
@@ -187,7 +203,15 @@
       }).format(new Date(iso));
     }
 
+    let selectedStartUtc = null;
+
+    function fmtNum(v, digits) {
+      return (v !== null && v !== undefined && Number.isFinite(Number(v))) ? Number(v).toFixed(digits) : "—";
+    }
+
     function showDetail(slot, tz) {
+      if (!slot) return;
+      selectedStartUtc = slot.start_utc;
       const el = document.getElementById("detail");
       const range = `${fmtDayTime(slot.start_utc, tz)}–${fmtTime(slot.end_utc, tz)}`;
       const pv = Math.round(slot.pv_pred_w || 0);
@@ -206,10 +230,10 @@
       right.style.textAlign = "right";
       const rightMain = document.createElement("div");
       rightMain.className = "detail-main";
-      rightMain.textContent = `Buy € ${slot.price_buy_eur.toFixed(3)} · Export € ${slot.price_sell_eur.toFixed(3)}`;
+      rightMain.textContent = `Buy € ${fmtNum(slot.price_buy_eur, 3)} · Export € ${fmtNum(slot.price_sell_eur, 3)}`;
       const rightSub = document.createElement("div");
       rightSub.className = "detail-sub";
-      rightSub.textContent = `SoC → ${slot.expected_soc_pct.toFixed(0)}% · PV ${pv} W · Load ${loadW} W`;
+      rightSub.textContent = `SoC → ${fmtNum(slot.expected_soc_pct, 0)}% · PV ${pv} W · Load ${loadW} W`;
       right.append(rightMain, rightSub);
 
       el.replaceChildren(left, right);
@@ -288,9 +312,10 @@
       slots.forEach((slot, i) => {
         const x = padL + i * barW;
         const yP = yPrice(slot.price_buy_eur);
-        const yZero = yPrice(Math.max(0, minP));
-        const top = Math.min(yP, yZero);
-        const h = Math.max(6, Math.abs(yZero - yP));
+        const yZero = yPrice(0);
+        const rawH = Math.abs(yZero - yP);
+        const h = Math.max(4, rawH);
+        const top = slot.price_buy_eur >= 0 ? Math.min(yP, yZero - h) : yZero;
 
         const rect = add("rect", {
           x: x + 0.4,
@@ -341,7 +366,8 @@
         "pointer-events": "none"
       });
 
-      showDetail(slots[0], tz);
+      const kept = selectedStartUtc ? slots.find(s => s.start_utc === selectedStartUtc) : null;
+      showDetail(kept || slots[0], tz);
     }
 
     function fmtLoadProfile(profile) {
@@ -353,7 +379,7 @@
 
     async function refresh() {
       try {
-        const scResp = await fetch("/api/schedule");
+        const scResp = await fetch("api/schedule");
         if (!scResp.ok) throw new Error(`HTTP ${scResp.status}`);
         const sched = await scResp.json();
         const tz = sched.timezone || "Europe/Amsterdam";
@@ -368,17 +394,17 @@
         document.getElementById("breaker-badge").style.display = sched.circuit_breaker_open ? "inline-block" : "none";
 
         const batt = sched.battery || {};
-        document.getElementById("st-soc").textContent = batt.soc_pct != null ? `${batt.soc_pct.toFixed(0)}%` : "—";
+        document.getElementById("st-soc").textContent = batt.soc_pct != null ? `${fmtNum(batt.soc_pct, 0)}%` : "—";
         document.getElementById("st-pwr").textContent = batt.ac_power_w != null ? `${batt.ac_power_w} W` : "—";
-        document.getElementById("st-sav").textContent = `€ ${(sched.savings_today_eur ?? 0).toFixed(2)}`;
+        document.getElementById("st-sav").textContent = `€ ${fmtNum(sched.savings_today_eur ?? 0, 2)}`;
 
         const cal = sched.calibration || {};
         document.getElementById("st-cal").textContent =
-          `${Math.round(cal.base_load_w || 0)}W · ${(cal.pv_factor || 0).toFixed(2)} · ${Math.round(cal.measured_rte_pct || 0)}%`;
+          `${Math.round(cal.base_load_w || 0)}W · ${fmtNum(cal.pv_factor || 0, 2)} · ${Math.round(cal.measured_rte_pct || 0)}%`;
 
         document.getElementById("st-profile").textContent = fmtLoadProfile(sched.load_profile_w || cal.load_profile_w);
         document.getElementById("st-balance").textContent =
-          sched.days_since_balance != null ? `${sched.days_since_balance.toFixed(1)}d ago` : "never";
+          sched.days_since_balance != null ? `${fmtNum(sched.days_since_balance, 1)}d ago` : "never";
 
         document.getElementById("updated-at").textContent = sched.generated_at
           ? `Plan ${fmtTime(sched.generated_at, tz)} (${sched.horizon_quarters || 0} slots)`

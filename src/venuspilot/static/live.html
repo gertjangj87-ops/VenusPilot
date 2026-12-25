@@ -1,0 +1,560 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VenusPilot — Live Dashboard</title>
+  <style>
+    :root {
+      --bg: #0f1419;
+      --card: #171f27;
+      --border: #26323f;
+      --text: #e6edf3;
+      --muted: #8b9bb0;
+      --charge: #3b82f6;
+      --discharge: #10b981;
+      --export: #a855f7;
+      --hold: #475569;
+      --ev: #f59e0b;
+      --danger: #dc2626;
+      --override: #eab308;
+      --solar: #fbbf24;
+      --grid-imp: #f97316;
+      --grid-exp: #10b981;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      padding: 12px;
+      font-size: 13px;
+    }
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .title { font-size: 15px; font-weight: 600; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .nav { display: flex; gap: 6px; align-items: center; }
+    .nav a {
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--card);
+    }
+    .nav a.active { color: #fff; background: #233140; border-color: #3b82f6; }
+    .badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--hold);
+      color: #fff;
+    }
+    .badge.CHARGE { background: var(--charge); }
+    .badge.DISCHARGE { background: var(--discharge); }
+    .badge.EXPORT { background: var(--export); }
+    .badge.HOLD { background: var(--hold); }
+    .badge.EV_PAUSE { background: var(--ev); color: #111; }
+    .badge.shadow { background: #7c3aed; }
+    .badge.ev-flag { background: var(--ev); color: #111; }
+    .badge.override-flag { background: var(--override); color: #111; }
+    .badge.breaker-flag { background: var(--danger); color: #fff; }
+    .badge.stale-flag { background: var(--danger); color: #fff; }
+    .badge.ok-pill { background: #064e3b; color: #6ee7b7; }
+    .badge.def-pill { background: #334155; color: #cbd5e1; }
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .card-label { color: var(--muted); font-size: 11px; display: flex; justify-content: space-between; align-items: center; }
+    .card-val { font-size: 20px; font-weight: 700; margin-top: 4px; }
+    .card-sub { color: var(--muted); font-size: 11px; margin-top: 4px; }
+    .panel {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+    }
+    .panel-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 8px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    svg.flow { width: 100%; height: 112px; display: block; }
+    svg.rolling { width: 100%; height: 170px; display: block; overflow: visible; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left; }
+    th { color: var(--muted); font-weight: 600; font-size: 11px; }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .cal-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-top: 8px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .cal-meta strong { color: var(--text); }
+    .footer-bar {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 12px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .footer-bar strong { color: var(--text); }
+    .alarms-wrap { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="title">
+      <span>VenusPilot</span>
+      <nav class="nav" aria-label="Dashboard navigation">
+        <a href="live" class="active">Live</a>
+        <a href="schedule">36h Schedule</a>
+      </nav>
+      <span id="mode-badge" class="badge HOLD">—</span>
+      <span id="shadow-badge" class="badge shadow" style="display:none">SHADOW MODE</span>
+      <span id="ev-badge" class="badge ev-flag" style="display:none">EV_PAUSE</span>
+      <span id="override-badge" class="badge override-flag" style="display:none">OVERRIDE</span>
+      <span id="breaker-badge" class="badge breaker-flag" style="display:none">Battery Circuit Breaker OPEN</span>
+    </div>
+    <div id="live-status" style="color:var(--muted);font-size:11px">Connecting...</div>
+  </div>
+
+  <div class="cards">
+    <div class="card">
+      <div class="card-label">
+        <span>Grid Power (P1)</span>
+        <span id="p1-stale-badge" class="badge stale-flag" style="display:none">STALE</span>
+      </div>
+      <div id="val-grid" class="card-val">—</div>
+      <div id="sub-grid" class="card-sub">Waiting for smart meter</div>
+    </div>
+
+    <div class="card">
+      <div class="card-label"><span>Battery</span><span id="batt-age">—</span></div>
+      <div id="val-batt" class="card-val">—</div>
+      <div id="sub-batt" class="card-sub">No battery connected</div>
+    </div>
+
+    <div class="card">
+      <div class="card-label"><span>Derived Net Home Load</span></div>
+      <div id="val-home" class="card-val">—</div>
+      <div id="sub-home" class="card-sub">Net load excl. direct solar self-consumption</div>
+    </div>
+
+    <div class="card">
+      <div class="card-label"><span>Active Mode</span></div>
+      <div id="val-mode" class="card-val">—</div>
+      <div id="sub-mode" class="card-sub">—</div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-title"><span>Live Energy Flow</span><span id="flow-sub" style="font-weight:400">1.5 s refresh</span></div>
+    <svg id="flow-svg" class="flow" viewBox="0 0 760 112" preserveAspectRatio="xMidYMid meet"></svg>
+  </div>
+
+  <div class="panel">
+    <div class="panel-title">
+      <span>10-Minute Rolling Power (browser RAM)</span>
+      <span id="chart-meta" style="font-weight:400">Grid (orange/green) · Battery AC (blue)</span>
+    </div>
+    <svg id="rolling-svg" class="rolling" viewBox="0 0 800 170" preserveAspectRatio="xMidYMid meet"></svg>
+  </div>
+
+  <div class="panel">
+    <div class="panel-title">
+      <span>Self-Calibration &amp; Load Profile</span>
+      <span id="cal-acc-summary" style="font-weight:400">Loading calibration...</span>
+    </div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead>
+          <tr>
+            <th>Block</th>
+            <th>Hours</th>
+            <th>Status</th>
+            <th class="num">Default</th>
+            <th class="num">P25 / P50 / P75</th>
+            <th class="num">LP Trimean</th>
+          </tr>
+        </thead>
+        <tbody id="cal-tbody"></tbody>
+      </table>
+    </div>
+    <div class="cal-meta">
+      <span>PV factor: <strong id="cal-pv">—</strong></span>
+      <span>Measured RTE: <strong id="cal-rte">—</strong></span>
+      <span>Last 100% balance: <strong id="cal-bal">—</strong></span>
+      <span>24h accuracy: <strong id="cal-acc-24h">—</strong></span>
+      <span>7d accuracy: <strong id="cal-acc-7d">—</strong></span>
+    </div>
+  </div>
+
+  <div class="footer-bar">
+    <div>
+      Meter counters:
+      T1 Imp <strong id="cnt-imp-t1">—</strong> ·
+      T2 Imp <strong id="cnt-imp-t2">—</strong> ·
+      T1 Exp <strong id="cnt-exp-t1">—</strong> ·
+      T2 Exp <strong id="cnt-exp-t2">—</strong> kWh
+    </div>
+    <div id="alarms-wrap" class="alarms-wrap">
+      <span class="badge ok-pill">All systems OK</span>
+    </div>
+  </div>
+
+  <script>
+    const NS = "http://www.w3.org/2000/svg";
+    const MAX_POINTS = 400; // ~10 min at 1.5s interval
+    const history = [];
+    let pollTimer = null;
+    let calTimer = null;
+
+    function fmtW(v) {
+      if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
+      const n = Math.round(Number(v));
+      return `${n > 0 ? "+" : ""}${n} W`;
+    }
+
+    function fmtAbsW(v) {
+      if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
+      return `${Math.round(Number(v))} W`;
+    }
+
+    function fmtKwh(v) {
+      if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
+      return Number(v).toFixed(2);
+    }
+
+    function addSvg(parent, tag, attrs, text) {
+      const node = document.createElementNS(NS, tag);
+      for (const [k, v] of Object.entries(attrs || {})) {
+        node.setAttribute(k, String(v));
+      }
+      if (text !== undefined && text !== null) {
+        node.textContent = String(text);
+      }
+      parent.appendChild(node);
+      return node;
+    }
+
+    function renderFlow(gridW, homeW, battW, battSoc, battConfigured, pvW) {
+      const svg = document.getElementById("flow-svg");
+      svg.replaceChildren();
+
+      const hasPv = pvW !== null && pvW !== undefined && Number.isFinite(Number(pvW));
+      const nodes = [
+        { x: 40, y: 26, w: 150, h: 60, title: "Grid (P1)", val: fmtW(gridW), stroke: (gridW != null && gridW < 0) ? "#10b981" : "#f97316" },
+        { x: 305, y: 26, w: 150, h: 60, title: "Home", val: fmtAbsW(homeW), stroke: "#38bdf8" },
+        {
+          x: 570, y: 26, w: 150, h: 60,
+          title: battConfigured ? `Battery (${battSoc != null ? Math.round(battSoc) + "%" : "—"})` : "Battery (Standby)",
+          val: battConfigured ? fmtW(battW) : "Not connected",
+          stroke: battConfigured ? ((battW != null && battW > 0) ? "#3b82f6" : "#10b981") : "#475569"
+        }
+      ];
+
+      for (const n of nodes) {
+        addSvg(svg, "rect", { x: n.x, y: n.y, width: n.w, height: n.h, rx: 10, fill: "#111820", stroke: n.stroke, "stroke-width": 1.8 });
+        addSvg(svg, "text", { x: n.x + n.w / 2, y: n.y + 22, fill: "#8b9bb0", "font-size": 11, "text-anchor": "middle" }, n.title);
+        addSvg(svg, "text", { x: n.x + n.w / 2, y: n.y + 44, fill: "#e6edf3", "font-size": 15, "font-weight": 700, "text-anchor": "middle" }, n.val);
+      }
+
+      // Grid <-> Home connector
+      const gridImporting = gridW !== null && gridW > 20;
+      const gridExporting = gridW !== null && gridW < -20;
+      const gColor = gridExporting ? "#10b981" : (gridImporting ? "#f97316" : "#475569");
+      addSvg(svg, "line", { x1: 192, y1: 56, x2: 303, y2: 56, stroke: gColor, "stroke-width": 2.5 });
+      const gDir = gridExporting ? "◀ Export" : (gridImporting ? "Import ▶" : "Idle");
+      addSvg(svg, "text", { x: 247, y: 46, fill: gColor, "font-size": 11, "font-weight": 600, "text-anchor": "middle" }, gDir);
+
+      // Home <-> Battery connector
+      const battChg = battConfigured && battW !== null && battW > 20;
+      const battDis = battConfigured && battW !== null && battW < -20;
+      const bColor = battChg ? "#3b82f6" : (battDis ? "#10b981" : "#475569");
+      addSvg(svg, "line", { x1: 457, y1: 56, x2: 568, y2: 56, stroke: bColor, "stroke-width": 2.5 });
+      const bDir = !battConfigured ? "Standby" : (battChg ? "Charge ▶" : (battDis ? "◀ Discharge" : "Idle"));
+      addSvg(svg, "text", { x: 512, y: 46, fill: bColor, "font-size": 11, "font-weight": 600, "text-anchor": "middle" }, bDir);
+
+      if (hasPv) {
+        addSvg(svg, "text", { x: 380, y: 14, fill: "#fbbf24", "font-size": 11, "font-weight": 600, "text-anchor": "middle" }, `Solar PV: ${fmtAbsW(pvW)} ▼`);
+      }
+    }
+
+    function renderRollingChart() {
+      const svg = document.getElementById("rolling-svg");
+      svg.replaceChildren();
+      const W = 800, H = 170, padL = 48, padR = 16, padT = 12, padB = 22;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+
+      if (history.length < 2) {
+        addSvg(svg, "text", { x: W / 2, y: H / 2, fill: "#8b9bb0", "font-size": 12, "text-anchor": "middle" }, "Collecting live samples...");
+        return;
+      }
+
+      const vals = [];
+      for (const pt of history) {
+        if (pt.gridW !== null) vals.push(pt.gridW);
+        if (pt.battW !== null) vals.push(pt.battW);
+      }
+      const minV = Math.min(-500, ...vals);
+      const maxV = Math.max(500, ...vals);
+      const span = Math.max(200, maxV - minV);
+      const yOf = v => padT + plotH - ((v - minV) / span) * plotH;
+      const xOf = i => padL + (i / Math.max(1, history.length - 1)) * plotW;
+
+      for (let i = 0; i <= 4; i++) {
+        const val = minV + (span * i) / 4;
+        const y = yOf(val);
+        addSvg(svg, "line", { x1: padL, y1: y, x2: W - padR, y2: y, stroke: "#22303c", "stroke-width": 1 });
+        addSvg(svg, "text", { x: padL - 6, y: y + 4, fill: "#8b9bb0", "font-size": 10, "text-anchor": "end" }, `${Math.round(val)}W`);
+      }
+
+      const yZero = yOf(0);
+      addSvg(svg, "line", { x1: padL, y1: yZero, x2: W - padR, y2: yZero, stroke: "#475569", "stroke-width": 1.2, "stroke-dasharray": "4,3" });
+
+      const gridPts = [];
+      const battPts = [];
+      history.forEach((pt, idx) => {
+        const x = xOf(idx).toFixed(1);
+        if (pt.gridW !== null) gridPts.push(`${x},${yOf(pt.gridW).toFixed(1)}`);
+        if (pt.battW !== null) battPts.push(`${x},${yOf(pt.battW).toFixed(1)}`);
+      });
+
+      if (gridPts.length >= 2) {
+        addSvg(svg, "polyline", { points: gridPts.join(" "), fill: "none", stroke: "#f97316", "stroke-width": 2 });
+      }
+      if (battPts.length >= 2) {
+        addSvg(svg, "polyline", { points: battPts.join(" "), fill: "none", stroke: "#3b82f6", "stroke-width": 1.8 });
+      }
+
+      const firstT = new Date(history[0].ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+      const lastT = new Date(history[history.length - 1].ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+      addSvg(svg, "text", { x: padL, y: H - 5, fill: "#8b9bb0", "font-size": 10, "text-anchor": "start" }, firstT);
+      addSvg(svg, "text", { x: W - padR, y: H - 5, fill: "#8b9bb0", "font-size": 10, "text-anchor": "end" }, lastT);
+    }
+
+    function renderAlarms(alarms) {
+      const wrap = document.getElementById("alarms-wrap");
+      wrap.replaceChildren();
+      if (!alarms || !alarms.any_active) {
+        const ok = document.createElement("span");
+        ok.className = "badge ok-pill";
+        ok.textContent = "All systems OK";
+        wrap.appendChild(ok);
+        return;
+      }
+      const labels = [
+        ["battery_unreachable", "Battery Unreachable"],
+        ["circuit_breaker_open", "Battery Circuit Breaker OPEN"],
+        ["meter_stale", "Smart Meter Stale"],
+        ["epex_fallback", "EPEX Cache Fallback"],
+        ["planner_error", "Planner Fallback"]
+      ];
+      for (const [key, label] of labels) {
+        if (alarms[key]) {
+          const pill = document.createElement("span");
+          pill.className = "badge breaker-flag";
+          pill.textContent = label;
+          wrap.appendChild(pill);
+        }
+      }
+    }
+
+    function fmtAcc(a) {
+      if (!a || !a.quarters_compared) return "No data yet";
+      const biasSign = a.bias_w > 0 ? "+" : "";
+      return `Pred ${Math.round(a.avg_predicted_w)}W vs Act ${Math.round(a.avg_actual_w)}W (bias ${biasSign}${Math.round(a.bias_w)}W, MAE ${Math.round(a.mae_w)}W, ${a.quarters_compared}q)`;
+    }
+
+    async function refreshCalibration() {
+      try {
+        const resp = await fetch("api/status");
+        if (!resp.ok) return;
+        const st = await resp.json();
+        const cal = st.calibration || {};
+        const prof = cal.load_profile_w || {};
+        const quants = cal.load_profile_quantiles || {};
+        const defs = cal.block_defaults_w || {};
+        const hours = cal.block_hours || {};
+        const calSet = new Set(cal.calibrated_blocks || []);
+
+        const tbody = document.getElementById("cal-tbody");
+        tbody.replaceChildren();
+        for (const [name, valW] of Object.entries(prof)) {
+          const tr = document.createElement("tr");
+          const hr = hours[name];
+          const hrText = Array.isArray(hr) ? `${String(hr[0]).padStart(2, "0")}:00–${String(hr[1]).padStart(2, "0")}:00` : "—";
+          const isCal = calSet.has(name);
+          const q = quants[name];
+          const qText = (q && q.p25 != null && q.p50 != null && q.p75 != null)
+            ? `${Math.round(q.p25)} / ${Math.round(q.p50)} / ${Math.round(q.p75)} W`
+            : "—";
+
+          const tdName = document.createElement("td");
+          tdName.textContent = name;
+          const tdHr = document.createElement("td");
+          tdHr.textContent = hrText;
+          const tdSt = document.createElement("td");
+          const badge = document.createElement("span");
+          badge.className = `badge ${isCal ? "ok-pill" : "def-pill"}`;
+          badge.textContent = isCal ? "Calibrated" : "Default";
+          tdSt.appendChild(badge);
+          const tdDef = document.createElement("td");
+          tdDef.className = "num";
+          tdDef.textContent = defs[name] != null ? `${Math.round(defs[name])} W` : "—";
+          const tdQ = document.createElement("td");
+          tdQ.className = "num";
+          tdQ.textContent = qText;
+          const tdTri = document.createElement("td");
+          tdTri.className = "num";
+          tdTri.style.fontWeight = "600";
+          tdTri.textContent = `${Math.round(Number(valW) || 0)} W`;
+
+          tr.append(tdName, tdHr, tdSt, tdDef, tdQ, tdTri);
+          tbody.appendChild(tr);
+        }
+
+        document.getElementById("cal-pv").textContent = cal.pv_factor != null ? Number(cal.pv_factor).toFixed(3) : "—";
+        document.getElementById("cal-rte").textContent = cal.measured_rte_pct != null ? `${Number(cal.measured_rte_pct).toFixed(1)}%` : "—";
+        document.getElementById("cal-bal").textContent = cal.days_since_balance != null ? `${Number(cal.days_since_balance).toFixed(1)}d ago` : "never";
+        const acc = cal.accuracy || {};
+        document.getElementById("cal-acc-24h").textContent = fmtAcc(acc.last_24h);
+        document.getElementById("cal-acc-7d").textContent = fmtAcc(acc.last_7d);
+        document.getElementById("cal-acc-summary").textContent = `${calSet.size}/${Object.keys(prof).length} blocks calibrated`;
+      } catch (_err) {
+        // Keep last rendered calibration table on transient network glitch
+      }
+    }
+
+    async function refreshLive() {
+      if (document.hidden) return;
+      try {
+        const resp = await fetch("api/live");
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const d = await resp.json();
+
+        const badge = document.getElementById("mode-badge");
+        badge.textContent = d.active_mode || "—";
+        badge.className = `badge ${d.active_mode || "HOLD"}`;
+        document.getElementById("shadow-badge").style.display = d.dry_run ? "inline-block" : "none";
+        document.getElementById("ev-badge").style.display = d.ev_charging ? "inline-block" : "none";
+        document.getElementById("override-badge").style.display = d.override_active ? "inline-block" : "none";
+        document.getElementById("breaker-badge").style.display = d.circuit_breaker_open ? "inline-block" : "none";
+
+        const p1 = d.p1 || null;
+        const gridW = (p1 && p1.power_w != null) ? Number(p1.power_w) : null;
+        const gridEl = document.getElementById("val-grid");
+        gridEl.textContent = fmtW(gridW);
+        gridEl.style.color = gridW == null ? "#e6edf3" : (gridW < 0 ? "#10b981" : "#f97316");
+        document.getElementById("p1-stale-badge").style.display = (p1 && p1.stale) ? "inline-block" : "none";
+        document.getElementById("sub-grid").textContent = p1
+          ? (p1.age_s != null ? `Updated ${Number(p1.age_s).toFixed(1)}s ago` : "Connected")
+          : "No meter data received";
+
+        const batt = d.battery || {};
+        const battCfg = Boolean(batt.configured);
+        const battW = (battCfg && batt.ac_power_w != null) ? Number(batt.ac_power_w) : null;
+        const battSoc = (battCfg && batt.soc_pct != null) ? Number(batt.soc_pct) : null;
+        document.getElementById("batt-age").textContent = (battCfg && batt.age_s != null) ? `${Math.round(batt.age_s)}s ago` : "";
+        if (!battCfg || battSoc === null) {
+          document.getElementById("val-batt").textContent = "—";
+          document.getElementById("sub-batt").textContent = battCfg ? "Waiting for battery poll" : "No battery connected (standby)";
+        } else {
+          document.getElementById("val-batt").textContent = `${battSoc.toFixed(1)}% · ${fmtW(battW)}`;
+          document.getElementById("sub-batt").textContent = batt.voltage_v != null ? `DC ${Number(batt.voltage_v).toFixed(2)} V` : "Connected";
+        }
+
+        const homeW = d.home_net_load_w != null ? Number(d.home_net_load_w) : null;
+        document.getElementById("val-home").textContent = fmtAbsW(homeW);
+        document.getElementById("sub-home").textContent = d.home_load_includes_pv
+          ? `Includes live PV (${fmtAbsW(d.latest_pv_w)})`
+          : "Net load excl. direct solar self-consumption";
+
+        document.getElementById("val-mode").textContent = d.active_mode || "—";
+        const modeNotes = [];
+        if (d.dry_run) modeNotes.push("Shadow Mode (zero writes)");
+        if (d.ev_charging) modeNotes.push(`EV active (${Math.round(d.ev_power_w || 0)} W)`);
+        if (d.override_active && d.override) modeNotes.push(`Override: ${d.override.mode}`);
+        document.getElementById("sub-mode").textContent = modeNotes.length ? modeNotes.join(" · ") : "Automatic LP schedule";
+
+        document.getElementById("cnt-imp-t1").textContent = fmtKwh(p1 && p1.import_t1_kwh);
+        document.getElementById("cnt-imp-t2").textContent = fmtKwh(p1 && p1.import_t2_kwh);
+        document.getElementById("cnt-exp-t1").textContent = fmtKwh(p1 && p1.export_t1_kwh);
+        document.getElementById("cnt-exp-t2").textContent = fmtKwh(p1 && p1.export_t2_kwh);
+
+        renderAlarms(d.alarms);
+        renderFlow(gridW, homeW, battW, battSoc, battCfg, d.latest_pv_w);
+
+        history.push({ ts: Date.now(), gridW, battW });
+        if (history.length > MAX_POINTS) history.shift();
+        renderRollingChart();
+
+        const nowLabel = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+        document.getElementById("live-status").textContent = `Live · ${nowLabel}`;
+      } catch (_err) {
+        document.getElementById("live-status").textContent = "Connection error (retrying...)";
+      }
+    }
+
+    function startPolling() {
+      if (!pollTimer) pollTimer = setInterval(refreshLive, 1500);
+      if (!calTimer) calTimer = setInterval(refreshCalibration, 60000);
+    }
+
+    function stopPolling() {
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      if (calTimer) { clearInterval(calTimer); calTimer = null; }
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        stopPolling();
+      } else {
+        refreshLive();
+        refreshCalibration();
+        startPolling();
+      }
+    });
+
+    refreshLive();
+    refreshCalibration();
+    startPolling();
+  </script>
+</body>
+</html>

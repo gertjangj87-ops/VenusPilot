@@ -146,7 +146,14 @@ def test_api_endpoints_auth_and_schedule_widget() -> None:
     widget = client.get("/schedule")
     assert widget.status_code == 200
     assert "VenusPilot" in widget.text
-    assert "/api/schedule" in widget.text
+    assert "api/schedule" in widget.text
+    assert "innerHTML" not in widget.text
+
+    live_page = client.get("/live")
+    assert live_page.status_code == 200
+    assert "api/live" in live_page.text
+    assert "visibilitychange" in live_page.text
+    assert "innerHTML" not in live_page.text
 
     # Mutating endpoint rejects missing/wrong secret
     assert client.post("/api/ev", json={"charging": True}).status_code == 401
@@ -909,9 +916,9 @@ def test_schedule_api_single_request_fields_status_and_xss_free_widget(tmp_path)
     assert "innerHTML" not in html
     assert "outerHTML" not in html
     assert "insertAdjacentHTML" not in html
-    assert 'fetch("/api/schedule")' in html
+    assert 'fetch("api/schedule")' in html
     assert 'fetch("/api/status")' not in html
-    assert "Modbus Circuit Breaker OPEN" in html
+    assert "Battery Circuit Breaker OPEN" in html
     assert "SHADOW MODE" in html
     assert "EV_PAUSE" in html
     assert "OVERRIDE" in html
@@ -1209,5 +1216,86 @@ async def test_pr4_strict_bool_empty_marstek_host_and_ev_override_interlocks(tmp
         await engine.handle_ev_event(charging=True, power_w=7400)
         assert engine.override is None
         assert engine.active_mode == BatteryMode.EV_PAUSE
+    finally:
+        await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_pr6_api_live_zero_extra_modbus_polls_fallback_and_calibration_accuracy(tmp_path) -> None:
+    """PR 6: GET /api/live does zero extra Modbus polls, falls back silently on meter timeout, and /api/status reports 24h/7d accuracy."""
+    from venuspilot.core.models import MeterReading
+
+    settings = Settings()
+    settings.storage.db_path = str(tmp_path / "live.db")
+    settings.modbus.dry_run = True
+    settings.api.webhook_secret = "live-sec"
+
+    class _FlakyMeter:
+        def __init__(self) -> None:
+            self.fail = False
+
+        async def read(self, *, client=None):
+            _ = client
+            if self.fail:
+                raise TimeoutError("p1-bridge timeout")
+            return MeterReading(
+                power_w=650.0,
+                import_w=650.0,
+                export_w=0.0,
+                import_t1_kwh=100.0,
+                import_t2_kwh=200.0,
+                export_t1_kwh=10.0,
+                export_t2_kwh=20.0,
+                updated_at=datetime.now(timezone.utc),
+                stale=False,
+                age_s=0.4,
+            )
+
+    meter = _FlakyMeter()
+    engine = VenusPilotEngine(settings, meter=meter)
+    app = create_app(engine, manage_lifecycle=False)
+    client = TestClient(app)
+
+    try:
+        # Seed a few recent night telemetry rows for 24h/7d accuracy check
+        now_q = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        for i in range(4):
+            engine.storage.upsert_telemetry_15m(
+                now_q - timedelta(hours=i + 1),
+                grid_avg_w=420.0,
+                pv_actual_w=0.0,
+                batt_ac_avg_w=0.0,
+                ev_charging=False,
+            )
+
+        r1 = client.get("/api/live")
+        assert r1.status_code == 200
+        b1 = r1.json()
+        assert b1["p1"]["power_w"] == 650.0
+        assert b1["home_net_load_w"] == 650.0
+        assert b1["home_load_includes_pv"] is False
+        assert b1["battery"]["configured"] is False
+        assert engine.battery.poll_attempts == 0  # Zero extra Modbus polls!
+
+        # Push live PV -> home_net_load_w includes PV!
+        client.post("/api/pv", headers={"X-API-Key": "live-sec"}, json={"power_w": 300.0})
+        r2 = client.get("/api/live")
+        assert r2.json()["home_net_load_w"] == 950.0
+        assert r2.json()["home_load_includes_pv"] is True
+
+        # Meter times out -> falls back to cached P1 with zero WARNING/ERROR spam
+        meter.fail = True
+        r3 = client.get("/api/live")
+        assert r3.status_code == 200
+        assert r3.json()["p1"]["power_w"] == 650.0
+        assert engine.log_handler.query(min_level="WARNING", limit=20) == []
+
+        # Status includes block_defaults_w, block_bounds_w, block_hours, calibrated_blocks, and accuracy
+        st = client.get("/api/status").json()
+        cal = st["calibration"]
+        assert "block_defaults_w" in cal and cal["block_defaults_w"]["night"] == 400.0
+        assert "block_bounds_w" in cal and cal["block_hours"]["night"] == [0, 7]
+        assert cal["accuracy"]["last_24h"]["quarters_compared"] == 4
+        assert cal["accuracy"]["last_7d"]["quarters_compared"] == 4
     finally:
         await engine.stop()
