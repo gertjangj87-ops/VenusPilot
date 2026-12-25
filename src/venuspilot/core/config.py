@@ -290,9 +290,10 @@ class CalibrationConfig(BaseModel):
 
 
 class ModbusConfig(BaseModel):
-    host: str = "192.168.1.50"
+    host: str = ""
     port: int = Field(default=502, ge=1, le=65535)
     unit_id: int = Field(default=1, ge=0, le=255)
+    soc_register_mode: Literal["gen3_34002", "legacy_32104"] = "gen3_34002"
     timeout_s: float = Field(default=2.0, gt=0.5)
     retries: int = Field(default=0, ge=0, le=3)
     inter_request_delay_ms: int = Field(default=50, ge=0, le=500)

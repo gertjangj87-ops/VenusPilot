@@ -45,6 +45,10 @@ class TemplateBatteryDriver:
         self.poll_successes = 0
 
     @property
+    def is_configured(self) -> bool:
+        return True
+
+    @property
     def drift_circuit_open(self) -> bool:
         return False
 
@@ -64,18 +68,28 @@ class TemplateBatteryDriver:
     def reset_drift_circuit_breaker(self) -> None:
         return None
 
-    def check_outage(self, *, now_mono: float | None = None) -> tuple[bool, float]:  # noqa: ARG002
-        return False, 0.0
+    def check_outage(self, *, now_mono: float | None = None) -> tuple[bool, bool]:  # noqa: ARG002
+        return False, False
 
-    async def poll(self, *, now_mono: float | None = None) -> BatteryTelemetry:  # noqa: ARG002
+    def reset_daily_uptime(self) -> None:
+        self.poll_attempts = 0
+        self.poll_successes = 0
+
+    async def poll(
+        self,
+        *,
+        now_utc: datetime | None = None,
+        now_mono: float | None = None,  # noqa: ARG002
+    ) -> BatteryTelemetry:
         """Read live telemetry from your battery. Raise on transport/plausibility error."""
         self.poll_attempts += 1
+        ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         # TODO: Replace with real local API / Modbus / MQTT poll
         raw_soc = 50.0
         filtered_soc = self.soc_filter.filter(raw_soc)
         self.poll_successes += 1
         return BatteryTelemetry(
-            timestamp=datetime.now(timezone.utc),
+            timestamp=ts_now,
             battery_voltage_v=52.0,
             battery_current_a=0.0,
             battery_power_dc_w=0,
@@ -106,7 +120,9 @@ class TemplateBatteryDriver:
             raw_w = self.battery_cfg.max_charge_w if cmd.charge_power_w is None else cmd.charge_power_w
             _charge_w = self.battery_cfg.round_power_w(raw_w, self.battery_cfg.max_charge_w)
             # TODO: Write charge command + cmd.target_soc_pct to hardware
-        elif cmd.mode == BatteryMode.EXPORT and self.capabilities.supports_export:
+        elif cmd.mode == BatteryMode.EXPORT:
+            if not self.capabilities.supports_export:
+                raise ValueError("EXPORT mode is not supported by this battery adapter")
             raw_w = self.battery_cfg.max_discharge_w if cmd.discharge_power_w is None else cmd.discharge_power_w
             _discharge_w = self.battery_cfg.round_power_w(raw_w, self.battery_cfg.max_discharge_w)
             # TODO: Write export / force-discharge command to hardware

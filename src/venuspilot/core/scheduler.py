@@ -65,9 +65,6 @@ from venuspilot.core.planner import (
 from venuspilot.core.safety import ModeCommand
 from venuspilot.core.storage import Storage, _parse_iso
 
-# Standard Force Mode stop value (0) for hardware auto-reset checks
-FORCE_MODE_STOP = 0
-
 logger = logging.getLogger("venuspilot.scheduler")
 
 
@@ -502,12 +499,18 @@ class VenusPilotEngine:
         self._started_mono = time.monotonic()
         self._unhealthy_since_mono = None
         logger.info(
-            "Starting VenusPilot engine (dry_run=%s, marstek=%s:%d)",
+            "Starting VenusPilot engine (dry_run=%s, battery=%s, configured=%s)",
             self.settings.modbus.dry_run,
-            self.settings.modbus.host,
-            self.settings.modbus.port,
+            self.settings.battery.type,
+            self.battery.is_configured,
             extra={"event": "engine_start"},
         )
+        if not self.battery.is_configured:
+            logger.info(
+                "No battery host configured — running in pre-hardware standby "
+                "(P1 telemetry, calibration & LP schedule active; battery polls skipped)",
+                extra={"event": "pre_hardware_standby"},
+            )
         if not self.settings.api.webhook_secret:
             if self.settings.modbus.dry_run:
                 logger.warning(
@@ -1020,39 +1023,45 @@ class VenusPilotEngine:
                     self._accumulator.end_meter_ts = carry_ts
                     self._accumulator.end_meter_mono = carry_mono
 
-            # 2. Poll configured BatteryDriver
+            # 2. Poll configured BatteryDriver (skip cleanly in pre-hardware standby)
             telemetry: BatteryTelemetry | None = None
-            try:
-                telemetry = await self.modbus.poll(now_utc=now_utc, now_mono=now_mono)
-                self.latest_telemetry = telemetry
-                self.last_poll_success_at = now_utc
-                if self.modbus.consume_drift():
+            if self.battery.is_configured:
+                try:
+                    telemetry = await self.modbus.poll(now_utc=now_utc, now_mono=now_mono)
+                    self.latest_telemetry = telemetry
+                    self.last_poll_success_at = now_utc
+                    if self.modbus.consume_drift():
+                        async with self._plan_lock:
+                            await self._apply_current_command()
+                except Exception as exc:
+                    logger.warning("Battery poll failed: %s", exc)
+
+                # Clear expired manual overrides within 30s instead of waiting for next quarter replan
+                if self.override is not None and now_utc >= self.override.until_utc:
                     async with self._plan_lock:
-                        await self._apply_current_command()
-            except Exception as exc:
-                logger.warning("Modbus poll failed: %s", exc)
+                        if self.override is not None and now_utc >= self.override.until_utc:
+                            await self._apply_current_command()
 
-            # Clear expired manual overrides within 30s instead of waiting for next quarter replan
-            if self.override is not None and now_utc >= self.override.until_utc:
-                async with self._plan_lock:
-                    if self.override is not None and now_utc >= self.override.until_utc:
-                        await self._apply_current_command()
-
-            alert_down, alert_up = self.modbus.check_outage(now_mono=now_mono)
-            if alert_down:
-                self._alarm_battery_unreachable = True
-                logger.error(
-                    "Battery driver (%s) unreachable (> %ds).",
-                    self.settings.modbus.host,
-                    self.settings.modbus.outage_alert_after_s,
-                    extra={"event": "modbus_outage"},
-                )
-            elif alert_up:
-                self._alarm_battery_unreachable = False
-                logger.info(
-                    "Battery driver connection restored.",
-                    extra={"event": "modbus_outage"},
-                )
+                alert_down, alert_up = self.modbus.check_outage(now_mono=now_mono)
+                if alert_down:
+                    self._alarm_battery_unreachable = True
+                    logger.error(
+                        "Battery driver (%s) unreachable (> %ds).",
+                        self.settings.modbus.host,
+                        self.settings.modbus.outage_alert_after_s,
+                        extra={"event": "modbus_outage"},
+                    )
+                elif alert_up:
+                    self._alarm_battery_unreachable = False
+                    logger.info(
+                        "Battery driver connection restored.",
+                        extra={"event": "modbus_outage"},
+                    )
+            else:
+                if self.override is not None and now_utc >= self.override.until_utc:
+                    async with self._plan_lock:
+                        if self.override is not None and now_utc >= self.override.until_utc:
+                            await self._apply_current_command()
 
             # Observe 100% balancing completion (monotonic!) & fixed-anchor RTE
             if telemetry is not None:
@@ -1066,11 +1075,7 @@ class VenusPilotEngine:
                         self.active_mode in {BatteryMode.HOLD, BatteryMode.DISCHARGE}
                         and pv_surplus_w > 100.0
                     )
-                    fw_reset_done = (
-                        self.active_mode == BatteryMode.CHARGE
-                        and telemetry.force_mode_reg == FORCE_MODE_STOP
-                        and telemetry.soc_filtered_pct >= 98.0
-                    )
+                    fw_reset_done = bool(telemetry.charge_stopped_by_bms)
                     just_balanced = False
                     if (soft_bal or hard_bal) and self.modbus.balance_monitor.observe(
                         soc_pct=telemetry.soc_filtered_pct,
@@ -1426,6 +1431,25 @@ class VenusPilotEngine:
         """Apply a concrete ModeCommand to the battery driver and update state/telemetry."""
         now_utc = datetime.now(timezone.utc)
         prev_mode = self.active_mode
+
+        if not self.battery.is_configured:
+            self.active_mode = cmd.mode
+            actual_label = f"STANDBY:{cmd.mode.value}"
+            cur_q = floor_quarter(now_utc)
+            try:
+                if actual_label != self._persisted_active_mode_label:
+                    await asyncio.to_thread(
+                        self.storage.set_state, "active_mode", value_text=actual_label, now_utc=now_utc
+                    )
+                    self._persisted_active_mode_label = actual_label
+                if self.active_mode != prev_mode or self._last_actual_mode_quarter != cur_q:
+                    await asyncio.to_thread(
+                        self.storage.upsert_telemetry_15m, cur_q, actual_mode=actual_label
+                    )
+                    self._last_actual_mode_quarter = cur_q
+            except sqlite3.Error as exc:
+                logger.error("SQLite error persisting standby active_mode %s: %s", actual_label, exc)
+            return self.active_mode != prev_mode
 
         try:
             verified_ok, _ = await self.modbus.apply_mode(cmd)
