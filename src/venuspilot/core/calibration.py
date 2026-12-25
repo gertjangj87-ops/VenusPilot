@@ -300,24 +300,13 @@ def calibrate_load_profile_w(
                 val,
             )
             src = f"prev({len(means)}d)"
-        elif night_calibrated:
-            val = round(_clamp(night_val, blk.min_w, blk.max_w), 1)
-            q_dict = {"p25": val, "p50": val, "p75": val}
-            if blk.name != night_blk.name:
-                logger.warning(
-                    "Block %r had only %d/%d valid days (no prior calibration); falling back to %r=%.1f W",
-                    blk.name,
-                    len(means),
-                    cfg.load_profile_min_days,
-                    night_blk.name,
-                    val,
-                )
-            src = f"fb:{night_blk.name}({len(means)}d)"
         elif blk.name == night_blk.name:
             val = night_val
             q_dict = {"p25": val, "p50": val, "p75": val}
             src = f"default({len(means)}d)"
         else:
+            # H5: Uncalibrated daytime/evening blocks retain their configured default_w
+            # (e.g. evening_peak=600 W) instead of collapsing to night_val when PV data is absent.
             val = round(float(blk.default_w), 1)
             q_dict = {"p25": val, "p50": val, "p75": val}
             src = f"default({len(means)}d)"

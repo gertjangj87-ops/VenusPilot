@@ -16,6 +16,7 @@ import math
 import os
 import signal
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -392,10 +393,12 @@ class VenusPilotEngine:
         self._last_p1_stale_tick_mono: float | None = None
         self._p1_stale_alerted: bool = False
         self._daily_counters: dict[str, dict[str, int]] = self.storage.load_daily_counters()
-        self._balanced_today: bool = False
+        self._balanced_local_day: str | None = None
         self._last_calibration_day: str | None = self.storage.get_state_text("last_calibration_day")
         self._last_backup_day: str | None = self.storage.get_state_text("last_backup_day")
         self._stop_event = asyncio.Event()
+        self._os_watchdog_stop = threading.Event()
+        self._os_watchdog_thread: threading.Thread | None = None
         self._tasks: list[asyncio.Task[None]] = []
 
         # Restore persisted EPEX & PV caches from SQLite so restarts during API outages keep planning
@@ -551,8 +554,28 @@ class VenusPilotEngine:
         for task in self._tasks:
             task.add_done_callback(self._on_background_task_done)
 
+        # M8: Lightweight OS-thread watchdog detects frozen asyncio event loops too
+        self._os_watchdog_stop.clear()
+        self._os_watchdog_thread = threading.Thread(
+            target=self._os_watchdog_loop,
+            name="vp-os-watchdog",
+            daemon=True,
+        )
+        self._os_watchdog_thread.start()
+
+    def _os_watchdog_loop(self) -> None:
+        while not self._os_watchdog_stop.wait(timeout=30.0):
+            try:
+                self.check_watchdog_stall()
+            except Exception:
+                pass
+
     async def stop(self) -> None:
         self._stop_event.set()
+        self._os_watchdog_stop.set()
+        if self._os_watchdog_thread is not None and self._os_watchdog_thread.is_alive():
+            self._os_watchdog_thread.join(timeout=1.0)
+        self._os_watchdog_thread = None
         to_cancel = list(self._tasks)
         if self._ev_release_task and not self._ev_release_task.done():
             to_cancel.append(self._ev_release_task)
@@ -573,6 +596,7 @@ class VenusPilotEngine:
         if self._owns_http:
             await self._http.aclose()
         detach_ring_buffer_handler(self.log_handler, logger_name="venuspilot")
+        self.log_handler.flush(timeout_s=2.0)
         self.log_handler.attach_storage(None)
         self.storage.close()
 
@@ -1119,7 +1143,7 @@ class VenusPilotEngine:
                             value_text=now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
                             now_utc=now_utc,
                         )
-                        self._balanced_today = True
+                        self._balanced_local_day = now_utc.astimezone(self.tz).strftime("%Y-%m-%d")
                         just_balanced = True
                         logger.info(
                             "100%% LFP cell balance completed (SoC=%.1f%%, AC=%+d W)",
@@ -1419,6 +1443,9 @@ class VenusPilotEngine:
                         price_sell_eur=cur.price_sell_eur,
                         planned_mode=cur.mode.value,
                         reason=cur.reason,
+                        planned_charge_w=cur.target_charge_w,
+                        planned_discharge_w=cur.target_discharge_w,
+                        planned_target_soc_pct=cur.target_soc_pct,
                     )
                 except sqlite3.Error as exc:
                     logger.error("SQLite error persisting planned quarter: %s", exc)
@@ -1548,7 +1575,7 @@ class VenusPilotEngine:
         local_yesterday = (now_utc.astimezone(self.tz).date() - timedelta(days=1)).strftime("%Y-%m-%d")
         day_str = target_day or local_yesterday
         uptime_pct = self.modbus.uptime_pct
-        balanced_today = self._balanced_today
+        balanced_local_day = self._balanced_local_day
         counter_snapshot, counter_ts = self._snapshot_daily_counters(now_utc)
         day_counters = dict(
             counter_snapshot.get(
@@ -1576,7 +1603,7 @@ class VenusPilotEngine:
                 if cal_after.last_full_balance_at is not None
                 else None
             )
-            balanced_full = balanced_today or (last_bal_local_day == day_str)
+            balanced_full = (balanced_local_day == day_str) or (last_bal_local_day == day_str)
             summary = build_daily_summary(
                 self.storage,
                 self.settings.calibration,
@@ -1603,7 +1630,8 @@ class VenusPilotEngine:
 
         summary, pruned = await asyncio.to_thread(_do_db_work)
         self.modbus.reset_daily_uptime()
-        self._balanced_today = False
+        if self._balanced_local_day == day_str:
+            self._balanced_local_day = None
         logger.info(
             "Daily summary %s saved: savings=€%.2f, pv_actual=%.2f/%.2f kWh, modbus_writes=%d, pruned=%d old rows",
             summary.day,
@@ -1919,25 +1947,19 @@ class VenusPilotEngine:
                 local_now = datetime.now(self.tz)
                 today_key = local_now.strftime("%Y-%m-%d")
 
-                if (
-                    local_now.hour == 3
-                    and local_now.minute >= 15
-                    and self._last_calibration_day != today_key
-                ):
-                    self._last_calibration_day = today_key
-                    try:
-                        await asyncio.to_thread(
-                            self.storage.set_state, "last_calibration_day", value_text=today_key
-                        )
-                    except sqlite3.Error as exc:
-                        logger.error("SQLite error saving last_calibration_day: %s", exc)
-                    await self._safe_run("daily_calibration", self.run_daily_calibration)
+                past_0315 = local_now.hour > 3 or (local_now.hour == 3 and local_now.minute >= 15)
+                if past_0315 and self._last_calibration_day != today_key:
+                    if await self._safe_run("daily_calibration", self.run_daily_calibration):
+                        self._last_calibration_day = today_key
+                        try:
+                            await asyncio.to_thread(
+                                self.storage.set_state, "last_calibration_day", value_text=today_key
+                            )
+                        except sqlite3.Error as exc:
+                            logger.error("SQLite error saving last_calibration_day: %s", exc)
 
-                if (
-                    local_now.hour == 3
-                    and local_now.minute >= 20
-                    and self._last_backup_day != today_key
-                ):
+                past_0320 = local_now.hour > 3 or (local_now.hour == 3 and local_now.minute >= 20)
+                if past_0320 and self._last_backup_day != today_key:
                     if await self._safe_run(
                         "daily_backup",
                         lambda day=today_key: self.run_daily_backup(day_str=day),

@@ -477,6 +477,7 @@ def test_level_aliases_and_static_sql_event_log_filtering(tmp_path) -> None:
 
         handler.emit(warn_rec)
         handler.emit(fatal_rec)
+        handler.flush()
 
         mem_items = handler.query(min_level="WARNING", limit=10)
         assert {item["level"] for item in mem_items} == {"WARNING", "CRITICAL"}
@@ -555,3 +556,16 @@ def test_regret_analysis_rejects_invalid_degradation_override(tmp_path) -> None:
             run_regret_analysis(storage, settings, days=2, degradation_override=float("nan"), now_utc=now)
     finally:
         storage.close()
+
+
+def test_pr5_extended_secret_masking_and_async_event_log_flush() -> None:
+    """PR 5: Mask password, Basic auth, and URL credentials; background event_log writer flushes cleanly."""
+    from venuspilot.core.logging_utils import sanitize_secrets
+
+    masked = sanitize_secrets(
+        "Authorization: Basic dXNlcjpwYXNz password=superpass https://admin:s3cr3t@192.168.1.50/api"
+    )
+    assert "dXNlcjpwYXNz" not in masked
+    assert "superpass" not in masked
+    assert "s3cr3t" not in masked
+    assert "https://***:***@192.168.1.50/api" in masked

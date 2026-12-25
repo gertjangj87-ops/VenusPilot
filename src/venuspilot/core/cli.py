@@ -393,7 +393,13 @@ def _cmd_report(*, config_path: str | None, days: int) -> int:
         storage.close()
 
 
-def _cmd_regret(*, config_path: str | None, days: int, deg: float | None) -> int:
+def _cmd_regret(
+    *,
+    config_path: str | None,
+    days: int,
+    deg: float | None,
+    estimate_pv_from_forecast: bool = False,
+) -> int:
     settings = load_settings(config_path)
     storage = Storage(settings.storage.db_path)
     try:
@@ -403,6 +409,7 @@ def _cmd_regret(*, config_path: str | None, days: int, deg: float | None) -> int
                 settings,
                 days=days,
                 degradation_override=deg,
+                estimate_pv_from_forecast=estimate_pv_from_forecast,
             )
         except ValueError as exc:
             print(f"Invalid regret option: {exc}")
@@ -475,6 +482,11 @@ def main() -> None:
         default=None,
         help="Optional override for battery degradation (€/kWh discharged, e.g. 0.03 for sensitivity check)",
     )
+    p_regret.add_argument(
+        "--estimate-pv-from-forecast",
+        action="store_true",
+        help="Estimate missing daytime pv_actual_w from pv_forecast_raw_w * pv_factor (for setups without a PV meter)",
+    )
 
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
@@ -506,7 +518,12 @@ def main() -> None:
         rc = _cmd_report(config_path=args.config, days=max(1, args.days))
         raise SystemExit(rc)
     if args.command == "regret":
-        rc = _cmd_regret(config_path=args.config, days=max(1, args.days), deg=args.deg)
+        rc = _cmd_regret(
+            config_path=args.config,
+            days=max(1, args.days),
+            deg=args.deg,
+            estimate_pv_from_forecast=args.estimate_pv_from_forecast,
+        )
         raise SystemExit(rc)
 
 

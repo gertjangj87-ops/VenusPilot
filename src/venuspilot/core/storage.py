@@ -33,7 +33,10 @@ CREATE TABLE IF NOT EXISTS telemetry_15m (
     price_sell_eur    REAL,
     planned_mode      TEXT,
     actual_mode       TEXT,
-    reason            TEXT
+    reason            TEXT,
+    planned_charge_w       INTEGER,
+    planned_discharge_w    INTEGER,
+    planned_target_soc_pct REAL
 );
 
 CREATE TABLE IF NOT EXISTS calibration_state (
@@ -117,6 +120,23 @@ class Storage:
             self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.executescript(SCHEMA_SQL)
             self._migrate_daily_summary_columns()
+            self._migrate_telemetry_columns()
+
+    def _migrate_telemetry_columns(self) -> None:
+        """Idempotently add planned power/target columns to existing `telemetry_15m` tables."""
+        existing = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(telemetry_15m)").fetchall()
+        }
+        migrations = (
+            ("planned_charge_w", "INTEGER"),
+            ("planned_discharge_w", "INTEGER"),
+            ("planned_target_soc_pct", "REAL"),
+        )
+        for col, col_type in migrations:
+            if col not in existing:
+                self._conn.execute(f"ALTER TABLE telemetry_15m ADD COLUMN {col} {col_type}")
+                logger.info("Migrated telemetry_15m table: added column %s", col)
 
     def _migrate_daily_summary_columns(self) -> None:
         """Idempotently add new operational counter columns to existing `daily_summary` tables."""
@@ -157,6 +177,9 @@ class Storage:
         planned_mode: str | None = None,
         actual_mode: str | None = None,
         reason: str | None = None,
+        planned_charge_w: int | None = None,
+        planned_discharge_w: int | None = None,
+        planned_target_soc_pct: float | None = None,
     ) -> None:
         """Insert or merge a 15-minute live telemetry row (preserving non-null existing values when omitted)."""
         key = _iso(slot_start)
@@ -168,23 +191,27 @@ class Storage:
                     slot_start, grid_avg_w, pv_actual_w, pv_forecast_raw_w,
                     batt_ac_avg_w, soc_start_pct, soc_end_pct,
                     chg_kwh_counter, dis_kwh_counter, ev_charging,
-                    price_buy_eur, price_sell_eur, planned_mode, actual_mode, reason
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), ?, ?, ?, ?, ?)
+                    price_buy_eur, price_sell_eur, planned_mode, actual_mode, reason,
+                    planned_charge_w, planned_discharge_w, planned_target_soc_pct
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(slot_start) DO UPDATE SET
-                    grid_avg_w        = COALESCE(excluded.grid_avg_w, telemetry_15m.grid_avg_w),
-                    pv_actual_w       = COALESCE(excluded.pv_actual_w, telemetry_15m.pv_actual_w),
-                    pv_forecast_raw_w = COALESCE(excluded.pv_forecast_raw_w, telemetry_15m.pv_forecast_raw_w),
-                    batt_ac_avg_w     = COALESCE(excluded.batt_ac_avg_w, telemetry_15m.batt_ac_avg_w),
-                    soc_start_pct     = COALESCE(telemetry_15m.soc_start_pct, excluded.soc_start_pct),
-                    soc_end_pct       = COALESCE(excluded.soc_end_pct, telemetry_15m.soc_end_pct),
-                    chg_kwh_counter   = COALESCE(excluded.chg_kwh_counter, telemetry_15m.chg_kwh_counter),
-                    dis_kwh_counter   = COALESCE(excluded.dis_kwh_counter, telemetry_15m.dis_kwh_counter),
-                    ev_charging       = CASE WHEN ? IS NULL THEN telemetry_15m.ev_charging ELSE MAX(telemetry_15m.ev_charging, ?) END,
-                    price_buy_eur     = COALESCE(excluded.price_buy_eur, telemetry_15m.price_buy_eur),
-                    price_sell_eur    = COALESCE(excluded.price_sell_eur, telemetry_15m.price_sell_eur),
-                    planned_mode      = COALESCE(excluded.planned_mode, telemetry_15m.planned_mode),
-                    actual_mode       = COALESCE(excluded.actual_mode, telemetry_15m.actual_mode),
-                    reason            = COALESCE(excluded.reason, telemetry_15m.reason)
+                    grid_avg_w             = COALESCE(excluded.grid_avg_w, telemetry_15m.grid_avg_w),
+                    pv_actual_w            = COALESCE(excluded.pv_actual_w, telemetry_15m.pv_actual_w),
+                    pv_forecast_raw_w      = COALESCE(excluded.pv_forecast_raw_w, telemetry_15m.pv_forecast_raw_w),
+                    batt_ac_avg_w          = COALESCE(excluded.batt_ac_avg_w, telemetry_15m.batt_ac_avg_w),
+                    soc_start_pct          = COALESCE(telemetry_15m.soc_start_pct, excluded.soc_start_pct),
+                    soc_end_pct            = COALESCE(excluded.soc_end_pct, telemetry_15m.soc_end_pct),
+                    chg_kwh_counter        = COALESCE(excluded.chg_kwh_counter, telemetry_15m.chg_kwh_counter),
+                    dis_kwh_counter        = COALESCE(excluded.dis_kwh_counter, telemetry_15m.dis_kwh_counter),
+                    ev_charging            = CASE WHEN ? IS NULL THEN telemetry_15m.ev_charging ELSE MAX(telemetry_15m.ev_charging, ?) END,
+                    price_buy_eur          = COALESCE(excluded.price_buy_eur, telemetry_15m.price_buy_eur),
+                    price_sell_eur         = COALESCE(excluded.price_sell_eur, telemetry_15m.price_sell_eur),
+                    planned_mode           = COALESCE(excluded.planned_mode, telemetry_15m.planned_mode),
+                    actual_mode            = COALESCE(excluded.actual_mode, telemetry_15m.actual_mode),
+                    reason                 = COALESCE(excluded.reason, telemetry_15m.reason),
+                    planned_charge_w       = COALESCE(excluded.planned_charge_w, telemetry_15m.planned_charge_w),
+                    planned_discharge_w    = COALESCE(excluded.planned_discharge_w, telemetry_15m.planned_discharge_w),
+                    planned_target_soc_pct = COALESCE(excluded.planned_target_soc_pct, telemetry_15m.planned_target_soc_pct)
                 """,
                 (
                     key,
@@ -202,6 +229,9 @@ class Storage:
                     planned_mode,
                     actual_mode,
                     reason,
+                    planned_charge_w,
+                    planned_discharge_w,
+                    planned_target_soc_pct,
                     ev_int,
                     ev_int or 0,
                 ),
@@ -982,12 +1012,11 @@ class Storage:
                         (ts_iso, ts_iso, norm_level, component, event, message, traceback_text),
                     )
                     row_id = int(cur.lastrowid or 0)
-
-                self._prune_event_log_locked(
-                    max_rows=max_rows,
-                    retention_days=retention_days,
-                    now_utc=ts_now,
-                )
+                    self._prune_event_log_locked(
+                        max_rows=max_rows,
+                        retention_days=retention_days,
+                        now_utc=ts_now,
+                    )
                 return row_id
 
     def get_event_logs(

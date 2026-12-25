@@ -199,11 +199,11 @@ def test_load_profile_fallback_to_night_when_daytime_pv_missing_and_default_on_c
 
     prof = calibrate_load_profile_w(st, cfg, tz_name="Europe/Amsterdam", now_utc=now_utc)
     assert prof["night"] == pytest.approx(350.0, abs=0.5)
-    # Daytime blocks (< 60% valid coverage) MUST fall back to calibrated `night` (350 W), NOT defaults!
-    assert prof["morning"] == pytest.approx(350.0, abs=0.5)
-    assert prof["afternoon"] == pytest.approx(350.0, abs=0.5)
-    assert prof["evening_peak"] == pytest.approx(350.0, abs=0.5)
     assert prof["late_evening"] == pytest.approx(350.0, abs=0.5)
+    # H5: Uncalibrated daytime/evening blocks (< 60% valid coverage) retain their configured default_w!
+    assert prof["morning"] == pytest.approx(450.0, abs=0.5)
+    assert prof["afternoon"] == pytest.approx(450.0, abs=0.5)
+    assert prof["evening_peak"] == pytest.approx(600.0, abs=0.5)
     st.close()
 
 
@@ -661,8 +661,8 @@ def test_calibration_1b_nan_guards_pv_fail_closed_rte_guards_and_savings_null_gr
             st.upsert_telemetry_15m(t, grid_avg_w=w, batt_ac_avg_w=0.0, pv_actual_w=None, pv_forecast_raw_w=None)
     prof = calibrate_load_profile_w(st, cfg, tz_name="Europe/Amsterdam", now_utc=now_june)
     assert prof["night"] == pytest.approx(360.0, abs=0.5)  # 05:00-07:00 (100 W) skipped!
-    # Daytime blocks skipped (fail-closed) -> fall back to calibrated night=360 W (NOT 150 W!)
-    assert prof["afternoon"] == pytest.approx(360.0, abs=0.5)
+    # H5: Daytime blocks skipped (fail-closed) -> retain default_w=450 W (NOT 150 W!)
+    assert prof["afternoon"] == pytest.approx(450.0, abs=0.5)
     st.close()
 
     # 4. Legacy base_load_w fallback keeps night_calibrated=False -> evening_peak keeps default 600 W!

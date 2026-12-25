@@ -17,6 +17,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import logging
+import queue
 import re
 import sys
 import threading
@@ -50,15 +51,20 @@ _LEVEL_ALIASES: dict[str, str] = {
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # X-API-Key: <val>, X-API-Key=<val>, or JSON/dict {"X-API-Key": "<val>"}
     (re.compile(r"(?i)(x-api-key['\"]?\s*[:=]\s*['\"]?)([^\s'\",;}\]&]+)"), r"\1***"),
-    # Authorization: Bearer <val>, JSON {"Authorization": "Bearer <val>"}, or Bearer <val>
+    # Authorization: Bearer/Basic <val>, JSON {"Authorization": "Bearer/Basic <val>"}
     (
-        re.compile(r"(?i)((?:authorization['\"]?\s*[:=]\s*['\"]?)?bearer\s+)([^\s'\",;}\]&]+)"),
+        re.compile(r"(?i)((?:authorization['\"]?\s*[:=]\s*['\"]?)?(?:bearer|basic)\s+)([^\s'\",;}\]&]+)"),
         r"\1***",
     ),
-    # token=<val>, WEBHOOK_SECRET=<val>, HOMEY_API_KEY=<val>, api_key=<val>, secret=<val> (incl. JSON/dict keys)
+    # URL credentials: scheme://user:pass@host -> scheme://***:***@host
+    (
+        re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@"),
+        r"\1***:***@",
+    ),
+    # token=<val>, WEBHOOK_SECRET=<val>, HOMEY_API_KEY=<val>, api_key=<val>, secret=<val>, password=<val>
     (
         re.compile(
-            r"(?i)(\b(?:webhook_secret|homey_api_key|api_key|token|secret)['\"]?\s*[:=]\s*['\"]?)([^\s'\",;}\]&]+)"
+            r"(?i)(\b(?:webhook_secret|homey_api_key|api_key|token|secret|password|passwd)['\"]?\s*[:=]\s*['\"]?)([^\s'\",;}\]&]+)"
         ),
         r"\1***",
     ),
@@ -189,10 +195,68 @@ class RingBufferLogHandler(logging.Handler):
         self._clock_mono = clock_mono
         self._clock_utc = clock_utc or (lambda: datetime.now(timezone.utc))
         self._local = threading.local()
+        self._write_queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=1024)
+        self._writer_thread: threading.Thread | None = None
+        if storage is not None:
+            self._ensure_writer_thread()
+
+    def _ensure_writer_thread(self) -> None:
+        if self._writer_thread is not None and self._writer_thread.is_alive():
+            return
+        t = threading.Thread(
+            target=self._writer_loop,
+            name="vp-event-log-writer",
+            daemon=True,
+        )
+        t.start()
+        self._writer_thread = t
+
+    def _writer_loop(self) -> None:
+        while True:
+            item = self._write_queue.get()
+            try:
+                if item is None:
+                    return
+                storage = item["storage"]
+                secrets = item["secrets"]
+                try:
+                    storage.save_event_log(
+                        level=item["level"],
+                        component=item["component"],
+                        event=item["event"],
+                        message=item["message"],
+                        traceback_text=item["traceback_text"],
+                        now_utc=item["now_utc"],
+                        dedup_window_s=self._dedup_window_s,
+                        max_rows=EVENT_LOG_MAX_ROWS,
+                        retention_days=EVENT_LOG_RETENTION_DAYS,
+                    )
+                except Exception as exc:
+                    safe_err = sanitize_secrets(str(exc), extra_secrets=secrets)
+                    with suppress(OSError):
+                        sys.stderr.write(f"VenusPilot event_log persistence error: {safe_err}\n")
+            finally:
+                self._write_queue.task_done()
+
+    def flush(self, timeout_s: float = 2.0) -> None:
+        """Wait briefly for queued background SQLite event_log writes to drain."""
+        deadline = time.monotonic() + max(0.05, timeout_s)
+        while not self._write_queue.empty() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        # Wait for in-flight item in writer thread
+        with self._write_queue.all_tasks_done:
+            remaining = deadline - time.monotonic()
+            while self._write_queue.unfinished_tasks and remaining > 0:
+                self._write_queue.all_tasks_done.wait(timeout=remaining)
+                remaining = deadline - time.monotonic()
 
     def attach_storage(self, storage: Storage | None) -> None:
+        if storage is None:
+            self.flush(timeout_s=2.0)
         with self._data_lock:
             self._storage = storage
+            if storage is not None:
+                self._ensure_writer_thread()
 
     def register_secrets(self, *secrets: str) -> None:
         with self._data_lock:
@@ -286,26 +350,26 @@ class RingBufferLogHandler(logging.Handler):
                 )
             storage = self._storage
 
-        # Persist important/milestone events to SQLite `event_log` with recursion guard
+        # Enqueue important/milestone events for non-blocking background SQLite persistence (H7)
         if storage is not None and not getattr(self._local, "persisting", False):
             self._local.persisting = True
             try:
-                storage.save_event_log(
-                    level=level_name,
-                    component=component,
-                    event=event_name,
-                    message=message,
-                    traceback_text=tb_text,
-                    now_utc=now_utc,
-                    dedup_window_s=self._dedup_window_s,
-                    max_rows=EVENT_LOG_MAX_ROWS,
-                    retention_days=EVENT_LOG_RETENTION_DAYS,
-                )
-            except Exception as exc:
-                # Never crash application code due to event-log persistence errors
-                safe_err = sanitize_secrets(str(exc), extra_secrets=secrets)
-                with suppress(OSError):
-                    sys.stderr.write(f"VenusPilot event_log persistence error: {safe_err}\n")
+                self._ensure_writer_thread()
+                try:
+                    self._write_queue.put_nowait(
+                        {
+                            "storage": storage,
+                            "secrets": secrets,
+                            "level": level_name,
+                            "component": component,
+                            "event": event_name,
+                            "message": message,
+                            "traceback_text": tb_text,
+                            "now_utc": now_utc,
+                        }
+                    )
+                except queue.Full:
+                    pass
             finally:
                 self._local.persisting = False
 
