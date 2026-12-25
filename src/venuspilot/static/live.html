@@ -171,6 +171,15 @@
     </div>
 
     <div class="card">
+      <div class="card-label">
+        <span>Solar PV</span>
+        <span id="pv-src-badge" class="badge def-pill" style="display:none">FORECAST</span>
+      </div>
+      <div id="val-pv" class="card-val" style="color:#fbbf24">—</div>
+      <div id="sub-pv" class="card-sub">Waiting for PV forecast</div>
+    </div>
+
+    <div class="card">
       <div class="card-label"><span>Derived Net Home Load</span></div>
       <div id="val-home" class="card-val">—</div>
       <div id="sub-home" class="card-sub">Net load excl. direct solar self-consumption</div>
@@ -191,7 +200,7 @@
   <div class="panel">
     <div class="panel-title">
       <span>10-Minute Rolling Power (browser RAM)</span>
-      <span id="chart-meta" style="font-weight:400">Grid (orange/green) · Battery AC (blue)</span>
+      <span id="chart-meta" style="font-weight:400">Grid (orange) · Battery AC (blue) · Solar PV (yellow)</span>
     </div>
     <svg id="rolling-svg" class="rolling" viewBox="0 0 800 170" preserveAspectRatio="xMidYMid meet"></svg>
   </div>
@@ -273,11 +282,12 @@
       return node;
     }
 
-    function renderFlow(gridW, homeW, battW, battSoc, battConfigured, pvW, battSimulated) {
+    function renderFlow(gridW, homeW, battW, battSoc, battConfigured, pvW, battSimulated, pvForecastW) {
       const svg = document.getElementById("flow-svg");
       svg.replaceChildren();
 
-      const hasPv = pvW !== null && pvW !== undefined && Number.isFinite(Number(pvW));
+      const hasLivePv = pvW !== null && pvW !== undefined && Number.isFinite(Number(pvW));
+      const hasFcPv = pvForecastW !== null && pvForecastW !== undefined && Number.isFinite(Number(pvForecastW));
       const battLabel = battSimulated
         ? `Battery Sim (${battSoc != null ? Math.round(battSoc) + "%" : "—"})`
         : (battConfigured ? `Battery (${battSoc != null ? Math.round(battSoc) + "%" : "—"})` : "Battery (Standby)");
@@ -314,8 +324,10 @@
       const bDir = !battConfigured ? "Standby" : (battChg ? "Charge ▶" : (battDis ? "◀ Discharge" : "Idle"));
       addSvg(svg, "text", { x: 512, y: 46, fill: bColor, "font-size": 11, "font-weight": 600, "text-anchor": "middle" }, bDir);
 
-      if (hasPv) {
-        addSvg(svg, "text", { x: 380, y: 14, fill: "#fbbf24", "font-size": 11, "font-weight": 600, "text-anchor": "middle" }, `Solar PV: ${fmtAbsW(pvW)} ▼`);
+      if (hasLivePv) {
+        addSvg(svg, "text", { x: 380, y: 14, fill: "#fbbf24", "font-size": 11, "font-weight": 600, "text-anchor": "middle" }, `Solar PV (live): ${fmtAbsW(pvW)} ▼`);
+      } else if (hasFcPv) {
+        addSvg(svg, "text", { x: 380, y: 14, fill: "#fbbf24", "font-size": 11, "font-weight": 500, "text-anchor": "middle", opacity: "0.85" }, `Solar PV (forecast): ${fmtAbsW(pvForecastW)} ▼`);
       }
     }
 
@@ -335,6 +347,7 @@
       for (const pt of history) {
         if (pt.gridW !== null) vals.push(pt.gridW);
         if (pt.battW !== null) vals.push(pt.battW);
+        if (pt.pvW !== null) vals.push(pt.pvW);
       }
       const minV = Math.min(-500, ...vals);
       const maxV = Math.max(500, ...vals);
@@ -354,10 +367,12 @@
 
       const gridPts = [];
       const battPts = [];
+      const pvPts = [];
       history.forEach((pt, idx) => {
         const x = xOf(idx).toFixed(1);
         if (pt.gridW !== null) gridPts.push(`${x},${yOf(pt.gridW).toFixed(1)}`);
         if (pt.battW !== null) battPts.push(`${x},${yOf(pt.battW).toFixed(1)}`);
+        if (pt.pvW !== null) pvPts.push(`${x},${yOf(pt.pvW).toFixed(1)}`);
       });
 
       if (gridPts.length >= 2) {
@@ -365,6 +380,9 @@
       }
       if (battPts.length >= 2) {
         addSvg(svg, "polyline", { points: battPts.join(" "), fill: "none", stroke: "#3b82f6", "stroke-width": 1.8 });
+      }
+      if (pvPts.length >= 2) {
+        addSvg(svg, "polyline", { points: pvPts.join(" "), fill: "none", stroke: "#fbbf24", "stroke-width": 1.8, "stroke-dasharray": "4,2" });
       }
 
       const firstT = new Date(history[0].ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
@@ -508,10 +526,43 @@
           document.getElementById("sub-batt").textContent = battSim ? `Simulated · ${dcText}` : dcText;
         }
 
+        const pv = d.pv || {};
+        const pvLiveW = d.latest_pv_w != null ? Number(d.latest_pv_w) : (pv.live_w != null ? Number(pv.live_w) : null);
+        const pvFcNowW = pv.forecast_now_w != null ? Number(pv.forecast_now_w) : null;
+        const pvBadge = document.getElementById("pv-src-badge");
+        if (pvLiveW !== null) {
+          document.getElementById("val-pv").textContent = fmtAbsW(pvLiveW);
+          pvBadge.style.display = "inline-block";
+          pvBadge.className = "badge ok-pill";
+          pvBadge.textContent = "LIVE";
+        } else if (pvFcNowW !== null) {
+          document.getElementById("val-pv").textContent = fmtAbsW(pvFcNowW);
+          pvBadge.style.display = "inline-block";
+          pvBadge.className = "badge def-pill";
+          pvBadge.textContent = "FORECAST";
+        } else {
+          document.getElementById("val-pv").textContent = "—";
+          pvBadge.style.display = "none";
+        }
+        const pvSubParts = [];
+        if (pvLiveW !== null && pvFcNowW !== null) pvSubParts.push(`Fcst ${fmtAbsW(pvFcNowW)}`);
+        if (pv.today_actual_kwh != null && pv.today_pred_kwh != null) {
+          pvSubParts.push(`Today ${Number(pv.today_actual_kwh).toFixed(1)} / ${Number(pv.today_pred_kwh).toFixed(1)} kWh`);
+        } else if (pv.today_pred_kwh != null) {
+          pvSubParts.push(`Today fcst ${Number(pv.today_pred_kwh).toFixed(1)} kWh`);
+        }
+        if (pv.tomorrow_pred_kwh != null) {
+          pvSubParts.push(`Tom ${Number(pv.tomorrow_pred_kwh).toFixed(1)} kWh`);
+        }
+        if (pvLiveW === null && pv.configured_kwp > 0) {
+          pvSubParts.push("No /api/pv push");
+        }
+        document.getElementById("sub-pv").textContent = pvSubParts.length ? pvSubParts.join(" · ") : "No solar planes configured";
+
         const homeW = d.home_net_load_w != null ? Number(d.home_net_load_w) : null;
         document.getElementById("val-home").textContent = fmtAbsW(homeW);
         document.getElementById("sub-home").textContent = d.home_load_includes_pv
-          ? `Includes live PV (${fmtAbsW(d.latest_pv_w)})`
+          ? `Includes live PV (${fmtAbsW(pvLiveW)})`
           : "Net load excl. direct solar self-consumption";
 
         document.getElementById("val-mode").textContent = d.active_mode || "—";
@@ -527,9 +578,10 @@
         document.getElementById("cnt-exp-t2").textContent = fmtKwh(p1 && p1.export_t2_kwh);
 
         renderAlarms(d.alarms);
-        renderFlow(flowGridW, homeW, battW, battSoc, battCfg, d.latest_pv_w, battSim);
+        renderFlow(flowGridW, homeW, battW, battSoc, battCfg, pvLiveW, battSim, pvFcNowW);
 
-        history.push({ ts: Date.now(), gridW: flowGridW, battW });
+        const chartPvW = pvLiveW !== null ? pvLiveW : pvFcNowW;
+        history.push({ ts: Date.now(), gridW: flowGridW, battW, pvW: chartPvW });
         if (history.length > MAX_POINTS) history.shift();
         renderRollingChart();
 

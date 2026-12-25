@@ -129,6 +129,7 @@ class MarstekModbusDriver:
         self.poll_successes: int = 0
         self.poll_attempts: int = 0
         self._write_register_calls: int = 0
+        self._sign_mismatch_warned: bool = False
 
     def consume_write_register_calls(self) -> int:
         """Return and reset count of real Modbus `write_register` calls since last consume."""
@@ -148,6 +149,11 @@ class MarstekModbusDriver:
     @property
     def drift_circuit_open(self) -> bool:
         return self._drift_circuit_open
+
+    @property
+    def sign_mismatch_detected(self) -> bool:
+        """True if AC power register (30006) sign contradicted inverter_state (35100) on last poll."""
+        return self._sign_mismatch_warned
 
     def invalidate_verified_registers(self) -> None:
         self._last_verified_registers.clear()
@@ -339,6 +345,26 @@ class MarstekModbusDriver:
         self.poll_successes += 1
         self._first_failure_mono = None
         soc_filtered = self.soc_filter.filter(soc_raw)
+
+        # Sign-convention guard: inverter_state 35100 (2=charge, 3=discharge) vs AC power 30006
+        # VenusPilot convention requires ac_w > 0 when charging and ac_w < 0 when discharging.
+        sign_conflict = (inv_state == 2 and ac_w < -100) or (inv_state == 3 and ac_w > 100)
+        if sign_conflict:
+            if not self._sign_mismatch_warned:
+                self._sign_mismatch_warned = True
+                logger.warning(
+                    "AC power sign mismatch detected: reg 35100 inverter_state=%d (%s) but "
+                    "reg 30006 ac_power_w=%+d W (ac_power_invert_sign=%s). "
+                    "Toggle `modbus.ac_power_invert_sign` in config.yaml to prevent inverted "
+                    "household load calibration and savings!",
+                    inv_state,
+                    "charge" if inv_state == 2 else "discharge",
+                    ac_w,
+                    self.cfg.ac_power_invert_sign,
+                    extra={"event": "ac_sign_mismatch"},
+                )
+        elif (inv_state == 2 and ac_w > 100) or (inv_state == 3 and ac_w < -100):
+            self._sign_mismatch_warned = False
 
         total_chg = round(_to_uint32(energy_block[0], energy_block[1]) * 0.01, 2)
         total_dis = round(_to_uint32(energy_block[2], energy_block[3]) * 0.01, 2)

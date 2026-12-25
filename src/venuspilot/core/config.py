@@ -239,6 +239,7 @@ class CalibrationConfig(BaseModel):
     rte_max: float = Field(default=0.86, gt=0.0, le=1.0)
     rte_min_charged_kwh: float = Field(default=15.0, gt=0.0)
     rte_min_days: int = Field(default=7, ge=1)
+    rte_max_days: int = Field(default=21, ge=7, le=90)
 
     @model_validator(mode="after")
     def _validate_load_profile_blocks(self) -> CalibrationConfig:
@@ -275,6 +276,10 @@ class CalibrationConfig(BaseModel):
             raise ValueError(
                 f"rte_default ({self.rte_default}) must lie within "
                 f"[rte_min={self.rte_min}, rte_max={self.rte_max}]"
+            )
+        if self.rte_max_days < self.rte_min_days:
+            raise ValueError(
+                f"rte_max_days ({self.rte_max_days}) cannot be less than rte_min_days ({self.rte_min_days})"
             )
         if not (self.pv_factor_min <= self.pv_factor_default <= self.pv_factor_max):
             raise ValueError(

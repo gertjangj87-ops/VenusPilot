@@ -157,6 +157,7 @@
 
   <div class="status-strip">
     <div>Profile: <strong id="st-profile">—</strong></div>
+    <div>Solar PV: <strong id="st-pv">—</strong></div>
     <div>100% balance: <strong id="st-balance">—</strong></div>
   </div>
 
@@ -170,6 +171,7 @@
       <span class="legend-item"><span class="dot" style="background:var(--ev)"></span>EV_PAUSE</span>
       <span class="legend-item"><span class="dot" style="background:var(--price);height:3px"></span>Buy (€/kWh)</span>
       <span class="legend-item"><span class="dot" style="background:var(--soc);height:2px"></span>Expected SoC (%)</span>
+      <span class="legend-item"><span class="dot" style="background:#fbbf24;height:2px"></span>PV forecast (W)</span>
     </div>
     <div id="detail" class="detail">
       <span class="detail-sub">Hover or tap a 15-minute bar to inspect price and reason.</span>
@@ -282,8 +284,10 @@
       const prices = slots.map(s => s.price_buy_eur);
       const minP = Math.min(0, ...prices);
       const maxP = Math.max(0.35, ...prices) * 1.08;
+      const maxPv = Math.max(1000, ...slots.map(s => Number(s.pv_pred_w || 0)));
       const yPrice = p => padT + plotH - ((p - minP) / Math.max(0.01, maxP - minP)) * plotH;
       const ySoc = soc => padT + plotH - (Math.max(0, Math.min(100, soc)) / 100) * plotH;
+      const yPv = w => padT + plotH - (Math.max(0, Number(w) || 0) / maxPv) * plotH * 0.85;
 
       const add = (tag, attrs) => {
         const node = document.createElementNS(ns, tag);
@@ -310,6 +314,8 @@
       // Mode bars (height encodes price level, colored by mode)
       const pricePts = [];
       const socCoords = [];
+      const pvPts = [];
+      let hasAnyPv = false;
       slots.forEach((slot, i) => {
         const x = padL + i * barW;
         const yP = yPrice(slot.price_buy_eur);
@@ -334,6 +340,9 @@
         const cx = x + barW / 2;
         pricePts.push(`${cx.toFixed(1)},${yP.toFixed(1)}`);
         socCoords.push([cx, ySoc(slot.expected_soc_pct)]);
+        const pvVal = Number(slot.pv_pred_w || 0);
+        if (pvVal > 10) hasAnyPv = true;
+        pvPts.push(`${cx.toFixed(1)},${yPv(pvVal).toFixed(1)}`);
 
         // X-axis tick every 4 hours
         const hm = fmtTime(slot.start_utc, tz);
@@ -348,6 +357,27 @@
           lbl.textContent = hm;
         }
       });
+
+      // Solar PV forecast curve (shaded gold area + dashed line)
+      if (hasAnyPv && pvPts.length >= 2) {
+        const baseY = (padT + plotH).toFixed(1);
+        const firstX = pvPts[0].split(",")[0];
+        const lastX = pvPts[pvPts.length - 1].split(",")[0];
+        add("polygon", {
+          points: `${firstX},${baseY} ${pvPts.join(" ")} ${lastX},${baseY}`,
+          fill: "#fbbf24",
+          opacity: "0.14",
+          "pointer-events": "none"
+        });
+        add("polyline", {
+          points: pvPts.join(" "),
+          fill: "none",
+          stroke: "#fbbf24",
+          "stroke-width": 1.6,
+          "stroke-dasharray": "4,2",
+          "pointer-events": "none"
+        });
+      }
 
       // Price polyline & smooth expected SoC curve
       add("polyline", {
@@ -405,6 +435,13 @@
           `${Math.round(cal.base_load_w || 0)}W · ${fmtNum(cal.pv_factor || 0, 2)} · ${Math.round(cal.measured_rte_pct || 0)}%`;
 
         document.getElementById("st-profile").textContent = fmtLoadProfile(sched.load_profile_w || cal.load_profile_w);
+        const pv = sched.pv || {};
+        const pvTodayTxt = pv.today_actual_kwh != null
+          ? `${fmtNum(pv.today_actual_kwh, 1)} / ${fmtNum(pv.today_pred_kwh, 1)} kWh`
+          : `${fmtNum(pv.today_pred_kwh, 1)} kWh`;
+        const pvTomTxt = pv.tomorrow_pred_kwh != null ? ` · tom ${fmtNum(pv.tomorrow_pred_kwh, 1)} kWh` : "";
+        const pvLiveTxt = pv.live_w != null ? `now ${Math.round(pv.live_w)}W · ` : (pv.forecast_now_w != null ? `fcst ${Math.round(pv.forecast_now_w)}W · ` : "");
+        document.getElementById("st-pv").textContent = `${pvLiveTxt}today ${pvTodayTxt}${pvTomTxt}`;
         document.getElementById("st-balance").textContent =
           sched.days_since_balance != null ? `${fmtNum(sched.days_since_balance, 1)}d ago` : "never";
 

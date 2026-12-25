@@ -295,6 +295,7 @@ class LiveResponse(BaseModel):
     p1: dict[str, Any] | None = Field(..., description="Fresh 1-second smart-meter snapshot (or cached fallback).")
     simulated_grid_w: float | None = Field(default=None, description="Effective net grid power (W) including the simulated battery (only when `battery.simulated=true`).")
     latest_pv_w: float | None = Field(default=None, description="Latest live solar power pushed via POST /api/pv (W), or null if stale/absent.")
+    pv: dict[str, Any] | None = Field(default=None, description="Solar PV summary (live power, current forecast, today/tomorrow kWh totals, pv_factor).")
     home_net_load_w: float | None = Field(default=None, description="Derived net home load (W).")
     home_load_includes_pv: bool = Field(..., description="True when `latest_pv_w` is included in `home_net_load_w`.")
     battery: BatteryStatusModel = Field(..., description="RAM-cached battery telemetry (zero extra Modbus polls).")
@@ -324,6 +325,7 @@ class StatusResponse(BaseModel):
     alarms: AlarmsStatusModel = Field(..., description="Structured operational alarm flags for external monitoring and smart-home hubs.")
     battery: BatteryStatusModel = Field(..., description="Latest Marstek Venus E 3.0 Modbus telemetry.")
     p1: dict[str, Any] | None = Field(..., description="Latest P1-Bridge smart-meter snapshot.")
+    pv: dict[str, Any] | None = Field(default=None, description="Solar PV summary (live power, forecast, today/tomorrow kWh totals).")
     calibration: CalibrationStatusModel = Field(..., description="Active self-calibration snapshot.")
     savings_today_eur: float = Field(..., description="Estimated gross bill savings today (€).")
     tomorrow_prices_available: bool = Field(..., description="True once tomorrow's 96 EPEX quarters are loaded.")
@@ -373,6 +375,7 @@ class ScheduleResponse(BaseModel):
     load_profile_w: dict[str, float] = Field(..., description="Calibrated 5-block load profile (W).")
     days_since_balance: float | None = Field(..., description="Days elapsed since last 100% LFP cell balance.")
     battery: dict[str, Any] = Field(..., description="Compact live battery telemetry (`soc_pct`, `ac_power_w`).")
+    pv: dict[str, Any] | None = Field(default=None, description="Solar PV summary (live power, forecast, today/tomorrow kWh totals).")
     calibration: dict[str, Any] = Field(..., description="Compact calibration summary for the dashboard widget.")
     savings_today_eur: float = Field(..., description="Estimated gross bill savings today (€).")
 

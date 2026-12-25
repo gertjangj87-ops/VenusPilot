@@ -413,3 +413,62 @@ def test_configure_logging_mutes_httpx_info_noise_outside_debug() -> None:
     configure_logging("INFO", attach_ring_buffer=False)
     assert logging.getLogger("httpx").level == logging.WARNING
     assert logging.getLogger("httpcore").level == logging.WARNING
+
+
+@pytest.mark.asyncio
+async def test_partial_quarter_modbus_outage_discards_batt_avg_and_battery_type_switch_resets_rte_anchor(tmp_path) -> None:
+    """Partial-quarter Modbus outage drops batt_ac_avg_w; switching battery.type clears simulator RTE anchor."""
+    from venuspilot.core.scheduler import QuarterAccumulator
+
+    db_path = str(tmp_path / "outage_and_switch.db")
+    st = Storage(db_path)
+    slot_start = datetime(2027, 1, 15, 18, 0, tzinfo=timezone.utc)
+    acc = QuarterAccumulator(slot_start=slot_start)
+    # 10 grid samples across the quarter, but only 2 battery samples (partial Modbus outage < 50%)
+    for i in range(10):
+        acc.add(
+            grid_w=600.0,
+            pv_w=0.0,
+            batt_ac_w=-600.0 if i < 2 else None,
+            soc_pct=50.0 if i < 2 else None,
+            chg_kwh=None,
+            dis_kwh=None,
+            ev_charging=False,
+        )
+    acc.flush(st, final=True)
+    rows = st.get_telemetry_range(slot_start, slot_start + timedelta(minutes=15))
+    assert len(rows) == 1
+    assert rows[0]["grid_avg_w"] == pytest.approx(600.0)
+    assert rows[0]["batt_ac_avg_w"] is None
+
+    # Seed simulator RTE anchor, then instantiate engine with marstek_venus_e3 -> anchor MUST be cleared!
+    sim_settings = Settings.model_validate(
+        {"battery": {"type": "simulator"}, "solar": {"type": "none"}, "storage": {"db_path": db_path}}
+    )
+    eng_sim = VenusPilotEngine(sim_settings, storage=st)
+    st.set_states_atomic(
+        [
+            ("rte_anchor_ts", None, "2027-01-01T00:00:00Z"),
+            ("rte_anchor_soc", 50.0, None),
+            ("rte_anchor_chg_kwh", 20.0, None),
+            ("rte_anchor_dis_kwh", 16.0, None),
+        ]
+    )
+    await eng_sim.stop()
+
+    real_settings = Settings.model_validate(
+        {
+            "battery": {"type": "marstek_venus_e3"},
+            "modbus": {"host": ""},
+            "solar": {"type": "none"},
+            "storage": {"db_path": db_path},
+        }
+    )
+    eng_real = VenusPilotEngine(real_settings)
+    try:
+        cal = eng_real.storage.load_calibration(real_settings.calibration)
+        assert cal.rte_anchor_ts is None
+        assert cal.rte_anchor_chg_kwh is None
+        assert eng_real.storage.get_state_text("last_battery_type") == "marstek_venus_e3"
+    finally:
+        await eng_real.stop()

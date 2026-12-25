@@ -27,14 +27,14 @@
   <text x="63.0" y="228.2" text-anchor="end" class="tick">€200</text>
   <line x1="68.0" y1="161.2" x2="308.0" y2="161.2" stroke="#e2e8f0" stroke-width="1"/>
   <text x="63.0" y="164.7" text-anchor="end" class="tick">€400</text>
-  <rect x="79.5" y="261.2" width="17.0" height="26.9" rx="2" fill="#93c5fd"/>
-  <rect x="99.5" y="265.6" width="17.0" height="22.6" rx="2" fill="#2563eb"/>
-  <text x="98.0" y="257.2" text-anchor="middle" class="val">71</text>
+  <rect x="79.5" y="261.1" width="17.0" height="27.1" rx="2" fill="#93c5fd"/>
+  <rect x="99.5" y="265.5" width="17.0" height="22.7" rx="2" fill="#2563eb"/>
+  <text x="98.0" y="257.1" text-anchor="middle" class="val">71</text>
   <circle cx="98.0" cy="292.6" r="4" fill="#64748b" stroke="#ffffff" stroke-width="1"/>
   <text x="98.0" y="318.0" text-anchor="middle" class="tick">1×800W</text>
-  <rect x="139.5" y="246.0" width="17.0" height="42.1" rx="2" fill="#93c5fd"/>
-  <rect x="159.5" y="251.8" width="17.0" height="36.3" rx="2" fill="#2563eb"/>
-  <text x="158.0" y="242.0" text-anchor="middle" class="val">114</text>
+  <rect x="139.5" y="246.1" width="17.0" height="42.1" rx="2" fill="#93c5fd"/>
+  <rect x="159.5" y="251.9" width="17.0" height="36.2" rx="2" fill="#2563eb"/>
+  <text x="158.0" y="242.1" text-anchor="middle" class="val">114</text>
   <circle cx="158.0" cy="292.6" r="4" fill="#64748b" stroke="#ffffff" stroke-width="1"/>
   <text x="158.0" y="318.0" text-anchor="middle" class="tick">1×2.5kW</text>
   <rect x="199.5" y="224.2" width="17.0" height="63.9" rx="2" fill="#93c5fd"/>
@@ -42,9 +42,9 @@
   <text x="218.0" y="220.2" text-anchor="middle" class="val">171</text>
   <circle cx="218.0" cy="296.7" r="4" fill="#64748b" stroke="#ffffff" stroke-width="1"/>
   <text x="218.0" y="318.0" text-anchor="middle" class="tick">2×5kW</text>
-  <rect x="259.5" y="204.7" width="17.0" height="83.4" rx="2" fill="#93c5fd"/>
-  <rect x="279.5" y="218.0" width="17.0" height="70.1" rx="2" fill="#2563eb"/>
-  <text x="278.0" y="200.7" text-anchor="middle" class="val">221</text>
+  <rect x="259.5" y="204.6" width="17.0" height="83.6" rx="2" fill="#93c5fd"/>
+  <rect x="279.5" y="217.9" width="17.0" height="70.2" rx="2" fill="#2563eb"/>
+  <text x="278.0" y="200.6" text-anchor="middle" class="val">221</text>
   <circle cx="278.0" cy="300.6" r="4" fill="#64748b" stroke="#ffffff" stroke-width="1"/>
   <text x="278.0" y="318.0" text-anchor="middle" class="tick">3×7.5kW</text>
   <rect x="333.0" y="88.0" width="294.0" height="246.0" rx="6" fill="#f8fafc" stroke="#e2e8f0"/>
@@ -55,24 +55,24 @@
   <text x="372.0" y="228.2" text-anchor="end" class="tick">€200</text>
   <line x1="377.0" y1="161.2" x2="617.0" y2="161.2" stroke="#e2e8f0" stroke-width="1"/>
   <text x="372.0" y="164.7" text-anchor="end" class="tick">€400</text>
-  <rect x="388.5" y="257.6" width="17.0" height="30.6" rx="2" fill="#93c5fd"/>
-  <rect x="408.5" y="262.6" width="17.0" height="25.5" rx="2" fill="#2563eb"/>
+  <rect x="388.5" y="257.6" width="17.0" height="30.5" rx="2" fill="#93c5fd"/>
+  <rect x="408.5" y="262.7" width="17.0" height="25.5" rx="2" fill="#2563eb"/>
   <text x="407.0" y="253.6" text-anchor="middle" class="val">80</text>
   <circle cx="407.0" cy="292.8" r="4" fill="#64748b" stroke="#ffffff" stroke-width="1"/>
   <text x="407.0" y="318.0" text-anchor="middle" class="tick">1×800W</text>
-  <rect x="448.5" y="240.1" width="17.0" height="48.0" rx="2" fill="#93c5fd"/>
+  <rect x="448.5" y="240.0" width="17.0" height="48.1" rx="2" fill="#93c5fd"/>
   <rect x="468.5" y="246.8" width="17.0" height="41.4" rx="2" fill="#2563eb"/>
-  <text x="467.0" y="236.1" text-anchor="middle" class="val">130</text>
+  <text x="467.0" y="236.0" text-anchor="middle" class="val">130</text>
   <circle cx="467.0" cy="292.8" r="4" fill="#64748b" stroke="#ffffff" stroke-width="1"/>
   <text x="467.0" y="318.0" text-anchor="middle" class="tick">1×2.5kW</text>
-  <rect x="508.5" y="219.4" width="17.0" height="68.7" rx="2" fill="#93c5fd"/>
-  <rect x="528.5" y="229.4" width="17.0" height="58.8" rx="2" fill="#2563eb"/>
-  <text x="527.0" y="215.4" text-anchor="middle" class="val">185</text>
+  <rect x="508.5" y="219.3" width="17.0" height="68.8" rx="2" fill="#93c5fd"/>
+  <rect x="528.5" y="229.3" width="17.0" height="58.8" rx="2" fill="#2563eb"/>
+  <text x="527.0" y="215.3" text-anchor="middle" class="val">186</text>
   <circle cx="527.0" cy="297.4" r="4" fill="#64748b" stroke="#ffffff" stroke-width="1"/>
   <text x="527.0" y="318.0" text-anchor="middle" class="tick">2×5kW</text>
-  <rect x="568.5" y="201.4" width="17.0" height="86.8" rx="2" fill="#93c5fd"/>
-  <rect x="588.5" y="214.9" width="17.0" height="73.3" rx="2" fill="#2563eb"/>
-  <text x="587.0" y="197.4" text-anchor="middle" class="val">231</text>
+  <rect x="568.5" y="201.3" width="17.0" height="86.9" rx="2" fill="#93c5fd"/>
+  <rect x="588.5" y="214.8" width="17.0" height="73.4" rx="2" fill="#2563eb"/>
+  <text x="587.0" y="197.3" text-anchor="middle" class="val">231</text>
   <circle cx="587.0" cy="301.5" r="4" fill="#64748b" stroke="#ffffff" stroke-width="1"/>
   <text x="587.0" y="318.0" text-anchor="middle" class="tick">3×7.5kW</text>
   <rect x="642.0" y="88.0" width="294.0" height="246.0" rx="6" fill="#f8fafc" stroke="#e2e8f0"/>
@@ -93,14 +93,14 @@
   <text x="776.0" y="230.0" text-anchor="middle" class="val">145</text>
   <circle cx="776.0" cy="293.0" r="4" fill="#64748b" stroke="#ffffff" stroke-width="1"/>
   <text x="776.0" y="318.0" text-anchor="middle" class="tick">1×2.5kW</text>
-  <rect x="817.5" y="210.5" width="17.0" height="77.7" rx="2" fill="#93c5fd"/>
-  <rect x="837.5" y="222.6" width="17.0" height="65.6" rx="2" fill="#2563eb"/>
-  <text x="836.0" y="206.5" text-anchor="middle" class="val">207</text>
+  <rect x="817.5" y="210.7" width="17.0" height="77.5" rx="2" fill="#93c5fd"/>
+  <rect x="837.5" y="222.7" width="17.0" height="65.4" rx="2" fill="#2563eb"/>
+  <text x="836.0" y="206.7" text-anchor="middle" class="val">206</text>
   <circle cx="836.0" cy="297.6" r="4" fill="#64748b" stroke="#ffffff" stroke-width="1"/>
   <text x="836.0" y="318.0" text-anchor="middle" class="tick">2×5kW</text>
-  <rect x="877.5" y="195.2" width="17.0" height="93.0" rx="2" fill="#93c5fd"/>
-  <rect x="897.5" y="209.6" width="17.0" height="78.5" rx="2" fill="#2563eb"/>
-  <text x="896.0" y="191.2" text-anchor="middle" class="val">248</text>
+  <rect x="877.5" y="195.3" width="17.0" height="92.9" rx="2" fill="#93c5fd"/>
+  <rect x="897.5" y="209.7" width="17.0" height="78.4" rx="2" fill="#2563eb"/>
+  <text x="896.0" y="191.3" text-anchor="middle" class="val">247</text>
   <circle cx="896.0" cy="302.4" r="4" fill="#64748b" stroke="#ffffff" stroke-width="1"/>
   <text x="896.0" y="318.0" text-anchor="middle" class="tick">3×7.5kW</text>
   <rect x="24.0" y="352.0" width="294.0" height="246.0" rx="6" fill="#f8fafc" stroke="#e2e8f0"/>
@@ -111,24 +111,24 @@
   <text x="63.0" y="492.2" text-anchor="end" class="tick">€200</text>
   <line x1="68.0" y1="425.2" x2="308.0" y2="425.2" stroke="#e2e8f0" stroke-width="1"/>
   <text x="63.0" y="428.7" text-anchor="end" class="tick">€400</text>
-  <rect x="79.5" y="497.2" width="17.0" height="54.9" rx="2" fill="#93c5fd"/>
-  <rect x="99.5" y="504.7" width="17.0" height="47.4" rx="2" fill="#2563eb"/>
-  <text x="98.0" y="493.2" text-anchor="middle" class="val">149</text>
+  <rect x="79.5" y="497.1" width="17.0" height="55.1" rx="2" fill="#93c5fd"/>
+  <rect x="99.5" y="504.6" width="17.0" height="47.6" rx="2" fill="#2563eb"/>
+  <text x="98.0" y="493.1" text-anchor="middle" class="val">150</text>
   <circle cx="98.0" cy="521.3" r="4" fill="#64748b" stroke="#ffffff" stroke-width="1"/>
   <text x="98.0" y="582.0" text-anchor="middle" class="tick">1×800W</text>
-  <rect x="139.5" y="486.3" width="17.0" height="65.9" rx="2" fill="#93c5fd"/>
-  <rect x="159.5" y="495.6" width="17.0" height="56.5" rx="2" fill="#2563eb"/>
-  <text x="158.0" y="482.3" text-anchor="middle" class="val">178</text>
+  <rect x="139.5" y="485.7" width="17.0" height="66.4" rx="2" fill="#93c5fd"/>
+  <rect x="159.5" y="495.2" width="17.0" height="57.0" rx="2" fill="#2563eb"/>
+  <text x="158.0" y="481.7" text-anchor="middle" class="val">180</text>
   <circle cx="158.0" cy="520.6" r="4" fill="#64748b" stroke="#ffffff" stroke-width="1"/>
   <text x="158.0" y="582.0" text-anchor="middle" class="tick">1×2.5kW</text>
-  <rect x="199.5" y="458.8" width="17.0" height="93.4" rx="2" fill="#93c5fd"/>
-  <rect x="219.5" y="472.4" width="17.0" height="79.8" rx="2" fill="#2563eb"/>
-  <text x="218.0" y="454.8" text-anchor="middle" class="val">252</text>
+  <rect x="199.5" y="458.5" width="17.0" height="93.6" rx="2" fill="#93c5fd"/>
+  <rect x="219.5" y="472.0" width="17.0" height="80.1" rx="2" fill="#2563eb"/>
+  <text x="218.0" y="454.5" text-anchor="middle" class="val">252</text>
   <circle cx="218.0" cy="518.4" r="4" fill="#64748b" stroke="#ffffff" stroke-width="1"/>
   <text x="218.0" y="582.0" text-anchor="middle" class="tick">2×5kW</text>
-  <rect x="259.5" y="441.0" width="17.0" height="111.1" rx="2" fill="#93c5fd"/>
-  <rect x="279.5" y="457.6" width="17.0" height="94.5" rx="2" fill="#2563eb"/>
-  <text x="278.0" y="437.0" text-anchor="middle" class="val">298</text>
+  <rect x="259.5" y="440.7" width="17.0" height="111.5" rx="2" fill="#93c5fd"/>
+  <rect x="279.5" y="457.2" width="17.0" height="94.9" rx="2" fill="#2563eb"/>
+  <text x="278.0" y="436.7" text-anchor="middle" class="val">299</text>
   <circle cx="278.0" cy="517.4" r="4" fill="#64748b" stroke="#ffffff" stroke-width="1"/>
   <text x="278.0" y="582.0" text-anchor="middle" class="tick">3×7.5kW</text>
   <rect x="333.0" y="352.0" width="294.0" height="246.0" rx="6" fill="#f8fafc" stroke="#e2e8f0"/>
@@ -139,24 +139,24 @@
   <text x="372.0" y="492.2" text-anchor="end" class="tick">€200</text>
   <line x1="377.0" y1="425.2" x2="617.0" y2="425.2" stroke="#e2e8f0" stroke-width="1"/>
   <text x="372.0" y="428.7" text-anchor="end" class="tick">€400</text>
-  <rect x="388.5" y="488.0" width="17.0" height="64.1" rx="2" fill="#93c5fd"/>
-  <rect x="408.5" y="495.8" width="17.0" height="56.3" rx="2" fill="#2563eb"/>
-  <text x="407.0" y="484.0" text-anchor="middle" class="val">178</text>
+  <rect x="388.5" y="487.9" width="17.0" height="64.2" rx="2" fill="#93c5fd"/>
+  <rect x="408.5" y="495.8" width="17.0" height="56.4" rx="2" fill="#2563eb"/>
+  <text x="407.0" y="483.9" text-anchor="middle" class="val">178</text>
   <circle cx="407.0" cy="510.7" r="4" fill="#64748b" stroke="#ffffff" stroke-width="1"/>
   <text x="407.0" y="582.0" text-anchor="middle" class="tick">1×800W</text>
-  <rect x="448.5" y="476.8" width="17.0" height="75.3" rx="2" fill="#93c5fd"/>
-  <rect x="468.5" y="486.1" width="17.0" height="66.0" rx="2" fill="#2563eb"/>
-  <text x="467.0" y="472.8" text-anchor="middle" class="val">208</text>
+  <rect x="448.5" y="476.7" width="17.0" height="75.4" rx="2" fill="#93c5fd"/>
+  <rect x="468.5" y="486.0" width="17.0" height="66.1" rx="2" fill="#2563eb"/>
+  <text x="467.0" y="472.7" text-anchor="middle" class="val">208</text>
   <circle cx="467.0" cy="509.0" r="4" fill="#64748b" stroke="#ffffff" stroke-width="1"/>
   <text x="467.0" y="582.0" text-anchor="middle" class="tick">1×2.5kW</text>
-  <rect x="508.5" y="447.6" width="17.0" height="104.6" rx="2" fill="#93c5fd"/>
-  <rect x="528.5" y="461.3" width="17.0" height="90.8" rx="2" fill="#2563eb"/>
-  <text x="527.0" y="443.6" text-anchor="middle" class="val">286</text>
+  <rect x="508.5" y="447.4" width="17.0" height="104.7" rx="2" fill="#93c5fd"/>
+  <rect x="528.5" y="461.2" width="17.0" height="91.0" rx="2" fill="#2563eb"/>
+  <text x="527.0" y="443.4" text-anchor="middle" class="val">287</text>
   <circle cx="527.0" cy="504.3" r="4" fill="#64748b" stroke="#ffffff" stroke-width="1"/>
   <text x="527.0" y="582.0" text-anchor="middle" class="tick">2×5kW</text>
-  <rect x="568.5" y="429.2" width="17.0" height="123.0" rx="2" fill="#93c5fd"/>
-  <rect x="588.5" y="446.2" width="17.0" height="106.0" rx="2" fill="#2563eb"/>
-  <text x="587.0" y="425.2" text-anchor="middle" class="val">334</text>
+  <rect x="568.5" y="428.9" width="17.0" height="123.2" rx="2" fill="#93c5fd"/>
+  <rect x="588.5" y="445.9" width="17.0" height="106.3" rx="2" fill="#2563eb"/>
+  <text x="587.0" y="424.9" text-anchor="middle" class="val">335</text>
   <circle cx="587.0" cy="501.8" r="4" fill="#64748b" stroke="#ffffff" stroke-width="1"/>
   <text x="587.0" y="582.0" text-anchor="middle" class="tick">3×7.5kW</text>
   <rect x="642.0" y="352.0" width="294.0" height="246.0" rx="6" fill="#f8fafc" stroke="#e2e8f0"/>
@@ -167,24 +167,24 @@
   <text x="681.0" y="492.2" text-anchor="end" class="tick">€200</text>
   <line x1="686.0" y1="425.2" x2="926.0" y2="425.2" stroke="#e2e8f0" stroke-width="1"/>
   <text x="681.0" y="428.7" text-anchor="end" class="tick">€400</text>
-  <rect x="697.5" y="477.1" width="17.0" height="75.1" rx="2" fill="#93c5fd"/>
-  <rect x="717.5" y="485.2" width="17.0" height="66.9" rx="2" fill="#2563eb"/>
-  <text x="716.0" y="473.1" text-anchor="middle" class="val">211</text>
+  <rect x="697.5" y="477.0" width="17.0" height="75.1" rx="2" fill="#93c5fd"/>
+  <rect x="717.5" y="485.2" width="17.0" height="67.0" rx="2" fill="#2563eb"/>
+  <text x="716.0" y="473.0" text-anchor="middle" class="val">211</text>
   <circle cx="716.0" cy="496.2" r="4" fill="#64748b" stroke="#ffffff" stroke-width="1"/>
   <text x="716.0" y="582.0" text-anchor="middle" class="tick">1×800W</text>
-  <rect x="757.5" y="462.7" width="17.0" height="89.4" rx="2" fill="#93c5fd"/>
-  <rect x="777.5" y="472.5" width="17.0" height="79.7" rx="2" fill="#2563eb"/>
-  <text x="776.0" y="458.7" text-anchor="middle" class="val">251</text>
+  <rect x="757.5" y="462.6" width="17.0" height="89.5" rx="2" fill="#93c5fd"/>
+  <rect x="777.5" y="472.4" width="17.0" height="79.7" rx="2" fill="#2563eb"/>
+  <text x="776.0" y="458.6" text-anchor="middle" class="val">251</text>
   <circle cx="776.0" cy="493.5" r="4" fill="#64748b" stroke="#ffffff" stroke-width="1"/>
   <text x="776.0" y="582.0" text-anchor="middle" class="tick">1×2.5kW</text>
-  <rect x="817.5" y="430.8" width="17.0" height="121.4" rx="2" fill="#93c5fd"/>
-  <rect x="837.5" y="445.5" width="17.0" height="106.7" rx="2" fill="#2563eb"/>
-  <text x="836.0" y="426.8" text-anchor="middle" class="val">336</text>
+  <rect x="817.5" y="430.6" width="17.0" height="121.5" rx="2" fill="#93c5fd"/>
+  <rect x="837.5" y="445.3" width="17.0" height="106.9" rx="2" fill="#2563eb"/>
+  <text x="836.0" y="426.6" text-anchor="middle" class="val">337</text>
   <circle cx="836.0" cy="485.2" r="4" fill="#64748b" stroke="#ffffff" stroke-width="1"/>
   <text x="836.0" y="582.0" text-anchor="middle" class="tick">2×5kW</text>
-  <rect x="877.5" y="407.8" width="17.0" height="144.4" rx="2" fill="#93c5fd"/>
-  <rect x="897.5" y="427.0" width="17.0" height="125.2" rx="2" fill="#2563eb"/>
-  <text x="896.0" y="403.8" text-anchor="middle" class="val">394</text>
+  <rect x="877.5" y="407.6" width="17.0" height="144.6" rx="2" fill="#93c5fd"/>
+  <rect x="897.5" y="426.7" width="17.0" height="125.4" rx="2" fill="#2563eb"/>
+  <text x="896.0" y="403.6" text-anchor="middle" class="val">395</text>
   <circle cx="896.0" cy="485.2" r="4" fill="#64748b" stroke="#ffffff" stroke-width="1"/>
   <text x="896.0" y="582.0" text-anchor="middle" class="tick">3×7.5kW</text>
   <text x="936" y="612" text-anchor="end" class="tick">Bar labels show VenusPilot Net annual savings (€/yr). Gray dots show Dumb 24/7 self-consumption Net savings.</text>
