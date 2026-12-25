@@ -45,14 +45,9 @@ Built-in tariff models (`prices.tariff.type`): `nl_dynamic_2027`, `fixed`, `pass
 
 *Community opportunities:* HomeWizard P1 Wi-Fi Meter, Shelly Pro 3EM, USB serial DSMR cable, ESPHome TCP P1, MQTT DSMR-reader. See [meters/README.md](../src/venuspilot/adapters/meters/README.md).
 
-## 5. Smart-Home & Notifications (`adapters/smarthome/`)
+## 5. Smart-Home & External Integration (Pure REST API)
 
-| Adapter (`smarthome.type`) | Platform | Status Push | Alerts | History / Live PV / EV Poll | Tier | Maintainer |
-| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| `homey` | Homey Pro / Self-Hosted (Local API) | Yes (AVD) | Yes (Webhook) | Yes (optional) | **Core** | `@gertjangj87-ops` |
-| `none` | Standalone / Headless (`/schedule` + HTTP API) | No | Logs only | No | **Core** | `@gertjangj87-ops` |
-
-*Community opportunities:* Home Assistant (REST / MQTT Discovery), MQTT generic, Pushover / Telegram / ntfy. See [smarthome/README.md](../src/venuspilot/adapters/smarthome/README.md).
+VenusPilot intentionally keeps smart-home hub logic **outside** the core controller. Any platform (standalone Homey SDK 3 app, Home Assistant REST sensors/automations, Node-RED, or scripts) integrates via the local HTTP API (`GET /api/live`, `GET /api/status` incl. structured `alarms`, `GET /api/schedule`, `POST /api/ev`, `POST /api/pv`, `POST /api/override`) and embeds `/live` or `/schedule`.
 
 ## 6. 1-Second Real-Time Meter Sidecars (`deploy/realtime_meter/`)
 

@@ -2,7 +2,7 @@
 
 > **Taal / Language:** [English (primary)](../../README.md) · **Nederlands** · **Licentie:** [MIT](../../LICENSE)
 
-**VenusPilot** is een open-source, 100% lokale optimizer voor thuisbatterijen — ontstaan voor de Marstek Venus E 3.0 en opgezet als een modulair **Core + Adapters**-platform, zodat de community eenvoudig andere accu's, energieprijsbronnen, zonvoorspellers, slimme meters en domoticasystemen kan toevoegen.
+**VenusPilot** is een open-source, 100% lokale optimizer voor thuisbatterijen — ontstaan voor de Marstek Venus E 3.0 en opgezet als een modulair **Core + Adapters**-platform met een schone lokale REST API en ingebouwde dashboards (`/live` en `/schedule`), zodat elk domoticasysteem (zoals een losse Homey SDK 3-app, Home Assistant of Node-RED) kan koppelen zonder domotica-code in de kern.
 
 In plaats van de batterij blind 24/7 te laten ontladen of afhankelijk te zijn van een gesloten cloud-app, plant VenusPilot tot 36 uur vooruit met deterministische wiskunde (Linear Programming). De accu laadt op eigen zonoverschot of goedkope/negatieve stroom, ontlaadt tijdens de duurste kwartieren, levert alleen actief terug aan het net als dat echt uit kan, en blijft stil staan wanneer het prijsverschil de kosten niet goedmaakt.
 
@@ -27,7 +27,7 @@ In plaats van de batterij blind 24/7 te laten ontladen of afhankelijk te zijn va
 
 - **Geen handmatige schema's:** VenusPilot leert je verbruik over vijf dagdelen (`night`, `morning`, `afternoon`, `evening_peak`, `late_evening`) met recentheidsgewogen `P25`/`P50`/`P75`-kwantielen over de afgelopen week, plus de echte opbrengst van je panelen (`pv_factor`) en het werkelijke rendement van de accu (`measured_rte`).
 - **Veilig als standaard:** Start altijd in **Shadow Mode (`DRY_RUN=true`)** zonder iets naar de accu te schrijven. Met write-on-change, terugleescontrole, een drift circuit breaker, BMS-glitchfilter, hardware stop-SoC en periodieke 7–14-daagse 100%-celbalancering die tijdens prijspieken pauzeert.
-- **Standalone of met domotica:** Draait volledig zelfstandig met het ingebouwde `/schedule`-dashboard en Swagger UI (`/docs`), of gekoppeld aan Homey (en toekomstige community-adapters zoals Home Assistant of MQTT).
+- **Pure API & ingebouwde dashboards:** Draait volledig zelfstandig met het ingebouwde `/live`-dashboard (energiestroom, 10m-grafiek en kalibratie), het 36-uurs `/schedule`-dashboard en Swagger UI (`/docs`). Externe domoticasystemen (zoals een aparte Homey SDK 3-app of Home Assistant) praten rechtstreeks met de lokale REST API.
 
 ---
 
@@ -41,7 +41,6 @@ Alles wat specifiek is voor een merk, land of domoticasysteem staat in een eigen
 | **Prijzen & tarieven** | `energyzero_nl` (`nl_dynamic_2027`, `fixed`, `passthrough`) | [adapters/prices/](../../src/venuspilot/adapters/prices/README.md) |
 | **Zonvoorspelling** | `open_meteo`, `none` (geen PV) | [adapters/solar/](../../src/venuspilot/adapters/solar/README.md) |
 | **Slimme meter / P1** | `p1_bridge_http`, `dsmr_bridge` (`homey_dongle_ws`) | [adapters/meters/](../../src/venuspilot/adapters/meters/README.md) |
-| **Domotica & meldingen** | `homey`, `none` (standalone) | [adapters/smarthome/](../../src/venuspilot/adapters/smarthome/README.md) |
 | **1s virtuele meter** | Compose-profielen: `astrameter`, `uni-meter`, of fysieke CT | [deploy/realtime_meter/](../../deploy/realtime_meter/README.md) |
 
 Zie de **[Compatibiliteitsmatrix (EN)](../compatibility.md)** en **[Contributing Guide (EN)](../../CONTRIBUTING.md)** om zelf een nieuwe adapter toe te voegen.
@@ -77,18 +76,21 @@ docker compose run --rm venuspilot python -m venuspilot.cli regret --days 14 --d
 
 ---
 
-## Lokale HTTP-API & Dashboard (`/docs` & `/schedule`)
+## Lokale HTTP-API & Dashboards (`/live`, `/schedule` & `/docs`)
 
 VenusPilot serveert een lokale LAN-API op poort `8080` met interactieve Swagger UI op `http://<host-ip>:8080/docs`:
 
 | Endpoint | Auth (`X-API-Key`) | Doel |
 | :--- | :---: | :--- |
 | `GET /health` | Nee | Proces- en scheduler-gezondheid (`200` / `503`) |
-| `GET /api/status` | Nee | Live batterij, meter, kalibratie (`P25`/`P50`/`P75`), EV- & override-status |
+| `GET /api/live` | Nee | Realtime 1s-meter, afgeleid huisverbruik & RAM-gecachte accu (nul extra Modbus-polls) |
+| `GET /api/status` | Nee | Batterij, meter, kalibratie (`P25`/`P50`/`P75` + 24u/7d nauwkeurigheid), EV, override & `alarms` |
 | `GET /api/schedule` | Nee | Actueel 36-uurs plan + statusoverzicht (één request) |
-| `GET /schedule` | Nee | Zelfstandig HTML/SVG-dashboard (ook als iframe in domotica) |
+| `GET /live` | Nee | Zelfstandig realtime energiestroom-, 10m-grafiek- & kalibratiedashboard |
+| `GET /schedule` | Nee | Zelfstandig 36-uurs HTML/SVG-dashboard (ook als iframe in domotica) |
 | `GET /api/logs` | Ja | Begrensde in-memory & SQLite event-logs met secret-masking |
 | `POST /api/ev` | Ja | EV-laadsessie start (`EV_PAUSE` `< 1 s`) / stop (met debounce) |
+| `POST /api/pv` | Ja | Optionele live zonne-opwek (`power_w`) of 15m PV-historie backfill (`slots`) |
 | `POST /api/override` | Ja | Tijdelijke handmatige override (`AUTO`, `CHARGE`, `HOLD`, `DISCHARGE`, `EXPORT`) |
 
 ---

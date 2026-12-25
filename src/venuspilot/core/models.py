@@ -138,6 +138,7 @@ class BatteryTelemetry:
     total_charge_kwh: float
     total_discharge_kwh: float
     inverter_state: int = 0
+    charge_stopped_by_bms: bool = False
     # Optional vendor-specific control register read-backs (populated by Modbus drivers)
     rs485_control_reg: int = 0
     force_mode_reg: int = 0
@@ -177,19 +178,6 @@ class MeterReading:
 
 # Backwards-compatible alias for code/tests importing `P1Reading`
 P1Reading = MeterReading
-
-
-@dataclass(frozen=True)
-class StatusSnapshot:
-    """Compact status payload pushed periodically to any `SmartHomeAdapter`."""
-
-    soc_pct: float
-    power_w: int  # Positive = charging, negative = discharging
-    mode_label: str
-    base_load_w: float
-    pv_factor: float
-    rte_pct: float
-    savings_today_eur: float
 
 
 @dataclass

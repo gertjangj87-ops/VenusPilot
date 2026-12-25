@@ -6,6 +6,7 @@ import logging
 import os
 from pathlib import Path
 from typing import Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from pydantic import BaseModel, Field, model_validator
@@ -16,9 +17,17 @@ logger = logging.getLogger("venuspilot.config")
 
 
 class LocationConfig(BaseModel):
-    latitude: float = 52.10
-    longitude: float = 5.10
+    latitude: float = Field(default=52.10, ge=-90.0, le=90.0)
+    longitude: float = Field(default=5.10, ge=-180.0, le=180.0)
     timezone: str = "Europe/Amsterdam"
+
+    @model_validator(mode="after")
+    def _validate_timezone(self) -> LocationConfig:
+        try:
+            ZoneInfo(self.timezone)
+        except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
+            raise ValueError(f"Invalid IANA timezone {self.timezone!r}") from exc
+        return self
 
 
 class PvPlaneConfig(BaseModel):
@@ -108,19 +117,24 @@ class TariffConfig(BaseModel):
     fixed_buy_eur_kwh: float | None = None
     fixed_sell_eur_kwh: float | None = None
 
+    @model_validator(mode="after")
+    def _validate_fixed_tariff(self) -> TariffConfig:
+        if self.type == "fixed":
+            if self.fixed_buy_eur_kwh is None or self.fixed_sell_eur_kwh is None:
+                raise ValueError(
+                    "TariffConfig(type='fixed') requires both fixed_buy_eur_kwh and fixed_sell_eur_kwh"
+                )
+        return self
+
     def buy_price(self, epex_bare: float) -> float:
-        if self.type == "fixed" and self.fixed_buy_eur_kwh is not None:
-            return float(self.fixed_buy_eur_kwh)
-        if self.type == "passthrough":
-            return float(epex_bare)
-        return (1.0 + self.vat_rate) * epex_bare + self.buy_markup_eur_kwh + self.energy_tax_eur_kwh
+        from venuspilot.adapters.prices.tariffs import build_tariff_model
+
+        return float(build_tariff_model(self).buy_price(epex_bare))
 
     def sell_price(self, epex_bare: float) -> float:
-        if self.type == "fixed" and self.fixed_sell_eur_kwh is not None:
-            return float(self.fixed_sell_eur_kwh)
-        if self.type == "passthrough":
-            return float(epex_bare)
-        return epex_bare + self.sell_bonus_eur_kwh
+        from venuspilot.adapters.prices.tariffs import build_tariff_model
+
+        return float(build_tariff_model(self).sell_price(epex_bare))
 
 
 class PricesConfig(BaseModel):
@@ -145,13 +159,6 @@ class MeterConfig(BaseModel):
     type: str = "p1_bridge_http"
     url: str = "http://p1-bridge:8081/api/p1"
     stale_alert_after_s: float = Field(default=60.0, gt=5.0)
-    options: dict[str, Any] = Field(default_factory=dict)
-
-
-class SmartHomeConfig(BaseModel):
-    """Modular smart-home / notification adapter selection."""
-
-    type: str = "homey"
     options: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -297,9 +304,10 @@ class CalibrationConfig(BaseModel):
 
 
 class ModbusConfig(BaseModel):
-    host: str = "192.168.1.50"
+    host: str = ""
     port: int = Field(default=502, ge=1, le=65535)
     unit_id: int = Field(default=1, ge=0, le=255)
+    soc_register_mode: Literal["gen3_34002", "legacy_32104"] = "gen3_34002"
     timeout_s: float = Field(default=2.0, gt=0.5)
     retries: int = Field(default=0, ge=0, le=3)
     inter_request_delay_ms: int = Field(default=50, ge=0, le=500)
@@ -319,6 +327,14 @@ class ModbusConfig(BaseModel):
     balance_taper_minutes: int = Field(default=10, ge=1)
     balance_timeout_minutes: int = Field(default=120, ge=10)
 
+    @model_validator(mode="after")
+    def _validate_balance_days(self) -> ModbusConfig:
+        if self.balance_soft_days > self.balance_hard_days:
+            raise ValueError(
+                f"balance_soft_days ({self.balance_soft_days}) cannot exceed balance_hard_days ({self.balance_hard_days})"
+            )
+        return self
+
 
 class P1BridgeConfig(BaseModel):
     source_type: str = "homey_dongle_ws"
@@ -330,43 +346,6 @@ class P1BridgeConfig(BaseModel):
     max_plausible_power_w: float = Field(default=30000.0, gt=1000.0)
     venuspilot_p1_url: str = "http://p1-bridge:8081/api/p1"
     p1_stale_alert_after_s: float = Field(default=60.0, gt=5.0)
-
-
-class HomeyAvdCapabilitiesConfig(BaseModel):
-    soc: str = "measure_battery"
-    power: str = "measure_power"
-    mode: str = "string_mode"
-    base_load: str = "number_base_load"
-    pv_factor: str = "number_pv_factor"
-    rte: str = "number_rte"
-    savings_today: str = "number_savings_today"
-
-
-class HomeyInsightsConfig(BaseModel):
-    grid_power_uri: str = ""
-    grid_power_id: str = ""
-    pv_power_uri: str = ""
-    pv_power_id: str = ""
-    pv_live_device_id: str = ""
-    pv_live_capability: str = "measure_power"
-
-
-class HomeyConfig(BaseModel):
-    base_url: str = ""
-    api_key: str = ""
-    avd_device_id: str = ""
-    push_interval_s: int = Field(default=60, ge=15)
-    homey_webhook_path: str = "/webhook"
-    alert_webhook_event: str = "venuspilot_alert"
-    alert_cooldown_s: int = Field(default=1800, ge=60)
-    homey_power_invert_sign: bool = False
-    ev_device_id: str = ""
-    ev_power_capability: str = "measure_power"
-    ev_active_threshold_w: float = Field(default=500.0, ge=0.0)
-    ev_poll_interval_s: int = Field(default=600, ge=60)
-    ev_idle_poll_interval_s: int = Field(default=180, ge=30)
-    avd_capabilities: HomeyAvdCapabilitiesConfig = Field(default_factory=HomeyAvdCapabilitiesConfig)
-    insights: HomeyInsightsConfig = Field(default_factory=HomeyInsightsConfig)
 
 
 class ApiConfig(BaseModel):
@@ -390,7 +369,6 @@ class Settings(BaseModel):
     prices: PricesConfig = Field(default_factory=PricesConfig)
     solar: SolarConfig = Field(default_factory=SolarConfig)
     meter: MeterConfig = Field(default_factory=MeterConfig)
-    smarthome: SmartHomeConfig = Field(default_factory=SmartHomeConfig)
     planner: PlannerConfig = Field(default_factory=PlannerConfig)
     calibration: CalibrationConfig = Field(default_factory=CalibrationConfig)
     api: ApiConfig = Field(default_factory=ApiConfig)
@@ -401,13 +379,12 @@ class Settings(BaseModel):
     tariff: TariffConfig = Field(default_factory=TariffConfig)
     modbus: ModbusConfig = Field(default_factory=ModbusConfig)
     p1_bridge: P1BridgeConfig = Field(default_factory=P1BridgeConfig)
-    homey: HomeyConfig = Field(default_factory=HomeyConfig)
 
     @model_validator(mode="before")
     @classmethod
     def _normalize_modular_and_legacy_sections(cls, data: Any) -> Any:
-        """Keep modular `prices`/`solar`/`meter`/`smarthome`/`battery.driver` and legacy
-        `tariff`/`pv_planes`/`p1_bridge`/`homey`/`modbus` sections seamlessly synchronized."""
+        """Keep modular `prices`/`solar`/`meter`/`battery.driver` and legacy
+        `tariff`/`pv_planes`/`p1_bridge`/`modbus` sections seamlessly synchronized."""
         if not isinstance(data, dict):
             return data
         out = dict(data)
@@ -459,31 +436,43 @@ class Settings(BaseModel):
                 m_copy["stale_alert_after_s"] = p1b["p1_stale_alert_after_s"]
             out["meter"] = m_copy
 
-        # 5. SmartHome <-> homey sync
-        sh = out.get("smarthome")
-        if isinstance(sh, dict) and "homey" not in out and sh.get("type", "homey") == "homey":
-            opts = sh.get("options") if isinstance(sh.get("options"), dict) else {}
-            # Allow flat Homey keys directly under `smarthome:` as well as under `smarthome.options:`
-            homey_keys = {k: v for k, v in sh.items() if k not in {"type", "options"}}
-            merged_homey = {**homey_keys, **opts}
-            if merged_homey:
-                out["homey"] = merged_homey
-
         return out
 
     @model_validator(mode="after")
     def _post_sync_aliases(self) -> Settings:
-        # Ensure typed mirror sections stay consistent after programmatic instantiation
-        self.prices.tariff = self.tariff
-        self.solar.planes = self.pv_planes
-        if self.meter.type == "p1_bridge_http":
+        # Ensure typed mirror sections stay consistent after programmatic instantiation (M1: respect model_fields_set)
+        if "prices" in self.model_fields_set and "tariff" not in self.model_fields_set:
+            self.tariff = self.prices.tariff
+        else:
+            self.prices.tariff = self.tariff
+
+        if "solar" in self.model_fields_set and "pv_planes" not in self.model_fields_set:
+            self.pv_planes = self.solar.planes
+        else:
+            self.solar.planes = self.pv_planes
+
+        if "meter" in self.model_fields_set and "p1_bridge" not in self.model_fields_set:
+            self.p1_bridge.venuspilot_p1_url = self.meter.url
+            self.p1_bridge.p1_stale_alert_after_s = self.meter.stale_alert_after_s
+        elif self.meter.type == "p1_bridge_http":
             self.meter.url = self.p1_bridge.venuspilot_p1_url
             self.meter.stale_alert_after_s = self.p1_bridge.p1_stale_alert_after_s
+
+        # H1: Keep dry_run unified across `modbus.dry_run` and `battery.driver["dry_run"]` for ALL battery adapters
+        if "dry_run" in self.battery.driver and "modbus" not in self.model_fields_set:
+            drv_dry = self.battery.driver["dry_run"]
+            self.modbus.dry_run = _parse_bool(drv_dry) if isinstance(drv_dry, str) else bool(drv_dry)
+        self.battery.driver["dry_run"] = bool(self.modbus.dry_run)
         return self
 
 
 def _parse_bool(val: str) -> bool:
-    return val.strip().lower() in {"1", "true", "yes", "on"}
+    norm = val.strip().lower()
+    if norm in {"1", "true", "yes", "on"}:
+        return True
+    if norm in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"Invalid boolean value {val!r}; expected true/false, 1/0, yes/no, or on/off")
 
 
 def load_settings(config_path: str | Path | None = None) -> Settings:
@@ -522,18 +511,19 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         settings.solar.type = v.strip()
     if v := os.getenv("METER_TYPE"):
         settings.meter.type = v.strip()
-    if v := os.getenv("SMARTHOME_TYPE"):
-        settings.smarthome.type = v.strip()
-    if (v := os.getenv("DRY_RUN")) is not None and v != "":
-        settings.modbus.dry_run = _parse_bool(v)
-        settings.battery.driver["dry_run"] = settings.modbus.dry_run
-    if v := os.getenv("MARSTEK_HOST"):
-        settings.modbus.host = v
+    if (v := os.getenv("DRY_RUN")) is not None and v.strip() != "":
+        dry_val = _parse_bool(v)
+        settings.modbus.dry_run = dry_val
+        settings.battery.driver["dry_run"] = dry_val
+    if "MARSTEK_HOST" in os.environ:
+        # Explicit empty MARSTEK_HOST= in .env intentionally clears host (pre-hardware standby)
+        settings.modbus.host = os.environ["MARSTEK_HOST"].strip()
+        settings.battery.driver["host"] = settings.modbus.host
     if v := os.getenv("MARSTEK_PORT"):
         settings.modbus.port = int(v)
     if v := os.getenv("MARSTEK_UNIT_ID"):
         settings.modbus.unit_id = int(v)
-    if v := os.getenv("HOMEY_DONGLE_WS_URL"):
+    if v := (os.getenv("P1_DONGLE_WS_URL") or os.getenv("HOMEY_DONGLE_WS_URL")):
         settings.p1_bridge.dongle_ws_url = v
     if v := os.getenv("P1_BRIDGE_URL"):
         settings.p1_bridge.venuspilot_p1_url = v
@@ -547,14 +537,6 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         if mode_val not in {"503", "zero"}:
             raise ValueError(f"Invalid P1_STALE_HTTP_MODE={v!r}; expected '503' or 'zero'")
         settings.p1_bridge.stale_http_mode = mode_val  # type: ignore[assignment]
-    if v := os.getenv("HOMEY_BASE_URL"):
-        settings.homey.base_url = v.rstrip("/")
-    if v := os.getenv("HOMEY_API_KEY"):
-        settings.homey.api_key = v
-    if v := os.getenv("HOMEY_AVD_DEVICE_ID"):
-        settings.homey.avd_device_id = v
-    if v := os.getenv("HOMEY_WEBHOOK_PATH"):
-        settings.homey.homey_webhook_path = v
     if v := os.getenv("WEBHOOK_SECRET"):
         settings.api.webhook_secret = v
     if v := os.getenv("API_HOST"):

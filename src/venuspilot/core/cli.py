@@ -1,4 +1,4 @@
-"""CLI diagnostics for VenusPilot (`probe-modbus`, `probe-homey`, `plan-once`, `report`, `regret`)."""
+"""CLI diagnostics for VenusPilot (`list-adapters`, `probe-battery`, `plan-once`, `report`, `regret`)."""
 
 from __future__ import annotations
 
@@ -6,10 +6,7 @@ import argparse
 import asyncio
 import logging
 from datetime import datetime, timezone
-from urllib.parse import quote
 from zoneinfo import ZoneInfo
-
-import httpx
 
 from venuspilot import __version__
 from venuspilot.adapters.registry import (
@@ -18,10 +15,11 @@ from venuspilot.adapters.registry import (
     list_adapters,
 )
 from venuspilot.core.config import Settings, load_settings
-from venuspilot.fetcher import fetch_homey_insights_7d
 from venuspilot.modbus import (
     FORCE_MODE_CHARGE,
     FORCE_MODE_STOP,
+    REG_BATT_SOC,
+    REG_BATT_SOC_GEN3,
     REG_FORCE_CHARGE_W,
     REG_FORCE_MODE,
     REG_MAX_DISCHARGE_W,
@@ -59,15 +57,35 @@ async def _cmd_probe_modbus(
         async with driver._lock:
             await driver._ensure_connected()
             raw_energy = await driver._read_regs(REG_TOTAL_CHARGE_KWH, 4)
+            soc_32104_raw: int | None = None
+            soc_34002_raw: int | None = None
+            try:
+                soc_32104_raw = (await driver._read_regs(REG_BATT_SOC, 1))[0]
+            except Exception as exc:
+                print(f"  [WARN] Could not read legacy SoC reg 32104: {exc}")
+            try:
+                soc_34002_raw = (await driver._read_regs(REG_BATT_SOC_GEN3, 1))[0]
+            except Exception as exc:
+                print(f"  [WARN] Could not read Gen 3 SoC reg 34002: {exc}")
         raw_chg_u32 = _to_uint32(raw_energy[0], raw_energy[1])
         raw_dis_u32 = _to_uint32(raw_energy[2], raw_energy[3])
 
         print("\n=== Live Modbus Registers (read-only) ===")
         print("  Decode order          : byteorder=big, wordorder=big (MSW-first, standard Modbus)")
+        print(f"  Active SoC mode       : {settings.modbus.soc_register_mode} -> {tel.soc_raw_pct:.1f} %")
         print(f"  32100 Battery Voltage : {tel.battery_voltage_v:.2f} V")
         print(f"  32101 Battery Current : {tel.battery_current_a:+.2f} A")
         print(f"  32102-32103 DC Power  : {tel.battery_power_dc_w:+d} W")
-        print(f"  32104 SoC             : {tel.soc_raw_pct:.0f} %")
+        print(
+            f"  32104 SoC (legacy x1%): {soc_32104_raw} %"
+            if soc_32104_raw is not None
+            else "  32104 SoC (legacy x1%): (unreadable)"
+        )
+        print(
+            f"  34002 SoC (Gen3 x0.1%): {soc_34002_raw * 0.1:.1f} % (raw={soc_34002_raw})"
+            if soc_34002_raw is not None
+            else "  34002 SoC (Gen3 x0.1%): (unreadable)"
+        )
         print(f"  32200 AC Voltage      : {tel.ac_voltage_v:.1f} V")
         print(
             f"  32202-32203 AC Power  : {tel.ac_power_w:+d} W  "
@@ -94,6 +112,7 @@ async def _cmd_probe_modbus(
 
         if test_neutral:
             orig_rs485 = tel.rs485_control_reg
+            orig_force = tel.force_mode_reg
             orig_work = tel.user_work_mode_reg
             orig_max_dis = tel.max_discharge_reg
             print("\n=== Live test: HOLD via 44003 = 0 in Self-Consumption ===")
@@ -124,6 +143,8 @@ async def _cmd_probe_modbus(
                     await driver._write_reg(REG_MAX_DISCHARGE_W, orig_max_dis)
                     await driver._write_reg(REG_USER_WORK_MODE, orig_work)
                     await driver._write_reg(REG_RS485_CONTROL, orig_rs485)
+                    if orig_force != FORCE_MODE_STOP and orig_rs485 == RS485_ENABLE:
+                        await driver._write_reg(REG_FORCE_MODE, orig_force)
 
         if test_charge_order:
             orig_rs485 = tel.rs485_control_reg
@@ -135,13 +156,13 @@ async def _cmd_probe_modbus(
                 f"\n=== Live test: CHARGE write sequence (100 W, target_soc={safe_target_soc}%, restored immediately) ==="
             )
             try:
-                # Test A: 42020, 42011 -> 42000=0x55AA -> 42010=1 (default: enable_rs485_before_force_mode=true)
-                print("  Test A: 42020 -> 42011 -> 42000=0x55AA -> 42010=1 ...")
+                # Test A (MOD-05): 42000=0x55AA -> 42020 -> 42011 -> 42010=1 (default: enable_rs485_before_force_mode=true)
+                print("  Test A: 42000=0x55AA -> 42020 -> 42011 -> 42010=1 ...")
                 async with driver._lock:
                     await driver._ensure_connected()
+                    await driver._write_reg(REG_RS485_CONTROL, RS485_ENABLE)
                     await driver._write_reg(REG_FORCE_CHARGE_W, 100)
                     await driver._write_reg(REG_TARGET_SOC, safe_target_soc)
-                    await driver._write_reg(REG_RS485_CONTROL, RS485_ENABLE)
                     await driver._write_reg(REG_FORCE_MODE, FORCE_MODE_CHARGE)
                 await asyncio.sleep(3.0)
                 chk_a = await driver.poll()
@@ -188,7 +209,15 @@ async def _cmd_probe_modbus(
         await driver.close()
 
 
-async def _cmd_plan_once(*, config_path: str | None, soc_pct: float, ev: bool) -> int:
+async def _cmd_plan_once(
+    *,
+    config_path: str | None,
+    soc_pct: float,
+    ev: bool,
+    limit: int = 32,
+    show_all: bool = False,
+    use_db: bool = False,
+) -> int:
     settings = load_settings(config_path)
     tz = ZoneInfo(settings.location.timezone)
     now_utc = datetime.now(timezone.utc)
@@ -202,12 +231,28 @@ async def _cmd_plan_once(*, config_path: str | None, soc_pct: float, ev: bool) -
     current_q = floor_quarter(now_utc)
     active_prices = [s for s in all_prices if s.start_utc >= current_q]
     pv = await solar_provider.fetch_forecast()
-    cal = CalibrationSnapshot(
-        base_load_w=settings.calibration.night_block.default_w,
-        pv_factor=settings.calibration.pv_factor_default,
-        measured_rte=settings.calibration.rte_default,
-        load_profile_w=settings.calibration.default_load_profile(),
-    )
+
+    balancing_soft = False
+    balancing_hard = False
+    if use_db:
+        storage = Storage(settings.storage.db_path)
+        try:
+            cal = storage.load_calibration(settings.calibration)
+        finally:
+            storage.close()
+        from venuspilot.core.safety import BalanceMonitor
+
+        balancing_soft, balancing_hard = BalanceMonitor(settings.modbus).status(
+            cal.last_full_balance_at, now_utc=now_utc
+        )
+    else:
+        cal = CalibrationSnapshot(
+            base_load_w=settings.calibration.night_block.default_w,
+            pv_factor=settings.calibration.pv_factor_default,
+            measured_rte=settings.calibration.rte_default,
+            load_profile_w=settings.calibration.default_load_profile(),
+        )
+
     plan = build_plan(
         price_slots=active_prices,
         pv_forecast=pv,
@@ -219,102 +264,33 @@ async def _cmd_plan_once(*, config_path: str | None, soc_pct: float, ev: bool) -
         tariff_cfg=settings.tariff,
         day_reference_slots=all_prices,
         ev_charging=ev,
+        balancing_soft=balancing_soft,
+        balancing_hard=balancing_hard,
         tomorrow_available=tomorrow_ok,
         tz_name=settings.location.timezone,
         now_utc=now_utc,
     )
     print(
         f"Plan ({plan.horizon_quarters} quarters, tomorrow={plan.tomorrow_available}, "
-        f"v_end=€{plan.terminal_value_eur_kwh:.3f}/kWh, start SoC={soc_pct:.0f}%):"
+        f"v_end=€{plan.terminal_value_eur_kwh:.3f}/kWh, balancing={plan.balancing_active}, start SoC={soc_pct:.0f}%):"
     )
     print(f"{'Time (local)':<17} {'Mode':<10} {'Buy':>8} {'Sell':>8} {'PV(W)':>6} {'SoC%':>6} {'Reason'}")
-    for s in plan.slots[:32]:
+    shown = plan.slots if show_all else plan.slots[: max(1, limit)]
+    for s in shown:
         t_str = s.start_utc.astimezone(tz).strftime("%a %H:%M")
         print(
             f"{t_str:<17} {s.mode.value:<10} {s.price_buy_eur:>8.4f} {s.price_sell_eur:>8.4f} "
             f"{s.pv_pred_w:>6.0f} {s.expected_soc_pct:>6.1f} {s.reason}"
         )
-    if len(plan.slots) > 32:
-        print(f"... (+{len(plan.slots) - 32} more quarters)")
+    if len(plan.slots) > len(shown):
+        print(f"... (+{len(plan.slots) - len(shown)} more quarters; pass --all or --limit N to view more)")
+    note_db = (
+        "SQLite calibration & balance history loaded (--use-db)"
+        if use_db
+        else "default cold-start calibration without SQLite balance history (pass --use-db to match live /schedule)"
+    )
+    print(f"Note: mode_hysteresis_eur applies only to the active quarter (t=0); using {note_db}.")
     return 0
-
-
-async def _cmd_probe_homey(*, config_path: str | None) -> int:
-    """Read-only diagnostic check for Homey Pro Local API token, AVD device, and Insights."""
-    settings = load_settings(config_path)
-    h = settings.homey
-    print("=== Homey Local API Probe (read-only) ===")
-    print(f"  Base URL     : {h.base_url or '(not set)'}")
-    print(f"  Webhook path : {h.homey_webhook_path} (event={h.alert_webhook_event})")
-    print(f"  AVD device   : {h.avd_device_id or '(not set)'}")
-
-    if not h.base_url or not h.api_key:
-        print("ERROR: Set HOMEY_BASE_URL and HOMEY_API_KEY in .env or config.yaml.")
-        return 1
-
-    base = h.base_url.rstrip("/")
-    headers = {"Authorization": f"Bearer {h.api_key}"}
-    exit_code = 0
-
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        # 1. Read-only check on Bearer token + AVD device capabilities
-        if h.avd_device_id:
-            url = f"{base}/api/manager/devices/device/{quote(h.avd_device_id, safe='')}"
-            try:
-                resp = await client.get(url, headers=headers)
-                resp.raise_for_status()
-                device = resp.json()
-                caps_obj = device.get("capabilitiesObj") or {}
-                print(f"  [OK] Bearer token valid; AVD found: {device.get('name', '?')!r}")
-                mapped = {
-                    "soc": h.avd_capabilities.soc,
-                    "power": h.avd_capabilities.power,
-                    "mode": h.avd_capabilities.mode,
-                    "base_load": h.avd_capabilities.base_load,
-                    "pv_factor": h.avd_capabilities.pv_factor,
-                    "rte": h.avd_capabilities.rte,
-                    "savings_today": h.avd_capabilities.savings_today,
-                }
-                for field_name, cap_id in mapped.items():
-                    if cap_id in caps_obj:
-                        val = caps_obj[cap_id].get("value")
-                        print(f"    - {field_name:<14} ({cap_id}): OK (current value={val!r})")
-                    else:
-                        print(f"    - {field_name:<14} ({cap_id}): MISSING on AVD!")
-                        exit_code = 1
-            except Exception as exc:
-                print(f"  [ERROR] AVD / Bearer token check failed ({url}): {exc}")
-                exit_code = 1
-        else:
-            # Generic read-only token check via devices list
-            url = f"{base}/api/manager/devices/device"
-            try:
-                resp = await client.get(url, headers=headers)
-                resp.raise_for_status()
-                data = resp.json()
-                count = len(data) if isinstance(data, dict) else 0
-                print(f"  [OK] Bearer token valid ({count} Homey devices visible; no AVD ID configured)")
-            except Exception as exc:
-                print(f"  [ERROR] Bearer token check failed ({url}): {exc}")
-                exit_code = 1
-
-        # 2. Read-only check on 1 Insights log (grid first, else pv)
-        ins = h.insights
-        target_uri = ins.grid_power_uri or ins.pv_power_uri
-        target_id = ins.grid_power_id or ins.pv_power_id
-        target_label = "grid_power" if ins.grid_power_uri else "pv_power"
-        if target_uri and target_id:
-            try:
-                rows = await fetch_homey_insights_7d(h, target_uri, target_id, client=client)
-                sample = f"latest={rows[-1][0].isoformat()} ({rows[-1][1]} W)" if rows else "empty"
-                print(f"  [OK] Insights ({target_label}: {target_uri}/{target_id}): {len(rows)} quarters ({sample})")
-            except Exception as exc:
-                print(f"  [ERROR] Insights check failed ({target_uri}/{target_id}): {exc}")
-                exit_code = 1
-        else:
-            print("  [SKIP] No Homey Insights URI/ID configured (optional)")
-
-    return exit_code
 
 
 def render_report(
@@ -417,7 +393,13 @@ def _cmd_report(*, config_path: str | None, days: int) -> int:
         storage.close()
 
 
-def _cmd_regret(*, config_path: str | None, days: int, deg: float | None) -> int:
+def _cmd_regret(
+    *,
+    config_path: str | None,
+    days: int,
+    deg: float | None,
+    estimate_pv_from_forecast: bool = False,
+) -> int:
     settings = load_settings(config_path)
     storage = Storage(settings.storage.db_path)
     try:
@@ -427,6 +409,7 @@ def _cmd_regret(*, config_path: str | None, days: int, deg: float | None) -> int
                 settings,
                 days=days,
                 degradation_override=deg,
+                estimate_pv_from_forecast=estimate_pv_from_forecast,
             )
         except ValueError as exc:
             print(f"Invalid regret option: {exc}")
@@ -453,7 +436,7 @@ def main() -> None:
     parser.add_argument("--config", default=None, help="Path to config.yaml")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("list-adapters", help="List all registered battery, price, solar, meter, and smart-home adapters")
+    sub.add_parser("list-adapters", help="List all registered battery, price, solar, and meter adapters")
 
     p_probe = sub.add_parser(
         "probe-modbus",
@@ -474,11 +457,12 @@ def main() -> None:
     p_plan = sub.add_parser("plan-once", help="Fetch live prices + solar forecast and display LP schedule")
     p_plan.add_argument("--soc", type=float, default=40.0, help="Current SoC (%) for simulation")
     p_plan.add_argument("--ev", action="store_true", help="Simulate active EV charging session")
-
-    sub.add_parser(
-        "probe-homey",
-        aliases=["probe-smarthome"],
-        help="Read-only check for smart-home API credentials, status device, and history",
+    p_plan.add_argument("--limit", type=int, default=32, help="Number of quarters to display (default: 32)")
+    p_plan.add_argument("--all", action="store_true", help="Display all quarters in the horizon")
+    p_plan.add_argument(
+        "--use-db",
+        action="store_true",
+        help="Load calibrated load profile and 100% balance history from SQLite",
     )
 
     p_report = sub.add_parser(
@@ -498,6 +482,11 @@ def main() -> None:
         default=None,
         help="Optional override for battery degradation (€/kWh discharged, e.g. 0.03 for sensitivity check)",
     )
+    p_regret.add_argument(
+        "--estimate-pv-from-forecast",
+        action="store_true",
+        help="Estimate missing daytime pv_actual_w from pv_forecast_raw_w * pv_factor (for setups without a PV meter)",
+    )
 
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
@@ -514,16 +503,27 @@ def main() -> None:
         )
         raise SystemExit(rc)
     if args.command == "plan-once":
-        rc = asyncio.run(_cmd_plan_once(config_path=args.config, soc_pct=args.soc, ev=args.ev))
-        raise SystemExit(rc)
-    if args.command in {"probe-homey", "probe-smarthome"}:
-        rc = asyncio.run(_cmd_probe_homey(config_path=args.config))
+        rc = asyncio.run(
+            _cmd_plan_once(
+                config_path=args.config,
+                soc_pct=args.soc,
+                ev=args.ev,
+                limit=args.limit,
+                show_all=args.all,
+                use_db=args.use_db,
+            )
+        )
         raise SystemExit(rc)
     if args.command == "report":
         rc = _cmd_report(config_path=args.config, days=max(1, args.days))
         raise SystemExit(rc)
     if args.command == "regret":
-        rc = _cmd_regret(config_path=args.config, days=max(1, args.days), deg=args.deg)
+        rc = _cmd_regret(
+            config_path=args.config,
+            days=max(1, args.days),
+            deg=args.deg,
+            estimate_pv_from_forecast=args.estimate_pv_from_forecast,
+        )
         raise SystemExit(rc)
 
 

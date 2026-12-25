@@ -1,4 +1,4 @@
-"""Tests for FastAPI endpoints, EV debounce logic, /schedule widget, and Homey Local API client."""
+"""Tests for FastAPI endpoints, EV debounce logic, POST /api/pv, alarms, and /schedule widget."""
 
 from __future__ import annotations
 
@@ -7,12 +7,10 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
-import respx
 from fastapi.testclient import TestClient
 
 from venuspilot.api import create_app
-from venuspilot.config import HomeyConfig, Settings
-from venuspilot.homey import HomeyClient
+from venuspilot.config import Settings
 from venuspilot.modbus import MarstekModbusDriver
 from venuspilot.models import BatteryMode, PriceSlot
 from venuspilot.scheduler import (
@@ -32,6 +30,8 @@ def _seed_engine(settings: Settings) -> VenusPilotEngine:
         value_text=now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
         now_utc=now_utc,
     )
+    if not settings.modbus.host:
+        settings.modbus.host = "192.168.1.50"
     driver = MarstekModbusDriver(settings.modbus, settings.battery)
     engine = VenusPilotEngine(settings, storage=storage, modbus=driver)
     # Seed peak-first prices so normal mode is DISCHARGE (and EV flips it to EV_PAUSE)
@@ -51,6 +51,25 @@ def _seed_engine(settings: Settings) -> VenusPilotEngine:
     engine._pv_fetched_at = datetime.now(timezone.utc)
     engine._tomorrow_available = True
     return engine
+
+
+@pytest.mark.asyncio
+async def test_pre_hardware_standby_skips_battery_polls_without_outage_alarms(tmp_path) -> None:
+    """PR 2: Empty battery host runs in pre-hardware standby with zero battery polls or outage alarms."""
+    settings = Settings()
+    settings.storage.db_path = str(tmp_path / "standby.db")
+    assert settings.modbus.host == ""
+    engine = VenusPilotEngine(settings)
+    assert engine.battery.is_configured is False
+    try:
+        await engine.poll_once()
+        assert engine.latest_telemetry is None
+        assert engine.battery.poll_attempts == 0
+        assert engine.alarms_dict()["battery_unreachable"] is False
+        st = engine.status_dict()
+        assert st["battery"]["soc_pct"] is None
+    finally:
+        await engine.stop()
 
 
 @pytest.mark.asyncio
@@ -114,12 +133,27 @@ def test_api_endpoints_auth_and_schedule_widget() -> None:
         "late_evening",
     }
     assert status_body["calibration"]["base_load_w"] == status_body["calibration"]["load_profile_w"]["night"]
+    assert status_body["alarms"] == {
+        "any_active": False,
+        "battery_unreachable": False,
+        "circuit_breaker_open": False,
+        "meter_stale": False,
+        "epex_fallback": False,
+        "planner_error": False,
+    }
     assert client.get("/api/schedule").status_code == 200
 
     widget = client.get("/schedule")
     assert widget.status_code == 200
     assert "VenusPilot" in widget.text
-    assert "/api/schedule" in widget.text
+    assert "api/schedule" in widget.text
+    assert "innerHTML" not in widget.text
+
+    live_page = client.get("/live")
+    assert live_page.status_code == 200
+    assert "api/live" in live_page.text
+    assert "visibilitychange" in live_page.text
+    assert "innerHTML" not in live_page.text
 
     # Mutating endpoint rejects missing/wrong secret
     assert client.post("/api/ev", json={"charging": True}).status_code == 401
@@ -136,70 +170,68 @@ def test_api_endpoints_auth_and_schedule_widget() -> None:
 
 
 @pytest.mark.asyncio
-async def test_homey_local_api_pushes_7_avd_fields_and_dedupes_alerts() -> None:
-    cfg = HomeyConfig(
-        base_url="http://192.168.1.10",
-        api_key="homey-bearer-token",
-        avd_device_id="avd-uuid-1",
-        alert_webhook_event="venuspilot_alert",
-        alert_cooldown_s=1800,
-    )
-    with respx.mock:
-        put_route = respx.put(
-            url__startswith="http://192.168.1.10/api/manager/devices/device/avd-uuid-1/capability/"
-        ).mock(return_value=httpx.Response(200, json={"ok": True}))
-        alert_route = respx.get(
-            "http://192.168.1.10/webhook",
-            params__contains={"event": "venuspilot_alert"},
-        ).mock(return_value=httpx.Response(200, json={"ok": True}))
+async def test_post_api_pv_live_push_staleness_and_backfill(tmp_path) -> None:
+    """PR 1: POST /api/pv stores live PV (fresh 120s), backfills 15m slots safely, and enforces auth/bounds."""
+    settings = Settings()
+    settings.modbus.dry_run = True
+    settings.api.webhook_secret = "pv-secret"
+    settings.storage.db_path = str(tmp_path / "pv.db")
+    engine = _seed_engine(settings)
+    app = create_app(engine, manage_lifecycle=False)
+    client = TestClient(app)
 
-        client = HomeyClient(cfg)
-        ok = await client.push_avd_state(
-            soc_pct=65.4,
-            power_w=-420,
-            mode_label="SHADOW: DISCHARGE",
-            base_load_w=400.0,
-            pv_factor=0.85,
-            rte_pct=80.0,
-            savings_today_eur=1.37,
+    try:
+        # Missing auth -> 401
+        assert client.post("/api/pv", json={"power_w": 1200.0}).status_code == 401
+        # Empty payload -> 422
+        assert (
+            client.post("/api/pv", headers={"X-API-Key": "pv-secret"}, json={}).status_code == 422
         )
-        assert ok is True
-        assert put_route.call_count == 7
-        assert put_route.calls[0].request.headers["Authorization"] == "Bearer homey-bearer-token"
-
-        assert await client.send_alert("modbus_outage", "Down", now_mono=1000.0) is True
-        # Second alert within cooldown is suppressed
-        assert await client.send_alert("modbus_outage", "Still down", now_mono=1300.0) is False
-        # Recovery bypasses cooldown
-        assert await client.send_alert("modbus_outage", "Back up", bypass_cooldown=True, now_mono=1360.0) is True
-        assert alert_route.call_count == 2
-        # Homey Pro 2023+ /webhook sends event+tag query params without requiring Authorization header
-        assert "Authorization" not in alert_route.calls[0].request.headers
-        assert alert_route.calls[0].request.url.params["event"] == "venuspilot_alert"
-        assert alert_route.calls[0].request.url.params["tag"] == "Down"
-
-    # Verify AVD device_id and capability IDs with special chars are properly URL-encoded
-    cfg_enc = HomeyConfig(
-        base_url="http://192.168.1.10",
-        api_key="tok",
-        avd_device_id="avd/dev#1",
-    )
-    with respx.mock(assert_all_called=True) as mock_enc:
-        enc_route = mock_enc.put(
-            url__regex=r"http://192\.168\.1\.10/api/manager/devices/device/avd%2Fdev%231/capability/.*"
-        ).mock(return_value=httpx.Response(200, json={"ok": True}))
-        enc_client = HomeyClient(cfg_enc)
-        ok_enc = await enc_client.push_avd_state(
-            soc_pct=50.0,
-            power_w=0,
-            mode_label="HOLD",
-            base_load_w=400.0,
-            pv_factor=0.85,
-            rte_pct=80.0,
-            savings_today_eur=0.0,
+        # Negative power -> 422
+        assert (
+            client.post("/api/pv", headers={"X-API-Key": "pv-secret"}, json={"power_w": -50.0}).status_code
+            == 422
         )
-        assert ok_enc is True
-        assert enc_route.call_count == 7
+
+        # Live PV push succeeds and is fresh within 120s
+        resp = client.post(
+            "/api/pv",
+            headers={"X-API-Key": "pv-secret"},
+            json={"power_w": 1450.0},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["latest_pv_w"] == 1450.0
+        assert body["updated_at"] is not None
+        assert body["slots_filled"] == 0
+        assert engine._fresh_pv_w() == 1450.0
+
+        # Stale after > 120s
+        assert engine._latest_pv_mono is not None
+        assert engine._fresh_pv_w(now_mono=engine._latest_pv_mono + 121.0) is None
+
+        # 15m historical backfill fills missing rows without overwriting existing live pv_actual_w
+        slot1 = datetime(2027, 6, 15, 10, 0, tzinfo=timezone.utc)
+        slot2 = datetime(2027, 6, 15, 10, 15, tzinfo=timezone.utc)
+        engine.storage.upsert_telemetry_15m(slot1, pv_actual_w=999.0)
+        resp_bf = client.post(
+            "/api/pv",
+            headers={"X-API-Key": "pv-secret"},
+            json={
+                "slots": [
+                    {"start_utc": slot1.isoformat(), "avg_w": 111.0},
+                    {"start_utc": slot2.isoformat(), "avg_w": 1250.0},
+                ]
+            },
+        )
+        assert resp_bf.status_code == 200
+        assert resp_bf.json()["slots_filled"] == 1
+        rows = engine.storage.get_telemetry_range(slot1, slot2 + timedelta(minutes=15))
+        by_slot = {r["slot_start"]: r["pv_actual_w"] for r in rows}
+        assert by_slot["2027-06-15T10:00:00Z"] == 999.0
+        assert by_slot["2027-06-15T10:15:00Z"] == 1250.0
+    finally:
+        await engine.stop()
 
 
 @pytest.mark.asyncio
@@ -244,48 +276,41 @@ async def test_horizon_jump_logs_before_and_after_snapshot(caplog, monkeypatch) 
 
 
 @pytest.mark.asyncio
-async def test_empty_epex_cache_falls_back_to_discharge_and_alerts(monkeypatch) -> None:
-    """Item 4: Completely empty EPEX cache safely falls back to DISCHARGE + sends Homey alert."""
+async def test_empty_epex_cache_falls_back_to_discharge_and_sets_alarm(monkeypatch) -> None:
+    """Item 4 & PR 1: Completely empty EPEX cache safely falls back to DISCHARGE + raises epex_fallback alarm & event_log."""
     settings = Settings()
     settings.modbus.dry_run = True
-    settings.homey.base_url = "http://192.168.1.10"
-    settings.homey.api_key = "token-1"
-    settings.homey.alert_webhook_event = "venuspilot_alert"
 
-    with respx.mock:
-        alert_route = respx.get(
-            "http://192.168.1.10/webhook"
-        ).mock(return_value=httpx.Response(200, json={"ok": True}))
+    engine = _seed_engine(settings)
+    engine.active_mode = BatteryMode.HOLD
+    engine._price_slots = []  # Exhausted cache!
 
-        engine = _seed_engine(settings)
-        engine.active_mode = BatteryMode.HOLD
-        engine._price_slots = []  # Exhausted cache!
+    async def _noop_refresh(*, force: bool = False) -> None:
+        return None
 
-        async def _noop_refresh(*, force: bool = False) -> None:
-            return None
-
-        monkeypatch.setattr(engine, "_refresh_external_forecasts", _noop_refresh)
-        try:
-            res = await engine.replan_and_apply()
-            assert res is None
-            assert engine.active_mode == BatteryMode.DISCHARGE
-            assert alert_route.call_count == 1
-        finally:
-            await engine.stop()
+    monkeypatch.setattr(engine, "_refresh_external_forecasts", _noop_refresh)
+    try:
+        res = await engine.replan_and_apply()
+        assert res is None
+        assert engine.active_mode == BatteryMode.DISCHARGE
+        alarms = engine.alarms_dict()
+        assert alarms["any_active"] is True
+        assert alarms["epex_fallback"] is True
+        events = engine.storage.get_event_logs(min_level="WARNING", limit=20)
+        assert any(e["event"] == "epex_cache_empty" for e in events)
+    finally:
+        await engine.stop()
 
 
 @pytest.mark.asyncio
-async def test_ev_pause_timeout_survives_restart_and_homey_poll_fallback(tmp_path, monkeypatch) -> None:
-    """Item 6: Persistent 12h EV_PAUSE timeout survives restart; optional Homey EV poll releases stopped charger."""
+async def test_ev_pause_timeout_survives_restart(tmp_path, monkeypatch) -> None:
+    """Item 6: Persistent 12h EV_PAUSE timeout survives restart and logs ev_pause_timeout event."""
     db_file = tmp_path / "ev_test.db"
     settings = Settings()
     settings.storage.db_path = str(db_file)
     settings.modbus.dry_run = True
     settings.planner.ev_max_pause_hours = 12.0
     settings.planner.ev_release_debounce_s = 0  # Immediate release for deterministic test
-    settings.homey.base_url = "http://192.168.1.10"
-    settings.homey.api_key = "token-1"
-    settings.homey.alert_webhook_event = "venuspilot_alert"
 
     # Seed persistent DB with EV pause started 13 hours ago (simulating pre-restart state)
     t_now = datetime(2026, 12, 19, 20, 0, tzinfo=timezone.utc)
@@ -295,65 +320,36 @@ async def test_ev_pause_timeout_survives_restart_and_homey_poll_fallback(tmp_pat
     st.set_state("ev_charging_since", value_text=t_old.strftime("%Y-%m-%dT%H:%M:%SZ"), now_utc=t_old)
     st.close()
 
-    with respx.mock:
-        alert_route = respx.get(
-            "http://192.168.1.10/webhook"
-        ).mock(return_value=httpx.Response(200, json={"ok": True}))
-
-        # Construct brand-new engine from persisted DB (container restart)
-        engine = VenusPilotEngine(settings)
-        assert engine.ev_charging is True
-        assert engine.ev_charging_since == t_old
-        now_q = datetime.now(timezone.utc).replace(second=0, microsecond=0)
-        now_q = now_q.replace(minute=(now_q.minute // 15) * 15)
-        engine._price_slots = [
-            PriceSlot(
-                start_utc=now_q + timedelta(minutes=15 * i),
-                end_utc=now_q + timedelta(minutes=15 * (i + 1)),
-                spot_eur_kwh=0.35,
-                buy_eur_kwh=settings.tariff.buy_price(0.35),
-                sell_eur_kwh=settings.tariff.sell_price(0.35),
-            )
-            for i in range(8)
-        ]
-
-        async def _noop_refresh(*, force: bool = False) -> None:
-            return None
-
-        monkeypatch.setattr(engine, "_refresh_external_forecasts", _noop_refresh)
-        try:
-            released = await engine.check_ev_pause_safety(now_utc=t_now)
-            assert released is True
-            assert engine.ev_charging is False
-            assert engine.ev_charging_since is None
-            assert alert_route.call_count == 1
-        finally:
-            await engine.stop()
-
-    # Part B: Optional Homey EV polling fallback detects stopped charger (< 500 W) and releases EV_PAUSE
-    settings2 = Settings()
-    settings2.modbus.dry_run = True
-    settings2.planner.ev_release_debounce_s = 0
-    settings2.homey.base_url = "http://192.168.1.10"
-    settings2.homey.api_key = "token-1"
-    settings2.homey.ev_device_id = "ev-charger-uuid"
-    settings2.homey.ev_power_capability = "measure_power"
-    settings2.homey.ev_active_threshold_w = 500.0
-
-    with respx.mock:
-        respx.get("http://192.168.1.10/api/manager/devices/device/ev-charger-uuid").mock(
-            return_value=httpx.Response(200, json={"capabilitiesObj": {"measure_power": {"value": 12.0}}})
+    # Construct brand-new engine from persisted DB (container restart)
+    engine = VenusPilotEngine(settings)
+    assert engine.ev_charging is True
+    assert engine.ev_charging_since == t_old
+    now_q = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    now_q = now_q.replace(minute=(now_q.minute // 15) * 15)
+    engine._price_slots = [
+        PriceSlot(
+            start_utc=now_q + timedelta(minutes=15 * i),
+            end_utc=now_q + timedelta(minutes=15 * (i + 1)),
+            spot_eur_kwh=0.35,
+            buy_eur_kwh=settings.tariff.buy_price(0.35),
+            sell_eur_kwh=settings.tariff.sell_price(0.35),
         )
-        engine2 = _seed_engine(settings2)
-        monkeypatch.setattr(engine2, "_refresh_external_forecasts", _noop_refresh)
-        try:
-            await engine2.handle_ev_event(charging=True, power_w=7400)
-            assert engine2.ev_charging is True
-            released2 = await engine2.check_ev_pause_safety(now_utc=datetime.now(timezone.utc))
-            assert released2 is True
-            assert engine2.ev_charging is False
-        finally:
-            await engine2.stop()
+        for i in range(8)
+    ]
+
+    async def _noop_refresh(*, force: bool = False) -> None:
+        return None
+
+    monkeypatch.setattr(engine, "_refresh_external_forecasts", _noop_refresh)
+    try:
+        released = await engine.check_ev_pause_safety(now_utc=t_now)
+        assert released is True
+        assert engine.ev_charging is False
+        assert engine.ev_charging_since is None
+        events = engine.storage.get_event_logs(min_level="WARNING", limit=20)
+        assert any(e["event"] == "ev_pause_timeout" for e in events)
+    finally:
+        await engine.stop()
 
 
 def test_dsmr_counter_delta_grid_avg_w_and_fallback() -> None:
@@ -376,38 +372,6 @@ def test_dsmr_counter_delta_grid_avg_w_and_fallback() -> None:
     assert compute_grid_avg_w_from_counters(s_kwh, extract_net_meter_kwh(reset_p1), [410.0, 430.0]) == 420.0
     # Missing counters -> falls back to sample average
     assert compute_grid_avg_w_from_counters(None, None, [300.0, 500.0]) == 400.0
-
-
-@pytest.mark.asyncio
-async def test_homey_power_invert_sign_only_inverts_pushed_value() -> None:
-    """Item 17: `homey_power_invert_sign=True` flips AVD power sign without changing internal sign."""
-    cfg = HomeyConfig(
-        base_url="http://192.168.1.10",
-        api_key="tok",
-        avd_device_id="avd-1",
-        homey_power_invert_sign=True,
-    )
-    with respx.mock:
-        power_route = respx.put(
-            "http://192.168.1.10/api/manager/devices/device/avd-1/capability/measure_power"
-        ).mock(return_value=httpx.Response(200, json={"ok": True}))
-        respx.put(
-            url__startswith="http://192.168.1.10/api/manager/devices/device/avd-1/capability/"
-        ).mock(return_value=httpx.Response(200, json={"ok": True}))
-
-        client = HomeyClient(cfg)
-        ok = await client.push_avd_state(
-            soc_pct=60.0,
-            power_w=-650,  # Internal: discharging 650 W
-            mode_label="DISCHARGE",
-            base_load_w=400.0,
-            pv_factor=0.85,
-            rte_pct=80.0,
-            savings_today_eur=1.10,
-        )
-        assert ok is True
-        assert power_route.call_count == 1
-        assert power_route.calls[0].request.content == b'{"value":650}'
 
 
 def test_dsmr_counter_delta_scales_by_actual_elapsed_seconds() -> None:
@@ -478,7 +442,7 @@ async def test_override_warns_during_ev_and_persisted_ev_debounce_survives_resta
     try:
         await engine.handle_ev_event(charging=True, power_w=7400)
         with caplog.at_level("WARNING", logger="venuspilot.scheduler"):
-            ov = await engine.set_override(mode="DISCHARGE", duration_minutes=30)
+            ov = await engine.set_override(mode="DISCHARGE", duration_minutes=30, force=True)
         assert ov["ev_charging_active"] is True
         assert ov["active_mode"] == "DISCHARGE"
         assert any("EV_PAUSE" in r.message for r in caplog.records)
@@ -572,54 +536,6 @@ def test_quarter_accumulator_rejects_post_outage_meter_and_uses_monotonic_elapse
     row2 = st.get_telemetry_range(t1, t1 + timedelta(minutes=15))[0]
     assert row2["grid_avg_w"] == pytest.approx(1034.5, abs=0.1)
     st.close()
-
-
-@pytest.mark.asyncio
-async def test_ev_idle_poll_catches_missed_start_and_prevents_debounce_livelock(monkeypatch) -> None:
-    """SIL-4 #15: Idle poll catches missed EV-start webhook; active release debounce is never pushed forward."""
-    settings = Settings()
-    settings.modbus.dry_run = True
-    settings.planner.ev_release_debounce_s = 120
-    settings.homey.base_url = "http://192.168.1.10"
-    settings.homey.api_key = "tok"
-    settings.homey.ev_device_id = "ev-uuid"
-    settings.homey.ev_poll_interval_s = 60  # Shorter than debounce_s=120 -> would livelock without guard!
-    settings.homey.ev_idle_poll_interval_s = 60
-
-    async def _noop_refresh(*, force: bool = False) -> None:
-        return None
-
-    with respx.mock:
-        ev_route = respx.get("http://192.168.1.10/api/manager/devices/device/ev-uuid").mock(
-            side_effect=[
-                httpx.Response(200, json={"capabilitiesObj": {"measure_power": {"value": 7400.0}}}),
-                httpx.Response(200, json={"capabilitiesObj": {"measure_power": {"value": 0.0}}}),
-                httpx.Response(200, json={"capabilitiesObj": {"measure_power": {"value": 0.0}}}),
-            ]
-        )
-        engine = _seed_engine(settings)
-        monkeypatch.setattr(engine, "_refresh_external_forecasts", _noop_refresh)
-        try:
-            # 1. Missed EV-start webhook: ev_charging=False -> idle poll detects 7400 W -> engages EV_PAUSE!
-            assert engine.ev_charging is False
-            caught = await engine.check_ev_pause_safety(now_mono=1000.0)
-            assert caught is True
-            assert engine.ev_charging is True
-            assert engine.active_mode == BatteryMode.EV_PAUSE
-
-            # 2. Charger stops -> poll schedules release debounce (120s)
-            sched = await engine.check_ev_pause_safety(now_mono=1070.0)
-            assert sched is True
-            first_deadline = engine.ev_release_at_utc
-            assert first_deadline is not None
-
-            # 3. 70s later (> ev_poll_interval_s=60s, < debounce=120s): MUST NOT push deadline forward!
-            again = await engine.check_ev_pause_safety(now_mono=1140.0)
-            assert again is False
-            assert engine.ev_release_at_utc == first_deadline
-            assert ev_route.call_count == 2  # Did not even re-poll while release debounce pending!
-        finally:
-            await engine.stop()
 
 
 @pytest.mark.asyncio
@@ -768,12 +684,9 @@ async def test_engine_restores_active_mode_daily_markers_and_handles_linprog_fai
     settings = Settings()
     settings.storage.db_path = str(db_file)
     settings.modbus.dry_run = True
-    settings.homey.base_url = "http://192.168.1.10"
-    settings.homey.alert_webhook_event = "venuspilot_alert"
 
     engine = VenusPilotEngine(settings)
     assert engine.active_mode == BatteryMode.CHARGE
-    assert engine._last_insights_day == "2027-03-28"
     assert engine._last_calibration_day == "2027-03-28"
 
     now_q = datetime.now(timezone.utc).replace(second=0, microsecond=0)
@@ -798,19 +711,17 @@ async def test_engine_restores_active_mode_daily_markers_and_handles_linprog_fai
     monkeypatch.setattr(engine, "_refresh_external_forecasts", _noop_refresh)
     monkeypatch.setattr("venuspilot.scheduler.build_plan", _boom_plan)
 
-    with respx.mock:
-        alert_route = respx.get("http://192.168.1.10/webhook").mock(
-            return_value=httpx.Response(200, json={"ok": True})
-        )
-        try:
-            res = await engine.replan_and_apply()
-            assert res is None
-            assert engine.active_mode == BatteryMode.DISCHARGE
-            assert engine.last_plan_at is not None
-            assert engine.last_plan_attempt_at is not None
-            assert alert_route.call_count == 1
-        finally:
-            await engine.stop()
+    try:
+        res = await engine.replan_and_apply()
+        assert res is None
+        assert engine.active_mode == BatteryMode.DISCHARGE
+        assert engine.last_plan_at is not None
+        assert engine.last_plan_attempt_at is not None
+        assert engine.alarms_dict()["planner_error"] is True
+        events = engine.storage.get_event_logs(min_level="ERROR", limit=20)
+        assert any(e["event"] == "planner_error" for e in events)
+    finally:
+        await engine.stop()
 
 
 @pytest.mark.asyncio
@@ -868,35 +779,6 @@ async def test_replan_records_attempt_on_unexpected_sqlite_error_and_stop_awaits
     await engine.stop()
     assert pending_task.done()
     assert engine._ev_release_task is None
-
-
-@pytest.mark.asyncio
-async def test_ev_idle_poll_catches_homey_timeout_without_alert_spam(tmp_path) -> None:
-    """180s EV-idle poll catches httpx.TimeoutException cleanly with zero Homey alerts."""
-    settings = Settings()
-    settings.storage.db_path = str(tmp_path / "ev_idle_timeout.db")
-    settings.modbus.dry_run = True
-    settings.homey.base_url = "http://192.168.1.10"
-    settings.homey.api_key = "key"
-    settings.homey.ev_device_id = "ev-charger-1"
-    settings.homey.ev_idle_poll_interval_s = 180
-    engine = VenusPilotEngine(settings)
-
-    with respx.mock:
-        ev_route = respx.get("http://192.168.1.10/api/manager/devices/device/ev-charger-1").mock(
-            side_effect=httpx.ReadTimeout("Homey timed out")
-        )
-        alert_route = respx.get("http://192.168.1.10/webhook").mock(
-            return_value=httpx.Response(200, json={"ok": True})
-        )
-        try:
-            changed = await engine.check_ev_pause_safety(now_mono=1000.0)
-            assert changed is False
-            assert engine.ev_charging is False
-            assert ev_route.call_count == 1
-            assert alert_route.call_count == 0
-        finally:
-            await engine.stop()
 
 
 @pytest.mark.asyncio
@@ -1034,9 +916,9 @@ def test_schedule_api_single_request_fields_status_and_xss_free_widget(tmp_path)
     assert "innerHTML" not in html
     assert "outerHTML" not in html
     assert "insertAdjacentHTML" not in html
-    assert 'fetch("/api/schedule")' in html
+    assert 'fetch("api/schedule")' in html
     assert 'fetch("/api/status")' not in html
-    assert "Modbus Circuit Breaker OPEN" in html
+    assert "Battery Circuit Breaker OPEN" in html
     assert "SHADOW MODE" in html
     assert "EV_PAUSE" in html
     assert "OVERRIDE" in html
@@ -1158,18 +1040,7 @@ async def test_commit2_api_non_ascii_key_invalid_utf8_and_expired_override_clean
             {"import_t1_kwh": float("nan"), "import_t2_kwh": 1.0, "export_t1_kwh": 0.0, "export_t2_kwh": 0.0}
         ) is None
 
-        # 4. push_homey_state skips push while latest_telemetry is None (prevents false 0% SoC dip on boot)
-        pushed: list[float] = []
-
-        async def _spy_push(**kwargs):
-            pushed.append(kwargs["soc_pct"])
-            return True
-
-        monkeypatch.setattr(engine.homey, "push_avd_state", _spy_push)
-        await engine.push_homey_state()
-        assert pushed == []
-
-        # 5. Expired override hidden immediately in status/schedule and cleared in poll_once() within 30s
+        # 4. Expired override hidden immediately in status/schedule and cleared in poll_once() within 30s
         now = datetime.now(timezone.utc)
         engine.active_mode = BatteryMode.CHARGE
         engine.override = ManualOverride(
@@ -1256,5 +1127,175 @@ async def test_api_override_export_and_quantiles_in_status(tmp_path) -> None:
         assert r_st.status_code == 200
         q_map = r_st.json()["calibration"]["load_profile_quantiles"]
         assert "night" in q_map and {"p25", "p50", "p75"} <= set(q_map["night"].keys())
+    finally:
+        await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_pr4_strict_bool_empty_marstek_host_and_ev_override_interlocks(tmp_path, monkeypatch) -> None:
+    """PR 4: Strict DRY_RUN bool, empty MARSTEK_HOST= standby, EV_PAUSE fallback, and 409 override interlocks."""
+    from pydantic import ValidationError
+    from venuspilot.config import LocationConfig, ModbusConfig, TariffConfig, load_settings
+
+    # 1. Strict boolean parsing rejects typos like DRY_RUN=tru
+    cfg_file = tmp_path / "cfg.yaml"
+    cfg_file.write_text('battery:\n  driver:\n    host: "192.168.1.50"\n', encoding="utf-8")
+    monkeypatch.setenv("CONFIG_PATH", str(cfg_file))
+    monkeypatch.setenv("DRY_RUN", "tru")
+    with pytest.raises(ValueError, match="Invalid boolean value"):
+        load_settings()
+
+    # 2. Explicit empty MARSTEK_HOST= clears host to "" (pre-hardware standby)
+    monkeypatch.setenv("DRY_RUN", "true")
+    monkeypatch.setenv("MARSTEK_HOST", "")
+    s_empty = load_settings()
+    assert s_empty.modbus.host == ""
+
+    # 3. Extra Pydantic validators
+    with pytest.raises(ValidationError):
+        LocationConfig(timezone="Mars/Olympus_Mons")
+    with pytest.raises(ValidationError):
+        ModbusConfig(balance_soft_days=15, balance_hard_days=14)
+    with pytest.raises(ValidationError):
+        TariffConfig(type="fixed")
+
+    # 4. EV_PAUSE fail-closed fallback & override interlocks
+    settings = Settings()
+    settings.modbus.dry_run = True
+    settings.api.webhook_secret = "sec"
+    settings.planner.ev_release_debounce_s = 0
+    engine = _seed_engine(settings)
+    app = create_app(engine, manage_lifecycle=False)
+    client = TestClient(app)
+
+    async def _noop_refresh(*, force: bool = False) -> None:
+        return None
+
+    monkeypatch.setattr(engine, "_refresh_external_forecasts", _noop_refresh)
+    try:
+        # Start EV charging -> DISCHARGE and EXPORT overrides MUST be rejected with 409 unless force=true
+        await engine.handle_ev_event(charging=True, power_w=7400)
+        assert engine.active_mode == BatteryMode.EV_PAUSE
+
+        r_dis = client.post(
+            "/api/override",
+            headers={"X-API-Key": "sec"},
+            json={"mode": "DISCHARGE", "duration_minutes": 30},
+        )
+        assert r_dis.status_code == 409
+
+        r_exp = client.post(
+            "/api/override",
+            headers={"X-API-Key": "sec"},
+            json={"mode": "EXPORT", "duration_minutes": 30},
+        )
+        assert r_exp.status_code == 409
+
+        # HOLD override IS allowed during EV charging
+        r_hold = client.post(
+            "/api/override",
+            headers={"X-API-Key": "sec"},
+            json={"mode": "HOLD", "duration_minutes": 30},
+        )
+        assert r_hold.status_code == 200
+
+        # Empty EPEX cache while EV is charging MUST fall back to EV_PAUSE (never DISCHARGE!)
+        engine._price_slots = []
+        await engine.replan_and_apply()
+        assert engine.active_mode == BatteryMode.EV_PAUSE
+
+        # Stop EV, set non-forced DISCHARGE override, then start EV -> override MUST auto-abort to EV_PAUSE!
+        await engine.handle_ev_event(charging=False)
+        r_dis2 = client.post(
+            "/api/override",
+            headers={"X-API-Key": "sec"},
+            json={"mode": "DISCHARGE", "duration_minutes": 30},
+        )
+        assert r_dis2.status_code == 200
+        assert engine.override is not None
+        await engine.handle_ev_event(charging=True, power_w=7400)
+        assert engine.override is None
+        assert engine.active_mode == BatteryMode.EV_PAUSE
+    finally:
+        await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_pr6_api_live_zero_extra_modbus_polls_fallback_and_calibration_accuracy(tmp_path) -> None:
+    """PR 6: GET /api/live does zero extra Modbus polls, falls back silently on meter timeout, and /api/status reports 24h/7d accuracy."""
+    from venuspilot.core.models import MeterReading
+
+    settings = Settings()
+    settings.storage.db_path = str(tmp_path / "live.db")
+    settings.modbus.dry_run = True
+    settings.api.webhook_secret = "live-sec"
+
+    class _FlakyMeter:
+        def __init__(self) -> None:
+            self.fail = False
+
+        async def read(self, *, client=None):
+            _ = client
+            if self.fail:
+                raise TimeoutError("p1-bridge timeout")
+            return MeterReading(
+                power_w=650.0,
+                import_w=650.0,
+                export_w=0.0,
+                import_t1_kwh=100.0,
+                import_t2_kwh=200.0,
+                export_t1_kwh=10.0,
+                export_t2_kwh=20.0,
+                updated_at=datetime.now(timezone.utc),
+                stale=False,
+                age_s=0.4,
+            )
+
+    meter = _FlakyMeter()
+    engine = VenusPilotEngine(settings, meter=meter)
+    app = create_app(engine, manage_lifecycle=False)
+    client = TestClient(app)
+
+    try:
+        # Seed a few recent night telemetry rows for 24h/7d accuracy check
+        now_q = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        for i in range(4):
+            engine.storage.upsert_telemetry_15m(
+                now_q - timedelta(hours=i + 1),
+                grid_avg_w=420.0,
+                pv_actual_w=0.0,
+                batt_ac_avg_w=0.0,
+                ev_charging=False,
+            )
+
+        r1 = client.get("/api/live")
+        assert r1.status_code == 200
+        b1 = r1.json()
+        assert b1["p1"]["power_w"] == 650.0
+        assert b1["home_net_load_w"] == 650.0
+        assert b1["home_load_includes_pv"] is False
+        assert b1["battery"]["configured"] is False
+        assert engine.battery.poll_attempts == 0  # Zero extra Modbus polls!
+
+        # Push live PV -> home_net_load_w includes PV!
+        client.post("/api/pv", headers={"X-API-Key": "live-sec"}, json={"power_w": 300.0})
+        r2 = client.get("/api/live")
+        assert r2.json()["home_net_load_w"] == 950.0
+        assert r2.json()["home_load_includes_pv"] is True
+
+        # Meter times out -> falls back to cached P1 with zero WARNING/ERROR spam
+        meter.fail = True
+        r3 = client.get("/api/live")
+        assert r3.status_code == 200
+        assert r3.json()["p1"]["power_w"] == 650.0
+        assert engine.log_handler.query(min_level="WARNING", limit=20) == []
+
+        # Status includes block_defaults_w, block_bounds_w, block_hours, calibrated_blocks, and accuracy
+        st = client.get("/api/status").json()
+        cal = st["calibration"]
+        assert "block_defaults_w" in cal and cal["block_defaults_w"]["night"] == 400.0
+        assert "block_bounds_w" in cal and cal["block_hours"]["night"] == [0, 7]
+        assert cal["accuracy"]["last_24h"]["quarters_compared"] == 4
+        assert cal["accuracy"]["last_7d"]["quarters_compared"] == 4
     finally:
         await engine.stop()

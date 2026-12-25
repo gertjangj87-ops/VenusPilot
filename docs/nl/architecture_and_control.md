@@ -27,24 +27,22 @@ flowchart LR
         A_Price["Prijs- & tarief-adapter"]
         A_Solar["Zon-adapter"]
         A_Meter["Meter-adapter"]
-        A_Hub["Domotica-adapter (optioneel)"]
 
         Core <--> A_Batt
         Core <-- A_Price
         Core <-- A_Solar
         Core <-- A_Meter
-        Core <--> A_Hub
     end
 
     A_Batt <-->|"15m standen + 30s telemetrie"| BattHW
     A_Meter <--|"30s netto vermogen + kWh"| MeterHW
     A_Price <--|"15m day-ahead prijzen"| Market["Stroommarkt / leverancier"]
     A_Solar <--|"15m instraling"| Weather["Zonvoorspelling API"]
-    A_Hub <-->|"Status, alerts, optioneel PV/EV"| Hub["Domotica-hub / Standalone"]
+    Core <-->|"REST API (/api/*) + /live & /schedule"| Clients["Browser / Homey-app / Home Assistant"]
 ```
 
-- **Merk-onafhankelijke kern (`src/venuspilot/core/`):** Bevat de LP-optimizer, zelfkalibratie, gedeelde batterijveiligheid (BMS-glitchfilter + LFP-celbalancering), SQLite-opslag, begrensde logging en de lokale HTTP-API / `/schedule`-widget. De kern kent **geen enkel merk**.
-- **Verwisselbare adapters (`src/venuspilot/adapters/`):** Accu's, prijsbronnen, zonvoorspellers, slimme meters en domoticasystemen staan elk in een eigen map met contract, starter-template en geautomatiseerde contract-tests.
+- **Merk-onafhankelijke kern (`src/venuspilot/core/`):** Bevat de LP-optimizer, zelfkalibratie, gedeelde batterijveiligheid (BMS-glitchfilter + LFP-celbalancering), SQLite-opslag, begrensde non-blocking logging en de lokale REST API + `/live` & `/schedule`-dashboards. De kern bevat **geen** merk- of domoticacode.
+- **Verwisselbare adapters (`src/venuspilot/adapters/`):** Accu's, prijsbronnen, zonvoorspellers en slimme meters staan elk in een eigen map met contract, starter-template en geautomatiseerde contract-tests.
 - **Optionele 1-seconde sidecars (`deploy/realtime_meter/`):** Te kiezen via Docker Compose-profielen (`astrameter`, `uni-meter`, of geen sidecar bij een fysieke CT-klem of accu met eigen P1-aansluiting).
 
 ---
@@ -141,7 +139,7 @@ Omdat VenusPilot onbemand 24/7 een fysieke batterij aanstuurt, zit veiligheid in
 - **Write-on-change, read-back & drift circuit breaker:** Drivers schrijven alleen bij een echte wijziging, lezen de nieuwe stand terug ter controle en pauzeren bij herhaalde fouten automatisch (met alert) om flash/EEPROM-slijtage te voorkomen.
 - **BMS-glitchfilter:** Korte `0%`-uitlezingen of onmogelijke vermogens-/spanningspieken worden genegeerd tot meerdere opeenvolgende metingen ze bevestigen.
 - **Piekbewuste LFP-celbalancering (7–14 dagen):** Streeft vanaf dag 7 naar een natuurlijke 100%-lading (op zon of daluren) en dwingt vanaf dag 14 100% af, maar **pauzeert in `HOLD` tijdens prijspieken** zodat balanceren nooit dure piekstroom koopt.
-- **EV-laadbescherming:** `POST /api/ev` blokkeert ontladen direct (`< 1 s`), gebruikt een debounce (`45 s`) tegen klapperen, ondersteunt optionele domotica-polling als vangnet en heeft een persistente 12-uurs veiligheidstimeout.
+- **EV-laadbescherming:** `POST /api/ev` blokkeert ontladen direct (`< 1 s`), gebruikt een debounce (`45 s`) tegen klapperen, blokkeert conflicterende overrides (`HTTP 409` op `DISCHARGE`/`EXPORT` tijdens actief EV-laden zonder `force=true`) en heeft een persistente 12-uurs veiligheidstimeout.
 - **Offline-bestendig & begrensde opslag:** Prijs- en zonvoorspellingen worden gecachet in SQLite WAL zodat herstarts tijdens een API-storing gewoon doorplannen. Elke nacht om `03:20` wordt automatisch een backup gemaakt (7 dagen bewaard), logs zijn begrensd in RAM en schijf met automatische secret-masking, en `/health` + watchdog herstellen vastgelopen taken schoon.
 
 ### Gedrag bij storingen
@@ -152,7 +150,7 @@ Omdat VenusPilot onbemand 24/7 een fysieke batterij aanstuurt, zit veiligheid in
 | **Accu onbereikbaar of schrijffout** | Verbinding sluit netjes; circuit breaker voorkomt eindeloze schrijfpogingen. | Stuurt één gededupliceerde melding; probeert automatisch later of bij nieuwe stand opnieuw. |
 | **Slimme meter valt weg (`stale`)** | Losse P1-Bridge schakelt veilig af (`HTTP 503` of `0 W`) zodat virtuele meters geen bevroren waardes gebruiken. | Melding na 60 s; herverbindt automatisch met backoff. |
 | **Prijs- of weer-API offline** | Plant door op gecachte SQLite-data; raakt de cache (> 36 u) leeg, dan veilige fallback naar `DISCHARGE`. | Probeert elk uur opnieuw; één melding bij fallback. |
-| **Domotica-hub herstart** | Kernregelaar en 1-seconde-lus draaien volledig zelfstandig door op je Docker-host. | Herstelt bij volgende push; 12u EV-timeout voorkomt vastzittende `EV_PAUSE`. |
+| **Externe domotica-hub herstart** | Kernregelaar en 1-seconde-lus draaien volledig zelfstandig door op je Docker-host. | Externe apps lezen bij herstel `GET /api/status` & `alarms`; 12u EV-timeout voorkomt vastzittende `EV_PAUSE`. |
 
 ---
 

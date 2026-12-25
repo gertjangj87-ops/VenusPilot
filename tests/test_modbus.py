@@ -17,6 +17,7 @@ from venuspilot.modbus import (
     REG_BATT_CURRENT,
     REG_BATT_POWER_DC,
     REG_BATT_SOC,
+    REG_BATT_SOC_GEN3,
     REG_BATT_VOLTAGE,
     REG_FORCE_CHARGE_W,
     REG_FORCE_DISCHARGE_W,
@@ -96,7 +97,15 @@ class _FakeModbusClient:
 
     async def read_holding_registers(self, address: int, count: int = 1, device_id: int = 1) -> _FakeResp:
         _ = device_id
-        return _FakeResp([self.regs.get(address + i, 0) for i in range(count)])
+        out = []
+        for i in range(count):
+            addr = address + i
+            if addr == REG_BATT_SOC_GEN3 and REG_BATT_SOC_GEN3 not in self.regs:
+                raw_legacy = self.regs.get(REG_BATT_SOC, 0)
+                out.append(raw_legacy * 10 if 0 <= raw_legacy <= 100 else raw_legacy)
+            else:
+                out.append(self.regs.get(addr, 0))
+        return _FakeResp(out)
 
     async def write_register(self, address: int, value: int, device_id: int = 1) -> _FakeResp:
         _ = device_id
@@ -158,11 +167,11 @@ async def test_charge_write_order_includes_42011_and_write_on_change() -> None:
     ok, did_write = await driver.apply_mode(cmd)
     assert ok is True
     assert did_write is True
-    # 780 rounds to 800 W (50 W step); 42020 & 42011 first, then 42000=0x55AA, then 42010=1 LAST
+    # MOD-05: 780 rounds to 800 W (50 W step); 42000=0x55AA FIRST, then 42020 & 42011, then 42010=1 LAST
     assert fake.writes == [
+        (REG_RS485_CONTROL, RS485_ENABLE),
         (REG_FORCE_CHARGE_W, 800),
         (REG_TARGET_SOC, 82),
-        (REG_RS485_CONTROL, RS485_ENABLE),
         (REG_FORCE_MODE, FORCE_MODE_CHARGE),
     ]
 
@@ -255,9 +264,18 @@ def test_balance_monitor_taper_and_timeout() -> None:
     assert mon.observe(soc_pct=99.0, ac_power_w=30, is_actively_charging_context=True, now_mono=2000.0) is False
     assert mon.observe(soc_pct=99.0, ac_power_w=30, is_actively_charging_context=True, now_mono=2600.0) is True
 
-    # Safety timeout at SoC 98% when actively charging completes at 120 min
-    assert mon.observe(soc_pct=98.0, ac_power_w=120, is_actively_charging_context=True, now_mono=3000.0) is False
-    assert mon.observe(soc_pct=98.0, ac_power_w=120, is_actively_charging_context=True, now_mono=3000.0 + 7200.0) is True
+    # Safety timeout at SoC 98% when actively charging completes at 120 min (stepping <=120s per poll; M4 outage clamp)
+    t_bal = 3000.0
+    assert mon.observe(soc_pct=98.0, ac_power_w=120, is_actively_charging_context=True, now_mono=t_bal) is False
+    # Single 2-hour jump is clamped to 120s (does NOT complete falsely after a network outage!)
+    assert mon.observe(soc_pct=98.0, ac_power_w=120, is_actively_charging_context=True, now_mono=t_bal + 7200.0) is False
+    assert mon.high_soc_elapsed_s == pytest.approx(120.0)
+    t_bal += 7200.0
+    done = False
+    for _ in range(59):
+        t_bal += 120.0
+        done = mon.observe(soc_pct=98.0, ac_power_w=120, is_actively_charging_context=True, now_mono=t_bal)
+    assert done is True
 
     # Firmware auto-reset during CHARGE at SoC >= 99% also advances completion
     assert mon.observe(soc_pct=99.5, ac_power_w=0, is_actively_charging_context=False, firmware_reset_done=True, now_mono=11000.0) is False
@@ -344,17 +362,25 @@ def test_balance_monitor_pauses_cumulative_timeout_and_tolerates_single_oscillat
         )
     )
 
-    # Accumulate 70 min at SoC 98.5% in CHARGE
-    assert mon.observe(soc_pct=98.5, ac_power_w=120, is_actively_charging_context=True, now_mono=1000.0) is False
-    assert mon.observe(soc_pct=98.5, ac_power_w=120, is_actively_charging_context=True, now_mono=1000.0 + 70 * 60.0) is False
+    # Accumulate 70 min at SoC 98.5% in CHARGE (in 60s polls respecting M4 120s clamp)
+    t_m = 1000.0
+    assert mon.observe(soc_pct=98.5, ac_power_w=120, is_actively_charging_context=True, now_mono=t_m) is False
+    for _ in range(70):
+        t_m += 60.0
+        assert mon.observe(soc_pct=98.5, ac_power_w=120, is_actively_charging_context=True, now_mono=t_m) is False
 
     # 30-min peak pause in HOLD at SoC 98.5% / 0 W -> pauses without completing OR wiping 70m!
-    assert mon.observe(soc_pct=98.5, ac_power_w=0, is_actively_charging_context=False, now_mono=1000.0 + 85 * 60.0) is False
-    assert mon.observe(soc_pct=98.5, ac_power_w=0, is_actively_charging_context=False, now_mono=1000.0 + 100 * 60.0) is False
+    assert mon.observe(soc_pct=98.5, ac_power_w=0, is_actively_charging_context=False, now_mono=t_m + 15 * 60.0) is False
+    assert mon.observe(soc_pct=98.5, ac_power_w=0, is_actively_charging_context=False, now_mono=t_m + 30 * 60.0) is False
 
     # Resume CHARGE -> needs only 50 more minutes (70 + 50 = 120 min), not a full 120 min!
-    assert mon.observe(soc_pct=98.5, ac_power_w=120, is_actively_charging_context=True, now_mono=1000.0 + 105 * 60.0) is False
-    assert mon.observe(soc_pct=98.5, ac_power_w=120, is_actively_charging_context=True, now_mono=1000.0 + 155 * 60.0) is True
+    t_m += 35 * 60.0
+    assert mon.observe(soc_pct=98.5, ac_power_w=120, is_actively_charging_context=True, now_mono=t_m) is False
+    done = False
+    for _ in range(50):
+        t_m += 60.0
+        done = mon.observe(soc_pct=98.5, ac_power_w=120, is_actively_charging_context=True, now_mono=t_m)
+    assert done is True
 
     # Taper oscillation test (40 W -> single 110 W spike -> 40 W -> completes at 10 min!)
     assert mon.observe(soc_pct=99.0, ac_power_w=40, is_actively_charging_context=True, now_mono=20000.0) is False
@@ -412,8 +438,15 @@ async def test_poll_seeds_cold_start_cache_detects_drift_and_retries_charge_afte
     await driver.poll()
     assert driver.consume_drift() is False
 
-    # Later SoC drops smoothly to 70% and planner emits the EXACT SAME CHARGE command -> MUST NOT skip!
+    # MOD-02: Re-applying the exact same CHARGE command while still at SoC=85% MUST NOT rewrite 42010=1!
+    fake.writes.clear()
+    ok_skip, did_write_skip = await driver.apply_mode(cmd_charge)
+    assert ok_skip is True and did_write_skip is False
+    assert fake.writes == []
+
+    # Later SoC drops smoothly to 72% (observed by poll) and planner emits the SAME CHARGE command -> MUST re-enable!
     fake.regs[REG_BATT_SOC] = 72
+    await driver.poll()
     fake.writes.clear()
     ok4, did_write4 = await driver.apply_mode(cmd_charge)
     assert ok4 is True and did_write4 is True
@@ -568,9 +601,12 @@ async def test_balance_monitor_97pct_dip_3poll_hysteresis_persistence_and_98pct_
     cfg = ModbusConfig(dry_run=False, readback_delay_s=0.0, inter_request_delay_ms=0, balance_timeout_minutes=120)
     mon = BalanceMonitor(cfg)
 
-    # Accumulate 119 min at SoC 98% using monotonic timestamps
-    assert mon.observe(soc_pct=98.0, ac_power_w=120, is_actively_charging_context=True, now_mono=1000.0) is False
-    assert mon.observe(soc_pct=98.0, ac_power_w=120, is_actively_charging_context=True, now_mono=1000.0 + 119 * 60.0) is False
+    # Accumulate 119 min at SoC 98% using monotonic timestamps (<=120s poll steps)
+    t_b = 1000.0
+    assert mon.observe(soc_pct=98.0, ac_power_w=120, is_actively_charging_context=True, now_mono=t_b) is False
+    for _ in range(119):
+        t_b += 60.0
+        assert mon.observe(soc_pct=98.0, ac_power_w=120, is_actively_charging_context=True, now_mono=t_b) is False
     assert mon.high_soc_elapsed_s == pytest.approx(119 * 60.0)
 
     # Single 97% dip (and even 2 polls at 96.5%) MUST NOT wipe 119 min!
@@ -797,15 +833,17 @@ async def test_export_mode_modbus_write_sequence_readback_and_min_soc_reset() ->
         client=fake,
     )
 
-    # 1. Enter EXPORT at 650 W -> writes 42021=650, 42000=0x55AA, 42010=2 in strict order
+    # 1. MOD-05 & MOD-06: Enter EXPORT at 650 W -> restores 44003=800, enables 42000=0x55AA first, writes 42021=650, 42011=12, 42010=2 LAST
     ok, did_write = await driver.apply_mode(
-        ModeCommand(mode=BatteryMode.EXPORT, discharge_power_w=650, reason="Peak export")
+        ModeCommand(mode=BatteryMode.EXPORT, discharge_power_w=650, target_soc_pct=12, reason="Peak export")
     )
     assert ok is True
     assert did_write is True
     assert fake.writes == [
-        (REG_FORCE_DISCHARGE_W, 650),
+        (REG_MAX_DISCHARGE_W, 800),
         (REG_RS485_CONTROL, RS485_ENABLE),
+        (REG_FORCE_DISCHARGE_W, 650),
+        (REG_TARGET_SOC, 12),
         (REG_FORCE_MODE, FORCE_MODE_DISCHARGE),
     ]
 
@@ -825,3 +863,49 @@ async def test_export_mode_modbus_write_sequence_readback_and_min_soc_reset() ->
     idx_42010 = next(i for i, (addr, val) in enumerate(fake.writes) if addr == REG_FORCE_MODE and val == FORCE_MODE_STOP)
     idx_42000 = next(i for i, (addr, val) in enumerate(fake.writes) if addr == REG_RS485_CONTROL and val == RS485_DISABLE)
     assert idx_42010 < idx_42000
+
+
+@pytest.mark.asyncio
+async def test_pr2_mod01_mod03_mod04_and_safety_hardening() -> None:
+    """PR 2: MOD-01 _apply_lock, MOD-03 breaker ignores 1% target_soc wiggle, MOD-04 Gen3 34002 x0.1%, M4 NaN SoC."""
+    # 1. MOD-04: Gen 3 register 34002 returns 0.1% precision (524 -> 52.4%)
+    fake_gen3 = _FakeModbusClient()
+    fake_gen3.regs[REG_BATT_SOC_GEN3] = 524
+    driver_gen3 = MarstekModbusDriver(
+        ModbusConfig(dry_run=False, soc_register_mode="gen3_34002", readback_delay_s=0.0, inter_request_delay_ms=0),
+        BatteryConfig(),
+        client=fake_gen3,
+    )
+    tel_gen3 = await driver_gen3.poll()
+    assert tel_gen3.soc_raw_pct == pytest.approx(52.4)
+
+    # 2. MOD-03: 1% target_soc_pct shift on same failing CHARGE mode MUST NOT reset drift circuit breaker!
+    fake_bad = _FakeModbusClient(ignore_writes_to={REG_FORCE_MODE})
+    driver_bad = MarstekModbusDriver(
+        ModbusConfig(dry_run=False, readback_delay_s=0.0, readback_retries=1, inter_request_delay_ms=0),
+        BatteryConfig(),
+        client=fake_bad,
+    )
+    for step in range(3):
+        ok, _ = await driver_bad.apply_mode(
+            ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=800, target_soc_pct=85),
+            now_mono=100.0 + step * 10.0,
+        )
+        assert ok is False
+    assert driver_bad.drift_circuit_open is True
+    fake_bad.writes.clear()
+    # Target shifts from 85% to 86% (same CHARGE mode) -> breaker MUST stay OPEN and write NOTHING!
+    ok_wiggle, wrote_wiggle = await driver_bad.apply_mode(
+        ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=800, target_soc_pct=86),
+        now_mono=200.0,
+    )
+    assert ok_wiggle is False and wrote_wiggle is False
+    assert fake_bad.writes == []
+    assert driver_bad.drift_circuit_open is True
+
+    # 3. M4: SocGlitchFilter rejects NaN/Inf cleanly
+    sf = SocGlitchFilter()
+    assert sf.filter(float("nan")) == 0.0
+    assert sf.filter(60.0) == 60.0
+    assert sf.filter(float("inf")) == 60.0
+    assert sf.consume_glitches_suppressed() == 2

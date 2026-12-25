@@ -9,6 +9,7 @@ Includes:
 from __future__ import annotations
 
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -52,12 +53,14 @@ class SocGlitchFilter:
         return count
 
     def filter(self, raw_soc: float) -> float:
-        # Out-of-range hardware value
-        if raw_soc < 0.0 or raw_soc > 100.0:
+        # Reject non-finite or out-of-range hardware values
+        if not math.isfinite(raw_soc) or raw_soc < 0.0 or raw_soc > 100.0:
             self._glitches_suppressed += 1
             if self.last_valid_soc is not None:
-                logger.warning("Ignoring out-of-range SoC=%.1f%%; holding %.1f%%", raw_soc, self.last_valid_soc)
+                logger.warning("Ignoring invalid/out-of-range SoC=%s; holding %.1f%%", raw_soc, self.last_valid_soc)
                 return self.last_valid_soc
+            if not math.isfinite(raw_soc):
+                return 0.0
             return max(0.0, min(100.0, raw_soc))
 
         if self.last_valid_soc is None:
@@ -188,7 +191,8 @@ class BalanceMonitor:
         if soc_pct >= 98.0:
             self._low_soc_reset_streak = 0
             if self._last_high_soc_obs_mono is not None:
-                dt_s = max(0.0, ts_mono - self._last_high_soc_obs_mono)
+                # Clamp per-poll delta to 120s so a network outage cannot artificially finish the balance timeout
+                dt_s = min(120.0, max(0.0, ts_mono - self._last_high_soc_obs_mono))
                 self._high_soc_elapsed_s += dt_s
             self._last_high_soc_obs_mono = ts_mono
             if self._high_soc_elapsed_s >= self.cfg.balance_timeout_minutes * 60.0:
@@ -223,7 +227,7 @@ class BalanceMonitor:
                     )
                     self.reset()
                     return True
-            elif abs(ac_power_w) > 80:
+            elif abs(ac_power_w) > (self.cfg.balance_taper_w + 20):
                 self._taper_high_power_streak += 1
                 if self._taper_high_power_streak >= 2:
                     self._taper_since_mono = None

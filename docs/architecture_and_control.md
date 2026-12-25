@@ -27,24 +27,22 @@ flowchart LR
         A_Price["Price & Tariff Adapter"]
         A_Solar["Solar Adapter"]
         A_Meter["Meter Adapter"]
-        A_Hub["Smart-Home Adapter (optional)"]
 
         Core <--> A_Batt
         Core <-- A_Price
         Core <-- A_Solar
         Core <-- A_Meter
-        Core <--> A_Hub
     end
 
     A_Batt <-->|"15m modes + 30s telemetry"| BattHW
     A_Meter <--|"30s net power + kWh"| MeterHW
     A_Price <--|"15m day-ahead prices"| Market["Wholesale / Utility Feed"]
     A_Solar <--|"15m irradiance"| Weather["Solar Forecast API"]
-    A_Hub <-->|"Status, alerts, optional PV/EV"| Hub["Smart-Home Hub / Standalone"]
+    Core <-->|"REST API (/api/*) + /live & /schedule"| Clients["Browser / Homey App / Home Assistant"]
 ```
 
-- **Vendor-neutral core (`src/venuspilot/core/`):** Contains the LP optimizer, self-calibration, shared battery safety guards (BMS glitch filter + LFP cell balancing), SQLite storage, bounded logging, and local HTTP API / `/schedule` dashboard. It has **zero** vendor-specific logic.
-- **Swappable adapters (`src/venuspilot/adapters/`):** Batteries, price feeds, solar providers, smart-meter readers, and smart-home hubs each live in their own folder with a clear protocol contract, starter template, and automated contract test suite.
+- **Vendor-neutral core (`src/venuspilot/core/`):** Contains the LP optimizer, self-calibration, shared battery safety guards (BMS glitch filter + LFP cell balancing), SQLite storage, bounded non-blocking logging, and the local REST API + `/live` & `/schedule` dashboards. It has **zero** vendor-specific or smart-home hub logic.
+- **Swappable adapters (`src/venuspilot/adapters/`):** Batteries, price feeds, solar providers, and smart-meter readers each live in their own folder with a clear protocol contract, starter template, and automated contract test suite.
 - **Optional 1-second sidecars (`deploy/realtime_meter/`):** Managed via Docker Compose profiles (`astrameter`, `uni-meter`, or none when using a physical CT clamp or built-in P1 battery).
 
 ---
@@ -141,7 +139,7 @@ Because VenusPilot runs unattended 24/7 against physical batteries, safety is bu
 - **Write-on-change, read-back & drift circuit breaker:** Drivers only write when a setting actually changes, verify writes via read-back, detect unexpected external changes, and pause recovery writes (circuit breaker + alert) if repeated attempts fail — protecting inverter flash/EEPROM endurance.
 - **BMS glitch filtering:** Single-poll `0%` SoC drops or implausible power/voltage spikes are filtered out until confirmed by consecutive consistent readings.
 - **Peak-aware LFP cell balancing (7–14 days):** Soft-triggers a 100% top-balance from day 7 (preferring cheap/sunny slots) and hard-triggers from day 14 while **pausing in `HOLD` during price peaks** so balancing never buys peak-priced power.
-- **EV charging protection:** `POST /api/ev` blocks discharging immediately (`< 1 s`), uses a configurable release debounce (`45 s`) to avoid flapping, supports optional smart-home EV polling as a backup, and enforces a 12-hour safety timeout persisted across restarts.
+- **EV charging protection:** `POST /api/ev` blocks discharging immediately (`< 1 s`), uses a configurable release debounce (`45 s`) to avoid flapping, enforces fail-closed override interlocks (`HTTP 409` on `DISCHARGE`/`EXPORT` during active EV charging unless `force=true`), and enforces a 12-hour safety timeout persisted across restarts.
 - **Resilience & bounded storage:** Price and solar forecasts are cached in SQLite WAL so restarts during external API outages keep planning smoothly. Automated daily SQLite backups run at `03:20` (7-day retention), operational logs are bounded both in RAM and on disk (`event_log`) with automatic secret masking, and `/health` + an internal watchdog ensure clean recovery if a background loop ever stalls.
 
 ### Failure Behavior Summary
@@ -152,7 +150,7 @@ Because VenusPilot runs unattended 24/7 against physical batteries, safety is bu
 | **Battery unreachable / write fails** | Connection closes cleanly; circuit breaker prevents endless write loops. | Sends deduplicated operational alert; retries automatically on schedule or new mode. |
 | **Smart-meter feed drops (`stale`)** | Standalone P1-Bridge fails closed (`HTTP 503` or `0 W`) so virtual meters do not use frozen readings. | Alert sent after 60 s; auto-reconnects with exponential backoff. |
 | **Price or weather API outage** | Continues planning from cached SQLite forecasts; if cache empties completely (> 36 h), falls back safely to `DISCHARGE`. | Retries automatically every hour; alerts once if fallback engages. |
-| **Smart-home hub reboots** | Core controller and 1-second loop keep running independently on the Docker host. | Reconnects on next push cycle; EV safety timeout guarantees `EV_PAUSE` never gets stuck. |
+| **External hub reboots** | Core controller and 1-second loop keep running independently on the Docker host. | External apps reconnect via `GET /api/status` & `alarms`; 12h EV timeout guarantees `EV_PAUSE` never gets stuck. |
 
 ---
 

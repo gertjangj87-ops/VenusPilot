@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 import hmac
 import logging
 import math
@@ -31,7 +32,7 @@ _API_DESCRIPTION = (
     "EPEX SPOT NL, and DSMR P1 smart meters; costs and optimization behavior may differ in other countries).\n\n"
     "### Security & Local Operation\n"
     "- All services run strictly on your local network (LAN / Tailscale).\n"
-    "- Protected endpoints (`POST /api/ev`, `POST /api/override`, `GET /api/logs`) authenticate "
+    "- Protected endpoints (`POST /api/ev`, `POST /api/pv`, `POST /api/override`, `GET /api/logs`) authenticate "
     "exclusively via the **`X-API-Key`** HTTP header using `WEBHOOK_SECRET` (query parameters are rejected).\n"
     "- In live mode (`DRY_RUN=false`), protected endpoints fail closed with HTTP `503` if `WEBHOOK_SECRET` is empty."
 )
@@ -43,7 +44,7 @@ _OPENAPI_TAGS = [
     },
     {
         "name": "Control",
-        "description": "EV charging session webhooks and temporary manual battery mode overrides (`X-API-Key` required).",
+        "description": "EV charging session webhooks, solar PV telemetry pushes, and temporary manual battery mode overrides (`X-API-Key` required).",
     },
     {
         "name": "Logs",
@@ -51,7 +52,7 @@ _OPENAPI_TAGS = [
     },
     {
         "name": "Dashboard",
-        "description": "Self-contained HTML/SVG schedule widget designed for Homey Dashboard iframes.",
+        "description": "Self-contained HTML/SVG dashboards designed for browsers and smart-home iframes.",
     },
 ]
 
@@ -92,11 +93,56 @@ class EvWebhookPayload(BaseModel):
 class EvWebhookResponse(BaseModel):
     ev_charging: bool = Field(..., description="Whether EV_PAUSE is currently active.")
     debounce_pending: bool = Field(..., description="True while the 45-second EV stop release debounce is counting down.")
-    active_mode: str = Field(..., description="Current effective battery mode (`CHARGE`, `HOLD`, `DISCHARGE`, `EV_PAUSE`).")
+    active_mode: str = Field(..., description="Current effective battery mode (`CHARGE`, `HOLD`, `DISCHARGE`, `EXPORT`, `EV_PAUSE`).")
     release_in_s: int | None = Field(
         default=None,
         description="Remaining debounce delay in seconds before EV_PAUSE releases (only when `debounce_pending=true`).",
     )
+
+
+class PvSlotPayload(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    start_utc: datetime = Field(..., description="15-minute slot start timestamp (ISO-8601 UTC or timezone-aware).")
+    avg_w: float = Field(..., ge=0.0, le=100000.0, allow_inf_nan=False, description="Average solar power for the 15-minute slot (W).")
+
+
+class PvPushPayload(BaseModel):
+    model_config = ConfigDict(
+        allow_inf_nan=False,
+        json_schema_extra={
+            "examples": [
+                {"power_w": 1450.0},
+                {"slots": [{"start_utc": "2027-06-15T10:00:00Z", "avg_w": 1200.0}]},
+            ]
+        },
+    )
+
+    power_w: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=100000.0,
+        allow_inf_nan=False,
+        description="Current live solar generation power in Watts (fresh for 120s).",
+        examples=[1450.0],
+    )
+    slots: list[PvSlotPayload] | None = Field(
+        default=None,
+        max_length=1000,
+        description="Optional list of 15-minute historical PV power slots to backfill into SQLite without overwriting live data.",
+    )
+
+    @model_validator(mode="after")
+    def _require_power_or_slots(self) -> PvPushPayload:
+        if self.power_w is None and not self.slots:
+            raise ValueError("Provide at least one of `power_w` or non-empty `slots`")
+        return self
+
+
+class PvPushResponse(BaseModel):
+    latest_pv_w: float | None = Field(..., description="Latest live PV power cached in RAM (W).")
+    updated_at: str | None = Field(..., description="ISO-8601 UTC timestamp of latest live PV push.")
+    slots_filled: int = Field(..., ge=0, description="Number of 15-minute historical PV rows inserted or filled.")
 
 
 class OverridePayload(BaseModel):
@@ -200,26 +246,64 @@ class HealthResponse(BaseModel):
 
 
 class BatteryStatusModel(BaseModel):
+    configured: bool | None = Field(default=None, description="True when a battery driver host/simulator is configured.")
     soc_pct: float | None = Field(default=None, description="Glitch-filtered battery State of Charge (%).")
-    soc_raw_pct: float | None = Field(default=None, description="Raw Modbus register `32104` SoC (%).")
+    soc_raw_pct: float | None = Field(default=None, description="Raw battery SoC (%).")
     ac_power_w: int | None = Field(default=None, description="Inverter AC power in Watts (+ charging / - discharging).")
     voltage_v: float | None = Field(default=None, description="Battery DC voltage (V).")
     total_charge_kwh: float | None = Field(default=None, description="Cumulative charged energy counter (kWh).")
     total_discharge_kwh: float | None = Field(default=None, description="Cumulative discharged energy counter (kWh).")
-    last_poll_utc: str | None = Field(default=None, description="ISO-8601 UTC timestamp of last Modbus reading.")
-    modbus_uptime_pct: float | None = Field(default=None, description="Modbus poll uptime percentage since last daily reset.")
-    circuit_breaker_open: bool | None = Field(default=None, description="True if Modbus drift circuit breaker is OPEN.")
+    last_poll_utc: str | None = Field(default=None, description="ISO-8601 UTC timestamp of last battery reading.")
+    age_s: float | None = Field(default=None, description="Seconds since last battery poll.")
+    modbus_uptime_pct: float | None = Field(default=None, description="Battery poll uptime percentage since last daily reset.")
+    circuit_breaker_open: bool | None = Field(default=None, description="True if battery drift circuit breaker is OPEN.")
 
 
 class CalibrationStatusModel(BaseModel):
-    base_load_w: float = Field(..., description="Night-block household base load (W); mirrored to Homey AVD.")
+    model_config = ConfigDict(extra="allow")
+
+    base_load_w: float = Field(..., description="Night-block household base load (W).")
     load_profile_w: dict[str, float] = Field(..., description="Calibrated 5-block daily household load profile (W, recency-weighted P25/P50/P75 trimean).")
     load_profile_quantiles: dict[str, dict[str, float]] = Field(default_factory=dict, description="Recency-weighted P25/P50/P75 load quantiles per daily block (W).")
+    block_defaults_w: dict[str, float] = Field(default_factory=dict, description="Configured default Watt values per daily block.")
+    block_bounds_w: dict[str, list[float]] = Field(default_factory=dict, description="Configured [min_w, max_w] clamp bounds per daily block.")
+    block_hours: dict[str, list[int]] = Field(default_factory=dict, description="Configured [start_hour, end_hour] local hours per daily block.")
+    calibrated_blocks: list[str] = Field(default_factory=list, description="Block names that have completed calibration from live telemetry.")
+    accuracy: dict[str, Any] = Field(default_factory=dict, description="24h and 7d predicted-vs-actual household load accuracy summary.")
     pv_factor: float = Field(..., description="Physical solar yield calibration factor vs. Open-Meteo GTI.")
     measured_rte: float | None = Field(default=None, description="Measured round-trip efficiency fraction (0.74–0.86).")
     measured_rte_pct: float = Field(..., description="Measured round-trip efficiency percentage (74.0–86.0).")
     last_full_balance_at: str | None = Field(default=None, description="ISO-8601 UTC timestamp of last 100% LFP cell balance.")
     days_since_balance: float | None = Field(default=None, description="Elapsed days since last completed 100% balance.")
+
+
+class LiveResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    timestamp_utc: str = Field(..., description="ISO-8601 UTC timestamp of this live snapshot.")
+    timezone: str = Field(..., description="Configured IANA local timezone.")
+    dry_run: bool = Field(..., description="True when running in Shadow Mode.")
+    active_mode: str = Field(..., description="Current effective battery mode.")
+    ev_charging: bool = Field(..., description="True while EV_PAUSE is active.")
+    ev_power_w: float = Field(..., description="Last reported EV charging power (W).")
+    override_active: bool = Field(..., description="True while a non-expired manual override is active.")
+    override: OverrideSummary | None = Field(..., description="Active manual override details, or null.")
+    circuit_breaker_open: bool = Field(..., description="True when battery drift circuit breaker is OPEN.")
+    alarms: AlarmsStatusModel = Field(..., description="Structured operational alarm flags.")
+    p1: dict[str, Any] | None = Field(..., description="Fresh 1-second smart-meter snapshot (or cached fallback).")
+    latest_pv_w: float | None = Field(default=None, description="Latest live solar power pushed via POST /api/pv (W), or null if stale/absent.")
+    home_net_load_w: float | None = Field(default=None, description="Derived net home load (W).")
+    home_load_includes_pv: bool = Field(..., description="True when `latest_pv_w` is included in `home_net_load_w`.")
+    battery: BatteryStatusModel = Field(..., description="RAM-cached battery telemetry (zero extra Modbus polls).")
+
+
+class AlarmsStatusModel(BaseModel):
+    any_active: bool = Field(..., description="True if any operational alarm is currently active.")
+    battery_unreachable: bool = Field(..., description="True when the battery driver has been unreachable past its outage threshold.")
+    circuit_breaker_open: bool = Field(..., description="True when the battery drift circuit breaker is OPEN (60m EEPROM pause).")
+    meter_stale: bool = Field(..., description="True when smart-meter telemetry has been stale past the alert threshold.")
+    epex_fallback: bool = Field(..., description="True when the price cache is exhausted and the planner is in safe fallback mode.")
+    planner_error: bool = Field(..., description="True when the last LP optimization raised an error and fell back safely.")
 
 
 class StatusResponse(BaseModel):
@@ -233,6 +317,7 @@ class StatusResponse(BaseModel):
     override: OverrideSummary | None = Field(..., description="Active manual override details, or null.")
     circuit_breaker_open: bool = Field(..., description="True when Modbus drift circuit breaker is OPEN.")
     days_since_balance: float | None = Field(..., description="Days since last 100% LFP cell balance.")
+    alarms: AlarmsStatusModel = Field(..., description="Structured operational alarm flags for external monitoring and smart-home hubs.")
     battery: BatteryStatusModel = Field(..., description="Latest Marstek Venus E 3.0 Modbus telemetry.")
     p1: dict[str, Any] | None = Field(..., description="Latest P1-Bridge smart-meter snapshot.")
     calibration: CalibrationStatusModel = Field(..., description="Active self-calibration snapshot.")
@@ -370,6 +455,7 @@ def create_app(
         lifespan=lifespan,
     )
     schedule_html = (_STATIC_DIR / "schedule.html").read_text(encoding="utf-8")
+    live_html = (_STATIC_DIR / "live.html").read_text(encoding="utf-8")
 
     @app.exception_handler(RequestValidationError)
     async def _validation_exception_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -414,6 +500,20 @@ def create_app(
     async def health() -> JSONResponse:
         healthy, payload = engine.health_check()
         return JSONResponse(status_code=200 if healthy else 503, content=payload)
+
+    @app.get(
+        "/api/live",
+        tags=["Monitoring"],
+        summary="Real-time 1-second grid meter, derived home load, and cached battery snapshot",
+        description=(
+            "Fast LAN polling endpoint backing the `/live` dashboard. Reads fresh 1-second P1 meter data "
+            "(1.0 s timeout with silent cache fallback) and combines it with RAM-cached battery telemetry "
+            "without performing any extra Modbus TCP polls."
+        ),
+        response_model=LiveResponse,
+    )
+    async def api_live() -> dict[str, Any]:
+        return await engine.live_dict()
 
     @app.get(
         "/api/status",
@@ -506,6 +606,7 @@ def create_app(
             )
 
         if source in ("all", "db"):
+            await asyncio.to_thread(engine.log_handler.flush, 0.5)
             db_items = await asyncio.to_thread(
                 engine.storage.get_event_logs,
                 min_level=level,
@@ -532,7 +633,7 @@ def create_app(
         tags=["Control"],
         summary="Notify EV charging start or stop",
         description=(
-            "Called by Homey when the EV charger starts or stops. `charging: true` immediately (< 1 s) "
+            "Called by an external hub or script when the EV charger starts or stops. `charging: true` immediately (< 1 s) "
             "switches to `EV_PAUSE`; `charging: false` schedules a persisted release debounce (default 45 s)."
         ),
         response_model=EvWebhookResponse,
@@ -547,6 +648,42 @@ def create_app(
         return await engine.handle_ev_event(
             charging=payload.charging,
             power_w=payload.power_w,
+        )
+
+    @app.post(
+        "/api/pv",
+        tags=["Control"],
+        summary="Push live solar generation power or backfill 15m PV history",
+        description=(
+            "Optional solar telemetry input for `pv_factor` and daytime load-profile calibration without "
+            "built-in smart-home integrations. Accepts live `power_w` (fresh for 120 s) and/or 15-minute "
+            "`slots` to backfill into SQLite without overwriting existing live data."
+        ),
+        response_model=PvPushResponse,
+        dependencies=[Depends(verify_secret)],
+        responses={
+            401: {"description": "Missing or invalid X-API-Key header", "model": ErrorDetailResponse},
+            422: {"description": "Invalid payload (e.g. negative or NaN power_w)", "model": ErrorDetailResponse},
+            503: {"description": "WEBHOOK_SECRET is empty in live mode (fail-closed)", "model": ErrorDetailResponse},
+        },
+    )
+    async def api_pv(payload: PvPushPayload) -> dict[str, Any]:
+        parsed_slots: list[tuple[datetime, float]] | None = None
+        if payload.slots:
+            parsed_slots = [
+                (
+                    (
+                        s.start_utc.replace(tzinfo=timezone.utc)
+                        if s.start_utc.tzinfo is None
+                        else s.start_utc.astimezone(timezone.utc)
+                    ),
+                    float(s.avg_w),
+                )
+                for s in payload.slots
+            ]
+        return await engine.handle_pv_push(
+            power_w=payload.power_w,
+            slots=parsed_slots,
         )
 
     @app.post(
@@ -585,10 +722,20 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get(
+        "/live",
+        tags=["Dashboard"],
+        summary="Real-time energy flow, 10-minute rolling chart, and calibration dashboard",
+        description="Lightweight, zero-CDN HTML/SVG live dashboard page (polls `/api/live` every 1.5 s, auto-pauses in background tabs).",
+        response_class=HTMLResponse,
+    )
+    async def live_dashboard() -> HTMLResponse:
+        return HTMLResponse(content=live_html)
+
+    @app.get(
         "/schedule",
         tags=["Dashboard"],
         summary="Interactive 36-hour schedule HTML/SVG widget",
-        description="Lightweight, zero-CDN HTML/SVG dashboard page for Homey Dashboard iframes.",
+        description="Lightweight, zero-CDN HTML/SVG schedule dashboard page.",
         response_class=HTMLResponse,
     )
     async def schedule_widget() -> HTMLResponse:

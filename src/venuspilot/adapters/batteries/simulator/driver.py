@@ -31,8 +31,11 @@ class SimulatedBatteryDriver:
         balance_cfg: ModbusConfig | None = None,
     ) -> None:
         self.battery_cfg = battery_cfg
-        self.cfg = balance_cfg or ModbusConfig(dry_run=dry_run)
-        self.cfg.dry_run = dry_run
+        self.cfg = (
+            balance_cfg.model_copy(update={"dry_run": dry_run})
+            if balance_cfg is not None
+            else ModbusConfig(dry_run=dry_run)
+        )
         self.capabilities = BatteryCapabilities(
             supports_export=True,
             supports_target_soc_hardware=True,
@@ -53,6 +56,10 @@ class SimulatedBatteryDriver:
         self._last_poll_mono: float | None = None
         self.poll_attempts = 0
         self.poll_successes = 0
+
+    @property
+    def is_configured(self) -> bool:
+        return True
 
     @property
     def drift_circuit_open(self) -> bool:
@@ -76,11 +83,21 @@ class SimulatedBatteryDriver:
     def reset_drift_circuit_breaker(self) -> None:
         return None
 
-    def check_outage(self, *, now_mono: float | None = None) -> tuple[bool, float]:  # noqa: ARG002
-        return False, 0.0
+    def check_outage(self, *, now_mono: float | None = None) -> tuple[bool, bool]:  # noqa: ARG002
+        return False, False
 
-    async def poll(self, *, now_mono: float | None = None) -> BatteryTelemetry:
+    def reset_daily_uptime(self) -> None:
+        self.poll_attempts = 0
+        self.poll_successes = 0
+
+    async def poll(
+        self,
+        *,
+        now_utc: datetime | None = None,
+        now_mono: float | None = None,
+    ) -> BatteryTelemetry:
         self.poll_attempts += 1
+        ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         ts_mono = now_mono if now_mono is not None else time.monotonic()
         if self._last_poll_mono is not None and ts_mono > self._last_poll_mono:
             dt_h = min(0.25, (ts_mono - self._last_poll_mono) / 3600.0)
@@ -100,7 +117,7 @@ class SimulatedBatteryDriver:
         filtered_soc = self.soc_filter.filter(raw_soc)
         self.poll_successes += 1
         return BatteryTelemetry(
-            timestamp=datetime.now(timezone.utc),
+            timestamp=ts_now,
             battery_voltage_v=52.8,
             battery_current_a=round(self._ac_power_w / 52.8, 2),
             battery_power_dc_w=self._ac_power_w,

@@ -15,6 +15,7 @@ venv/
 .env
 config/config.yaml
 config/astrameter/config.ini
+config/uni-meter/uni-meter.conf
 
 # Runtime data
 data/

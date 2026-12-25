@@ -1,6 +1,6 @@
 # VenusPilot Adapters
 
-VenusPilot separates its **vendor-neutral core** (`src/venuspilot/core/`) from all hardware, market, weather, meter, and smart-home integrations in `src/venuspilot/adapters/`.
+VenusPilot separates its **vendor-neutral core** (`src/venuspilot/core/`) from all hardware, market, weather, and smart-meter integrations in `src/venuspilot/adapters/`. Smart-home hubs connect over the local REST API rather than via in-process adapters.
 
 You can add a new adapter in any category **without modifying core code**:
 
@@ -10,7 +10,6 @@ You can add a new adapter in any category **without modifying core code**:
 | [prices/](prices/README.md) | `PriceProvider` + `TariffModel` | `energyzero_nl` (+ `nl_dynamic_2027`, `fixed`, `passthrough`) | Supply 15-minute UTC buy/export electricity prices |
 | [solar/](solar/README.md) | `SolarProvider` | `open_meteo`, `none` | Supply 15-minute raw PV generation forecasts (W) |
 | [meters/](meters/README.md) | `MeterProvider` + `P1Source` | `p1_bridge_http`, `dsmr_bridge` (`homey_dongle_ws`) | Read net grid power (`+` import / `-` export) and energy counters |
-| [smarthome/](smarthome/README.md) | `SmartHomeAdapter` | `homey`, `none` | Push status, send operational alerts, and optionally poll history / PV / EV |
 
 For the external 1-second zero-export meter layer (AstraMeter, `uni-meter`, or physical CT clamp), see [deploy/realtime_meter/](../../../deploy/realtime_meter/README.md).
 

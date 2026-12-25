@@ -18,7 +18,7 @@ def run() -> None:
     settings = load_settings()
     log_handler = configure_logging(
         settings.log_level,
-        secrets=(settings.api.webhook_secret, settings.homey.api_key),
+        secrets=(settings.api.webhook_secret,),
     )
     try:
         engine = VenusPilotEngine(settings, log_handler=log_handler)
