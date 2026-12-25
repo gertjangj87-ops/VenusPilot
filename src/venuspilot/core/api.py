@@ -284,6 +284,7 @@ class LiveResponse(BaseModel):
     timestamp_utc: str = Field(..., description="ISO-8601 UTC timestamp of this live snapshot.")
     timezone: str = Field(..., description="Configured IANA local timezone.")
     dry_run: bool = Field(..., description="True when running in Shadow Mode.")
+    webhook_secret_configured: bool = Field(..., description="True when WEBHOOK_SECRET is set (required before DRY_RUN=false).")
     active_mode: str = Field(..., description="Current effective battery mode.")
     ev_charging: bool = Field(..., description="True while EV_PAUSE is active.")
     ev_power_w: float = Field(..., description="Last reported EV charging power (W).")
@@ -312,6 +313,7 @@ class StatusResponse(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     dry_run: bool = Field(..., description="True when running in Shadow Mode (zero Modbus writes).")
+    webhook_secret_configured: bool = Field(..., description="True when WEBHOOK_SECRET is set (required before DRY_RUN=false).")
     active_mode: str = Field(..., description="Current effective battery mode.")
     ev_charging: bool = Field(..., description="True while EV charging / EV_PAUSE is active.")
     ev_power_w: float = Field(..., description="Last reported EV charging power (W).")
@@ -361,6 +363,7 @@ class ScheduleResponse(BaseModel):
     balancing_active: bool | None = Field(default=None, description="True when 7–14 day 100% LFP balancing is active.")
     slots: list[PlannedSlotModel] = Field(default_factory=list, description="Chronological list of planned 15-minute slots.")
     dry_run: bool = Field(..., description="True when running in Shadow Mode.")
+    webhook_secret_configured: bool = Field(..., description="True when WEBHOOK_SECRET is set (required before DRY_RUN=false).")
     active_mode: str = Field(..., description="Current effective battery mode.")
     timezone: str = Field(..., description="Configured local timezone.")
     ev_charging: bool = Field(..., description="True while EV charging is active.")

@@ -62,16 +62,15 @@ class _FakeModbusClient:
         self.ignore_writes_to: set[int] = set(ignore_writes_to or ())
         self.fail_next_write = fail_next_write
         self.close_calls = 0
+        self.reads: list[tuple[int, int]] = []
         self.writes: list[tuple[int, int]] = []
         self.regs: dict[int, int] = {
-            REG_BATT_VOLTAGE: 5120,      # 51.20 V
-            REG_BATT_CURRENT: 0,
-            REG_BATT_POWER_DC: 0,
-            REG_BATT_POWER_DC + 1: 0,
-            REG_BATT_SOC: 50,
-            REG_AC_VOLTAGE: 2305,        # 230.5 V
-            REG_AC_POWER: 0,
-            REG_AC_POWER + 1: 0,
+            REG_BATT_POWER_DC: 0,        # 30001: int16 * 1 W
+            REG_AC_POWER: 0,             # 30006: int16 * 1 W
+            REG_BATT_VOLTAGE: 5120,      # 30100: uint16 * 0.01 V -> 51.20 V
+            REG_BATT_CURRENT: 0,         # 30101: int16 * 0.1 A
+            REG_BATT_SOC: 50,            # 32104: legacy uint16 * 1 %
+            REG_AC_VOLTAGE: 2305,        # 32200: uint16 * 0.1 V -> 230.5 V
             REG_TOTAL_CHARGE_KWH: 0,
             REG_TOTAL_CHARGE_KWH + 1: 12345,     # 123.45 kWh
             REG_TOTAL_DISCHARGE_KWH: 0,
@@ -97,6 +96,7 @@ class _FakeModbusClient:
 
     async def read_holding_registers(self, address: int, count: int = 1, device_id: int = 1) -> _FakeResp:
         _ = device_id
+        self.reads.append((address, count))
         out = []
         for i in range(count):
             addr = address + i
@@ -167,8 +167,9 @@ async def test_charge_write_order_includes_42011_and_write_on_change() -> None:
     ok, did_write = await driver.apply_mode(cmd)
     assert ok is True
     assert did_write is True
-    # MOD-05: 780 rounds to 800 W (50 W step); 42000=0x55AA FIRST, then 42020 & 42011, then 42010=1 LAST
+    # MOD-05: 780 rounds to 800 W (50 W step); 44002 cap ensured, 42000=0x55AA FIRST, then 42020 & 42011, then 42010=1 LAST
     assert fake.writes == [
+        (REG_MAX_CHARGE_W, 800),
         (REG_RS485_CONTROL, RS485_ENABLE),
         (REG_FORCE_CHARGE_W, 800),
         (REG_TARGET_SOC, 82),
@@ -834,6 +835,7 @@ async def test_export_mode_modbus_write_sequence_readback_and_min_soc_reset() ->
     )
 
     # 1. MOD-05 & MOD-06: Enter EXPORT at 650 W -> restores 44003=800, enables 42000=0x55AA first, writes 42021=650, 42011=12, 42010=2 LAST
+    fake.regs[REG_BATT_SOC] = 22
     ok, did_write = await driver.apply_mode(
         ModeCommand(mode=BatteryMode.EXPORT, discharge_power_w=650, target_soc_pct=12, reason="Peak export")
     )
@@ -909,3 +911,62 @@ async def test_pr2_mod01_mod03_mod04_and_safety_hardening() -> None:
     assert sf.filter(60.0) == 60.0
     assert sf.filter(float("inf")) == 60.0
     assert sf.consume_glitches_suppressed() == 2
+
+
+@pytest.mark.asyncio
+async def test_gen3_register_map_reads_scaling_and_readback_glitch_filter() -> None:
+    """Verify Marstek Venus E 3.0 Gen 3 telemetry registers, int16/0.1A/0.1% scaling, no gap reads, and read-back SoC filter."""
+    fake = _FakeModbusClient()
+    fake.regs[REG_BATT_POWER_DC] = (-750) & 0xFFFF   # 30001: -750 W (int16)
+    fake.regs[REG_AC_POWER] = 800                    # 30006: +800 W (evcc convention: + discharge)
+    fake.regs[REG_BATT_VOLTAGE] = 5285               # 30100: 52.85 V (uint16 * 0.01 V)
+    fake.regs[REG_BATT_CURRENT] = (-145) & 0xFFFF    # 30101: -14.5 A (int16 * 0.1 A)
+    fake.regs[REG_AC_VOLTAGE] = 2314                 # 32200: 231.4 V (uint16 * 0.1 V)
+    fake.regs[REG_BATT_SOC_GEN3] = 543               # 34002: 54.3 % (uint16 * 0.1 %)
+    fake.regs[REG_INVERTER_STATE] = 3                # 35100: discharge
+
+    driver = MarstekModbusDriver(
+        ModbusConfig(
+            dry_run=False,
+            soc_register_mode="gen3_34002",
+            ac_power_invert_sign=True,
+            readback_delay_s=0.0,
+            inter_request_delay_ms=0,
+        ),
+        BatteryConfig(),
+        client=fake,
+    )
+    tel = await driver.poll(now_mono=10.0)
+
+    # Verify exact Gen 3 addresses and scaling
+    assert REG_BATT_POWER_DC == 30001
+    assert REG_AC_POWER == 30006
+    assert REG_BATT_VOLTAGE == 30100
+    assert REG_BATT_CURRENT == 30101
+    assert REG_BATT_SOC_GEN3 == 34002
+    assert tel.battery_power_dc_w == -750
+    assert tel.ac_power_w == -800  # inverted from +800 W to VenusPilot convention (- = discharge)
+    assert tel.battery_voltage_v == pytest.approx(52.85)
+    assert tel.battery_current_a == pytest.approx(-14.5)
+    assert tel.ac_voltage_v == pytest.approx(231.4)
+    assert tel.soc_raw_pct == pytest.approx(54.3)
+    assert tel.inverter_state == 3
+
+    # Verify strictly split Gen 3 reads with zero legacy gap reads (no 32100..32104 or 32201..32203)
+    read_addrs = {addr for addr, _cnt in fake.reads}
+    assert {30001, 30006, 30100, 32200, 33000, 34002, 35100}.issubset(read_addrs)
+    assert 32100 not in read_addrs
+    assert 32202 not in read_addrs
+    assert (30100, 2) in fake.reads
+    assert (32200, 1) in fake.reads
+
+    # Verify read-back passes SoC through soc_filter (one-off BMS 0% glitch does NOT falsely accept EXPORT cutoff!)
+    fake.regs[REG_BATT_SOC_GEN3] = 0
+    fake.ignore_writes_to.add(REG_FORCE_MODE)  # 42010 stays 0
+    driver.cfg = driver.cfg.model_copy(update={"readback_retries": 1})
+    ok, _ = await driver.apply_mode(
+        ModeCommand(mode=BatteryMode.EXPORT, discharge_power_w=800, target_soc_pct=12),
+        now_mono=20.0,
+    )
+    assert ok is False
+    assert driver.soc_filter.last_valid_soc == pytest.approx(54.3)

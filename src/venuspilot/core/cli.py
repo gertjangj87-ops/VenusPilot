@@ -20,6 +20,9 @@ from venuspilot.modbus import (
     FORCE_MODE_STOP,
     REG_BATT_SOC,
     REG_BATT_SOC_GEN3,
+    REG_BATT_VOLTAGE_LEGACY,
+    REG_BMS_VERSION,
+    REG_EMS_VERSION,
     REG_FORCE_CHARGE_W,
     REG_FORCE_MODE,
     REG_MAX_DISCHARGE_W,
@@ -27,6 +30,7 @@ from venuspilot.modbus import (
     REG_TARGET_SOC,
     REG_TOTAL_CHARGE_KWH,
     REG_USER_WORK_MODE,
+    REG_VMS_VERSION,
     RS485_DISABLE,
     RS485_ENABLE,
     WORK_MODE_SELF_CONSUMPTION,
@@ -59,23 +63,55 @@ async def _cmd_probe_modbus(
             raw_energy = await driver._read_regs(REG_TOTAL_CHARGE_KWH, 4)
             soc_32104_raw: int | None = None
             soc_34002_raw: int | None = None
-            try:
-                soc_32104_raw = (await driver._read_regs(REG_BATT_SOC, 1))[0]
-            except Exception as exc:
-                print(f"  [WARN] Could not read legacy SoC reg 32104: {exc}")
-            try:
-                soc_34002_raw = (await driver._read_regs(REG_BATT_SOC_GEN3, 1))[0]
-            except Exception as exc:
-                print(f"  [WARN] Could not read Gen 3 SoC reg 34002: {exc}")
+            batt_v_32100_raw: int | None = None
+            fw_ems: int | None = None
+            fw_vms: int | None = None
+            fw_bms: int | None = None
+            for label, addr, target in (
+                ("legacy SoC reg 32104", REG_BATT_SOC, "soc_32104"),
+                ("Gen 3 SoC reg 34002", REG_BATT_SOC_GEN3, "soc_34002"),
+                ("legacy voltage reg 32100", REG_BATT_VOLTAGE_LEGACY, "v_32100"),
+                ("EMS firmware reg 30200", REG_EMS_VERSION, "ems"),
+                ("VMS firmware reg 30202", REG_VMS_VERSION, "vms"),
+                ("BMS firmware reg 30204", REG_BMS_VERSION, "bms"),
+            ):
+                try:
+                    val = (await driver._read_regs(addr, 1))[0]
+                    if target == "soc_32104":
+                        soc_32104_raw = val
+                    elif target == "soc_34002":
+                        soc_34002_raw = val
+                    elif target == "v_32100":
+                        batt_v_32100_raw = val
+                    elif target == "ems":
+                        fw_ems = val
+                    elif target == "vms":
+                        fw_vms = val
+                    elif target == "bms":
+                        fw_bms = val
+                except Exception as exc:
+                    print(f"  [WARN] Could not read {label}: {exc}")
         raw_chg_u32 = _to_uint32(raw_energy[0], raw_energy[1])
         raw_dis_u32 = _to_uint32(raw_energy[2], raw_energy[3])
+        ems_str = (
+            f"{fw_ems * 0.1:.1f} (raw={fw_ems})"
+            if (fw_ems is not None and fw_ems >= 1000)
+            else (str(fw_ems) if fw_ems is not None else "(unreadable)")
+        )
 
-        print("\n=== Live Modbus Registers (read-only) ===")
+        print("\n=== Live Modbus Registers (Marstek Venus E 3.0 / Gen 3, read-only) ===")
         print("  Decode order          : byteorder=big, wordorder=big (MSW-first, standard Modbus)")
+        print(f"  30200/02/04 Firmware  : EMS={ems_str}, VMS={fw_vms}, BMS={fw_bms}")
         print(f"  Active SoC mode       : {settings.modbus.soc_register_mode} -> {tel.soc_raw_pct:.1f} %")
-        print(f"  32100 Battery Voltage : {tel.battery_voltage_v:.2f} V")
-        print(f"  32101 Battery Current : {tel.battery_current_a:+.2f} A")
-        print(f"  32102-32103 DC Power  : {tel.battery_power_dc_w:+d} W")
+        print(f"  30001 DC Power        : {tel.battery_power_dc_w:+d} W (int16)")
+        print(
+            f"  30006 AC Power        : {tel.ac_power_w:+d} W (int16; expected: + charging, - discharging; "
+            "set ac_power_invert_sign=true if 30006 reports + discharging / - charging)"
+        )
+        print(f"  30100 Battery Voltage : {tel.battery_voltage_v:.2f} V (x0.01 V)")
+        if batt_v_32100_raw is not None:
+            print(f"  32100 Legacy Voltage  : {batt_v_32100_raw * 0.01:.2f} V (raw={batt_v_32100_raw}; compare on V148)")
+        print(f"  30101 Battery Current : {tel.battery_current_a:+.1f} A (int16 x0.1 A)")
         print(
             f"  32104 SoC (legacy x1%): {soc_32104_raw} %"
             if soc_32104_raw is not None
@@ -86,11 +122,7 @@ async def _cmd_probe_modbus(
             if soc_34002_raw is not None
             else "  34002 SoC (Gen3 x0.1%): (unreadable)"
         )
-        print(f"  32200 AC Voltage      : {tel.ac_voltage_v:.1f} V")
-        print(
-            f"  32202-32203 AC Power  : {tel.ac_power_w:+d} W  "
-            "(expected: + charging, - discharging; set ac_power_invert_sign if reversed)"
-        )
+        print(f"  32200 AC Voltage      : {tel.ac_voltage_v:.1f} V (x0.1 V)")
         print(
             f"  33000-33001 Total chg : raw_u32={raw_chg_u32} (words=[{raw_energy[0]}, {raw_energy[1]}]) "
             f"| x0.01 = {raw_chg_u32 * 0.01:.2f} kWh | x0.1 = {raw_chg_u32 * 0.1:.1f} kWh"
@@ -99,7 +131,7 @@ async def _cmd_probe_modbus(
             f"  33002-33003 Total dis : raw_u32={raw_dis_u32} (words=[{raw_energy[2]}, {raw_energy[3]}]) "
             f"| x0.01 = {raw_dis_u32 * 0.01:.2f} kWh | x0.1 = {raw_dis_u32 * 0.1:.1f} kWh"
         )
-        print("  (Tip: compare 33000-33003 increments during short charge/discharge against 32102 DC vs 32202 AC)")
+        print("  (Tip: compare 33000-33003 increments during short charge/discharge against 30001 DC vs 30006 AC)")
         print(f"  35100 Inverter State  : {tel.inverter_state}")
         print(f"  42000 RS485 Control   : {tel.rs485_control_reg} ({tel.rs485_control_reg:#06x})")
         print(f"  42010 Force Mode      : {tel.force_mode_reg}")

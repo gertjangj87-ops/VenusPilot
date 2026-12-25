@@ -628,6 +628,16 @@ class VenusPilotEngine:
             return
         raw = self.storage.get_state_text("simulator_state_json")
         if not raw:
+            # Brand-new simulator run: seed `last_full_balance_at` once so a fresh virtual battery
+            # starts with `balancing_active=False` (days_since_balance=0.0) instead of force-charging
+            # to 100% on day 0. After 7 days of running, normal soft/hard balancing triggers as usual.
+            if self.storage.get_state_text("last_full_balance_at") is None:
+                now_utc = datetime.now(timezone.utc)
+                self.storage.set_state(
+                    "last_full_balance_at",
+                    value_text=now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    now_utc=now_utc,
+                )
             return
         try:
             parsed = json.loads(raw)
@@ -1856,6 +1866,28 @@ class VenusPilotEngine:
                     cached["stale"] = True
             return cached
 
+    def _battery_status_dict(self, *, now_utc: datetime | None = None) -> dict[str, Any]:
+        """Unified battery telemetry snapshot shared by `/api/live` and `/api/status`."""
+        ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        tel = self.latest_telemetry
+        batt_age_s: float | None = None
+        if tel is not None:
+            batt_age_s = round(max(0.0, (ts_now - tel.timestamp).total_seconds()), 1)
+        return {
+            "configured": self.battery.is_configured,
+            "simulated": bool(getattr(self.battery.capabilities, "is_simulated", False)),
+            "soc_pct": tel.soc_filtered_pct if tel else None,
+            "soc_raw_pct": tel.soc_raw_pct if tel else None,
+            "ac_power_w": tel.ac_power_w if tel else None,
+            "voltage_v": tel.battery_voltage_v if tel else None,
+            "total_charge_kwh": tel.total_charge_kwh if tel else None,
+            "total_discharge_kwh": tel.total_discharge_kwh if tel else None,
+            "last_poll_utc": tel.timestamp.isoformat() if tel else None,
+            "age_s": batt_age_s,
+            "modbus_uptime_pct": self.modbus.uptime_pct,
+            "circuit_breaker_open": self.modbus.drift_circuit_open,
+        }
+
     async def live_dict(self) -> dict[str, Any]:
         """Fast 1.5s live dashboard payload: fresh 1s meter + RAM-cached battery (ZERO extra Modbus polls!)."""
         now_utc = datetime.now(timezone.utc)
@@ -1864,10 +1896,6 @@ class VenusPilotEngine:
         tel = self.latest_telemetry
         active_ov = self._active_override(now_utc)
         pv_w = self._fresh_pv_w(now_mono=now_mono)
-
-        batt_age_s: float | None = None
-        if tel is not None:
-            batt_age_s = round(max(0.0, (now_utc - tel.timestamp).total_seconds()), 1)
 
         grid_w: float | None = (
             float(p1["power_w"])
@@ -1892,6 +1920,7 @@ class VenusPilotEngine:
             "timestamp_utc": now_utc.isoformat(),
             "timezone": self.settings.location.timezone,
             "dry_run": self.settings.modbus.dry_run,
+            "webhook_secret_configured": bool(self.settings.api.webhook_secret),
             "active_mode": self.active_mode.value,
             "ev_charging": self.ev_charging,
             "ev_power_w": self.ev_power_w,
@@ -1911,27 +1940,19 @@ class VenusPilotEngine:
             "latest_pv_w": pv_w,
             "home_net_load_w": home_net_load_w,
             "home_load_includes_pv": pv_w is not None,
-            "battery": {
-                "configured": self.battery.is_configured,
-                "simulated": is_sim,
-                "soc_pct": tel.soc_filtered_pct if tel else None,
-                "ac_power_w": tel.ac_power_w if tel else None,
-                "voltage_v": tel.battery_voltage_v if tel else None,
-                "last_poll_utc": tel.timestamp.isoformat() if tel else None,
-                "age_s": batt_age_s,
-                "circuit_breaker_open": self.modbus.drift_circuit_open,
-            },
+            "battery": self._battery_status_dict(now_utc=now_utc),
         }
 
     def status_dict(self) -> dict[str, Any]:
+        now_utc = datetime.now(timezone.utc)
         cal = self.storage.load_calibration(self.settings.calibration)
-        tel = self.latest_telemetry
         days_since_bal = self._days_since_balance(cal.last_full_balance_at)
-        active_ov = self._active_override()
+        active_ov = self._active_override(now_utc)
         cal_cfg = self.settings.calibration
         calibrated_blocks = sorted(self.storage.load_calibrated_block_names())
         return {
             "dry_run": self.settings.modbus.dry_run,
+            "webhook_secret_configured": bool(self.settings.api.webhook_secret),
             "active_mode": self.active_mode.value,
             "ev_charging": self.ev_charging,
             "ev_power_w": self.ev_power_w,
@@ -1947,19 +1968,7 @@ class VenusPilotEngine:
             "circuit_breaker_open": self.modbus.drift_circuit_open,
             "days_since_balance": days_since_bal,
             "alarms": self.alarms_dict(),
-            "battery": {
-                "configured": self.battery.is_configured,
-                "simulated": bool(getattr(self.battery.capabilities, "is_simulated", False)),
-                "soc_pct": tel.soc_filtered_pct if tel else None,
-                "soc_raw_pct": tel.soc_raw_pct if tel else None,
-                "ac_power_w": tel.ac_power_w if tel else None,
-                "voltage_v": tel.battery_voltage_v if tel else None,
-                "total_charge_kwh": tel.total_charge_kwh if tel else None,
-                "total_discharge_kwh": tel.total_discharge_kwh if tel else None,
-                "last_poll_utc": tel.timestamp.isoformat() if tel else None,
-                "modbus_uptime_pct": self.modbus.uptime_pct,
-                "circuit_breaker_open": self.modbus.drift_circuit_open,
-            },
+            "battery": self._battery_status_dict(now_utc=now_utc),
             "p1": self.latest_p1,
             "calibration": {
                 "base_load_w": cal.base_load_w,
@@ -2000,6 +2009,7 @@ class VenusPilotEngine:
         return {
             **plan_dict,
             "dry_run": self.settings.modbus.dry_run,
+            "webhook_secret_configured": bool(self.settings.api.webhook_secret),
             "active_mode": self.active_mode.value,
             "timezone": self.settings.location.timezone,
             "ev_charging": self.ev_charging,

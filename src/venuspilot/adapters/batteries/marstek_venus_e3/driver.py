@@ -30,17 +30,21 @@ from venuspilot.core.safety import BalanceMonitor, ModeCommand, SocGlitchFilter
 
 logger = logging.getLogger("venuspilot.modbus")
 
-# Marstek Venus E 3.0 Holding Register addresses
-REG_BATT_VOLTAGE = 32100        # uint16 * 0.01 V
-REG_BATT_CURRENT = 32101        # int16  * 0.01 A
-REG_BATT_POWER_DC = 32102       # int32  * 1 W (32102..32103)
-REG_BATT_SOC = 32104            # uint16 * 1 % (legacy / Gen 2)
+# Marstek Venus E 3.0 (Gen 3) Holding Register addresses
+REG_BATT_POWER_DC = 30001       # int16  * 1 W (1 reg; DC battery bus)
+REG_AC_POWER = 30006            # int16  * 1 W (1 reg; AC plug side; + = discharge, - = charge in evcc)
+REG_BATT_VOLTAGE = 30100        # uint16 * 0.01 V (Gen 3; verify vs 32100 on V148)
+REG_BATT_CURRENT = 30101        # int16  * 0.1 A (Gen 3: 0.1 A scale, NOT 0.01 A)
+REG_EMS_VERSION = 30200         # uint16 (diagnostic; >=1000 uses 0.1 scale)
+REG_VMS_VERSION = 30202         # uint16 (diagnostic)
+REG_BMS_VERSION = 30204         # uint16 (diagnostic)
+REG_BATT_VOLTAGE_LEGACY = 32100 # uint16 * 0.01 V (legacy / Gen 1-2 reference for probe-battery)
+REG_BATT_SOC = 32104            # uint16 * 1 % (legacy / Gen 1-2 fallback)
+REG_AC_VOLTAGE = 32200          # uint16 * 0.1 V (read standalone count=1)
+REG_TOTAL_CHARGE_KWH = 33000    # uint32 * 0.01 kWh (33000..33001, high word first)
+REG_TOTAL_DISCHARGE_KWH = 33002 # uint32 * 0.01 kWh (33002..33003, high word first)
 REG_BATT_SOC_GEN3 = 34002       # uint16 * 0.1 % (Gen 3 V144+ high-resolution SoC)
-REG_AC_VOLTAGE = 32200          # uint16 * 0.1 V
-REG_AC_POWER = 32202            # int32  * 1 W (32202..32203)
-REG_TOTAL_CHARGE_KWH = 33000    # uint32 * 0.01 kWh (33000..33001)
-REG_TOTAL_DISCHARGE_KWH = 33002 # uint32 * 0.01 kWh (33002..33003)
-REG_INVERTER_STATE = 35100      # uint16
+REG_INVERTER_STATE = 35100      # uint16 (0=sleep, 1=standby, 2=charge, 3=discharge, 4=backup, 5=OTA, 6=bypass)
 
 REG_RS485_CONTROL = 42000       # 0x55AA (21930) enable, 0x55BB (21947) disable
 REG_FORCE_MODE = 42010          # 0=Stop, 1=Force Charge, 2=Force Discharge
@@ -278,29 +282,31 @@ class MarstekModbusDriver:
         async with self._lock:
             try:
                 await self._ensure_connected()
-                # Split non-contiguous / Gen 3 blocks cleanly so no undocumented gap registers are read (MOD-04)
-                batt_block = await self._read_regs(REG_BATT_VOLTAGE, 4)    # 32100..32103
+                # Split strictly into contiguous Gen 3 blocks so no undocumented gap registers are read
+                dc_pwr_reg = (await self._read_regs(REG_BATT_POWER_DC, 1))[0]  # 30001 (int16 * 1 W)
                 await self._inter_request_pause()
-                soc_raw = await self._read_soc_raw_pct()                   # 34002 (x0.1%) or 32104 (x1%)
+                ac_pwr_reg = (await self._read_regs(REG_AC_POWER, 1))[0]       # 30006 (int16 * 1 W)
                 await self._inter_request_pause()
-                ac_v_reg = (await self._read_regs(REG_AC_VOLTAGE, 1))[0]   # 32200
+                batt_vi_block = await self._read_regs(REG_BATT_VOLTAGE, 2)     # 30100..30101 (V*0.01, A*0.1)
                 await self._inter_request_pause()
-                ac_pwr_regs = await self._read_regs(REG_AC_POWER, 2)       # 32202..32203
+                ac_v_reg = (await self._read_regs(REG_AC_VOLTAGE, 1))[0]       # 32200 (uint16 * 0.1 V)
                 await self._inter_request_pause()
                 energy_block = await self._read_regs(REG_TOTAL_CHARGE_KWH, 4)  # 33000..33003
                 await self._inter_request_pause()
-                inv_state = (await self._read_regs(REG_INVERTER_STATE, 1))[0]
+                soc_raw = await self._read_soc_raw_pct()                       # 34002 (x0.1%) or 32104 (x1%)
+                await self._inter_request_pause()
+                inv_state = (await self._read_regs(REG_INVERTER_STATE, 1))[0]  # 35100
                 await self._inter_request_pause()
                 rs485_ctrl = (await self._read_regs(REG_RS485_CONTROL, 1))[0]
                 await self._inter_request_pause()
-                force_block = await self._read_regs(REG_FORCE_MODE, 2)     # 42010..42011
+                force_block = await self._read_regs(REG_FORCE_MODE, 2)         # 42010..42011
                 await self._inter_request_pause()
                 force_pwr_block = await self._read_regs(REG_FORCE_CHARGE_W, 2)  # 42020..42021
                 force_chg_w, force_dis_w = force_pwr_block[0], force_pwr_block[1]
                 await self._inter_request_pause()
                 work_mode = (await self._read_regs(REG_USER_WORK_MODE, 1))[0]
                 await self._inter_request_pause()
-                limit_block = await self._read_regs(REG_MAX_CHARGE_W, 2)   # 44002..44003
+                limit_block = await self._read_regs(REG_MAX_CHARGE_W, 2)       # 44002..44003
             except Exception:
                 if self._first_failure_mono is None:
                     self._first_failure_mono = ts_mono
@@ -308,12 +314,12 @@ class MarstekModbusDriver:
                 self._safe_close_client()
                 raise
 
-        batt_v = round(batt_block[0] * 0.01, 2)
-        batt_a = round(_to_int16(batt_block[1]) * 0.01, 2)
-        batt_dc_w = _to_int32(batt_block[2], batt_block[3])
+        batt_v = round(batt_vi_block[0] * 0.01, 2)
+        batt_a = round(_to_int16(batt_vi_block[1]) * 0.1, 1)
+        batt_dc_w = _to_int16(dc_pwr_reg)
 
         ac_v = round(ac_v_reg * 0.1, 1)
-        ac_w = _to_int32(ac_pwr_regs[0], ac_pwr_regs[1])
+        ac_w = _to_int16(ac_pwr_reg)
         if self.cfg.ac_power_invert_sign:
             ac_w = -ac_w
 
@@ -563,16 +569,18 @@ class MarstekModbusDriver:
                     min(self.battery_cfg.max_soc_pct, cmd.target_soc_pct),
                 )
             )
-            # MOD-05: Always enable RS485 (42000=0x55AA) FIRST before writing 42011/42020,
-            # and ALWAYS write 42010 (FORCE_MODE) last!
+            # MOD-05: Ensure global cap 44002 >= chg_w, enable RS485 (42000=0x55AA) FIRST before
+            # writing 42020/42011, and ALWAYS write 42010 (FORCE_MODE) last!
             if self.cfg.enable_rs485_before_force_mode:
                 return [
+                    (REG_MAX_CHARGE_W, max_chg),
                     (REG_RS485_CONTROL, RS485_ENABLE),
                     (REG_FORCE_CHARGE_W, chg_w),
                     (REG_TARGET_SOC, target_soc),
                     (REG_FORCE_MODE, FORCE_MODE_CHARGE),
                 ]
             return [
+                (REG_MAX_CHARGE_W, max_chg),
                 (REG_FORCE_CHARGE_W, chg_w),
                 (REG_TARGET_SOC, target_soc),
                 (REG_FORCE_MODE, FORCE_MODE_CHARGE),
@@ -693,13 +701,14 @@ class MarstekModbusDriver:
                 return True, f"target_reached (soc={current_soc:.1f}% >= {exp_soc}%)"
 
             ok = (
-                rs485_ctrl == RS485_ENABLE
+                max_chg_w == expected_max_chg
+                and rs485_ctrl == RS485_ENABLE
                 and force_mode == FORCE_MODE_CHARGE
                 and target_soc == exp_soc
                 and force_chg_w == exp_chg_w
             )
             return ok, (
-                f"rs485={rs485_ctrl:#x} force_mode={force_mode} "
+                f"max_chg={max_chg_w} rs485={rs485_ctrl:#x} force_mode={force_mode} "
                 f"target_soc={target_soc} chg_w={force_chg_w} soc={current_soc:.1f}%"
             )
 
@@ -915,7 +924,7 @@ class MarstekModbusDriver:
                         raise
 
                 if 0.0 <= soc_raw <= 100.0:
-                    verify_soc: float | None = soc_raw
+                    verify_soc: float | None = self.soc_filter.filter(soc_raw)
                 elif self.soc_filter.last_valid_soc is not None:
                     logger.warning(
                         "Modbus read-back returned out-of-range SoC=%.1f%%; using last valid SoC=%.1f%%",

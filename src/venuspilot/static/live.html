@@ -148,6 +148,7 @@
       <span id="shadow-badge" class="badge shadow" style="display:none">SHADOW MODE</span>
       <span id="ev-badge" class="badge ev-flag" style="display:none">EV_PAUSE</span>
       <span id="override-badge" class="badge override-flag" style="display:none">OVERRIDE</span>
+      <span id="secret-badge" class="badge stale-flag" style="display:none" title="Set WEBHOOK_SECRET in .env before switching DRY_RUN=false">WEBHOOK_SECRET unset</span>
       <span id="breaker-badge" class="badge breaker-flag" style="display:none">Battery Circuit Breaker OPEN</span>
     </div>
     <div id="live-status" style="color:var(--muted);font-size:11px">Connecting...</div>
@@ -478,6 +479,7 @@
         document.getElementById("shadow-badge").style.display = d.dry_run ? "inline-block" : "none";
         document.getElementById("ev-badge").style.display = d.ev_charging ? "inline-block" : "none";
         document.getElementById("override-badge").style.display = d.override_active ? "inline-block" : "none";
+        document.getElementById("secret-badge").style.display = d.webhook_secret_configured === false ? "inline-block" : "none";
         document.getElementById("breaker-badge").style.display = d.circuit_breaker_open ? "inline-block" : "none";
 
         const p1 = d.p1 || null;

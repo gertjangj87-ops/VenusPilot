@@ -524,4 +524,9 @@ def configure_logging(
     if attach_ring_buffer:
         attach_ring_buffer_handler(handler, logger_name="venuspilot")
 
+    # Suppress noisy per-poll HTTP request INFO logs unless explicitly running at DEBUG
+    if level > logging.DEBUG:
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        logging.getLogger("httpcore").setLevel(logging.WARNING)
+
     return handler
