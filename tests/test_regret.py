@@ -167,3 +167,47 @@ def test_regret_live_mode_includes_actual_metered_battery_row() -> None:
         assert "Live metered regret" in rendered
     finally:
         st.close()
+
+
+def test_pr5_regret_estimate_pv_from_forecast_and_contiguous_day_segments(tmp_path) -> None:
+    """PR 5: Regret supports --estimate-pv-from-forecast and splits non-contiguous days without SoC teleportation."""
+    from venuspilot.core.config import Settings
+    from venuspilot.core.regret import run_regret_analysis
+    from venuspilot.core.storage import Storage
+
+    settings = Settings()
+    storage = Storage(tmp_path / "regret_pr5.db")
+    try:
+        from zoneinfo import ZoneInfo
+
+        tz = ZoneInfo("Europe/Amsterdam")
+        # Seed Day 1 (Feb 5) and Day 3 (Feb 7) in local time with a 1-day outage gap (Feb 6 missing) and NULL pv_actual_w
+        for day_num in (5, 7):
+            day_start = datetime(2027, 2, day_num, 0, 0, 0, tzinfo=tz).astimezone(timezone.utc)
+            for i in range(96):
+                t = day_start + timedelta(minutes=15 * i)
+                is_sun = 36 <= i < 64
+                storage.upsert_telemetry_15m(
+                    t,
+                    grid_avg_w=400.0 if not is_sun else -500.0,
+                    pv_actual_w=None,
+                    pv_forecast_raw_w=1200.0 if is_sun else 0.0,
+                    batt_ac_avg_w=0.0,
+                    soc_start_pct=50.0,
+                    soc_end_pct=50.0,
+                    price_buy_eur=0.20 if i < 60 else 0.40,
+                    price_sell_eur=0.08,
+                    planned_mode="DISCHARGE",
+                )
+        now = datetime(2027, 2, 8, 12, 0, 0, tzinfo=timezone.utc)
+        # Without estimate_pv_from_forecast: daytime slots skipped -> insufficient coverage -> None
+        assert run_regret_analysis(storage, settings, days=7, now_utc=now) is None
+        # With estimate_pv_from_forecast=True: both non-contiguous days analyzed cleanly!
+        rep = run_regret_analysis(
+            storage, settings, days=7, estimate_pv_from_forecast=True, now_utc=now
+        )
+        assert rep is not None
+        assert rep.days_analyzed == 2
+        assert rep.quarters_analyzed == 192
+    finally:
+        storage.close()

@@ -562,6 +562,7 @@ def create_app(
             )
 
         if source in ("all", "db"):
+            await asyncio.to_thread(engine.log_handler.flush, 0.5)
             db_items = await asyncio.to_thread(
                 engine.storage.get_event_logs,
                 min_level=level,
