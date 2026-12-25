@@ -246,26 +246,55 @@ class HealthResponse(BaseModel):
 
 
 class BatteryStatusModel(BaseModel):
+    configured: bool | None = Field(default=None, description="True when a battery driver host/simulator is configured.")
     soc_pct: float | None = Field(default=None, description="Glitch-filtered battery State of Charge (%).")
-    soc_raw_pct: float | None = Field(default=None, description="Raw Modbus register `32104` SoC (%).")
+    soc_raw_pct: float | None = Field(default=None, description="Raw battery SoC (%).")
     ac_power_w: int | None = Field(default=None, description="Inverter AC power in Watts (+ charging / - discharging).")
     voltage_v: float | None = Field(default=None, description="Battery DC voltage (V).")
     total_charge_kwh: float | None = Field(default=None, description="Cumulative charged energy counter (kWh).")
     total_discharge_kwh: float | None = Field(default=None, description="Cumulative discharged energy counter (kWh).")
-    last_poll_utc: str | None = Field(default=None, description="ISO-8601 UTC timestamp of last Modbus reading.")
-    modbus_uptime_pct: float | None = Field(default=None, description="Modbus poll uptime percentage since last daily reset.")
-    circuit_breaker_open: bool | None = Field(default=None, description="True if Modbus drift circuit breaker is OPEN.")
+    last_poll_utc: str | None = Field(default=None, description="ISO-8601 UTC timestamp of last battery reading.")
+    age_s: float | None = Field(default=None, description="Seconds since last battery poll.")
+    modbus_uptime_pct: float | None = Field(default=None, description="Battery poll uptime percentage since last daily reset.")
+    circuit_breaker_open: bool | None = Field(default=None, description="True if battery drift circuit breaker is OPEN.")
 
 
 class CalibrationStatusModel(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     base_load_w: float = Field(..., description="Night-block household base load (W).")
     load_profile_w: dict[str, float] = Field(..., description="Calibrated 5-block daily household load profile (W, recency-weighted P25/P50/P75 trimean).")
     load_profile_quantiles: dict[str, dict[str, float]] = Field(default_factory=dict, description="Recency-weighted P25/P50/P75 load quantiles per daily block (W).")
+    block_defaults_w: dict[str, float] = Field(default_factory=dict, description="Configured default Watt values per daily block.")
+    block_bounds_w: dict[str, list[float]] = Field(default_factory=dict, description="Configured [min_w, max_w] clamp bounds per daily block.")
+    block_hours: dict[str, list[int]] = Field(default_factory=dict, description="Configured [start_hour, end_hour] local hours per daily block.")
+    calibrated_blocks: list[str] = Field(default_factory=list, description="Block names that have completed calibration from live telemetry.")
+    accuracy: dict[str, Any] = Field(default_factory=dict, description="24h and 7d predicted-vs-actual household load accuracy summary.")
     pv_factor: float = Field(..., description="Physical solar yield calibration factor vs. Open-Meteo GTI.")
     measured_rte: float | None = Field(default=None, description="Measured round-trip efficiency fraction (0.74–0.86).")
     measured_rte_pct: float = Field(..., description="Measured round-trip efficiency percentage (74.0–86.0).")
     last_full_balance_at: str | None = Field(default=None, description="ISO-8601 UTC timestamp of last 100% LFP cell balance.")
     days_since_balance: float | None = Field(default=None, description="Elapsed days since last completed 100% balance.")
+
+
+class LiveResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    timestamp_utc: str = Field(..., description="ISO-8601 UTC timestamp of this live snapshot.")
+    timezone: str = Field(..., description="Configured IANA local timezone.")
+    dry_run: bool = Field(..., description="True when running in Shadow Mode.")
+    active_mode: str = Field(..., description="Current effective battery mode.")
+    ev_charging: bool = Field(..., description="True while EV_PAUSE is active.")
+    ev_power_w: float = Field(..., description="Last reported EV charging power (W).")
+    override_active: bool = Field(..., description="True while a non-expired manual override is active.")
+    override: OverrideSummary | None = Field(..., description="Active manual override details, or null.")
+    circuit_breaker_open: bool = Field(..., description="True when battery drift circuit breaker is OPEN.")
+    alarms: AlarmsStatusModel = Field(..., description="Structured operational alarm flags.")
+    p1: dict[str, Any] | None = Field(..., description="Fresh 1-second smart-meter snapshot (or cached fallback).")
+    latest_pv_w: float | None = Field(default=None, description="Latest live solar power pushed via POST /api/pv (W), or null if stale/absent.")
+    home_net_load_w: float | None = Field(default=None, description="Derived net home load (W).")
+    home_load_includes_pv: bool = Field(..., description="True when `latest_pv_w` is included in `home_net_load_w`.")
+    battery: BatteryStatusModel = Field(..., description="RAM-cached battery telemetry (zero extra Modbus polls).")
 
 
 class AlarmsStatusModel(BaseModel):
@@ -426,6 +455,7 @@ def create_app(
         lifespan=lifespan,
     )
     schedule_html = (_STATIC_DIR / "schedule.html").read_text(encoding="utf-8")
+    live_html = (_STATIC_DIR / "live.html").read_text(encoding="utf-8")
 
     @app.exception_handler(RequestValidationError)
     async def _validation_exception_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -470,6 +500,20 @@ def create_app(
     async def health() -> JSONResponse:
         healthy, payload = engine.health_check()
         return JSONResponse(status_code=200 if healthy else 503, content=payload)
+
+    @app.get(
+        "/api/live",
+        tags=["Monitoring"],
+        summary="Real-time 1-second grid meter, derived home load, and cached battery snapshot",
+        description=(
+            "Fast LAN polling endpoint backing the `/live` dashboard. Reads fresh 1-second P1 meter data "
+            "(1.0 s timeout with silent cache fallback) and combines it with RAM-cached battery telemetry "
+            "without performing any extra Modbus TCP polls."
+        ),
+        response_model=LiveResponse,
+    )
+    async def api_live() -> dict[str, Any]:
+        return await engine.live_dict()
 
     @app.get(
         "/api/status",
@@ -676,6 +720,16 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get(
+        "/live",
+        tags=["Dashboard"],
+        summary="Real-time energy flow, 10-minute rolling chart, and calibration dashboard",
+        description="Lightweight, zero-CDN HTML/SVG live dashboard page (polls `/api/live` every 1.5 s, auto-pauses in background tabs).",
+        response_class=HTMLResponse,
+    )
+    async def live_dashboard() -> HTMLResponse:
+        return HTMLResponse(content=live_html)
 
     @app.get(
         "/schedule",

@@ -1700,11 +1700,171 @@ class VenusPilotEngine:
             return self.override
         return None
 
+    def _compute_load_accuracy(
+        self,
+        load_profile_w: dict[str, float],
+        *,
+        hours: int,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Compare predicted block load vs. measured net household load (excl. EV) over last `hours`."""
+        ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        rows = self.storage.get_telemetry_range(ts_now - timedelta(hours=hours), ts_now)
+        cal_cfg = self.settings.calibration
+        preds: list[float] = []
+        actuals: list[float] = []
+        for r in rows:
+            if r.get("ev_charging"):
+                continue
+            grid_w = r.get("grid_avg_w")
+            if grid_w is None or not math.isfinite(float(grid_w)):
+                continue
+            ts = _parse_iso(r.get("slot_start"))
+            if ts is None:
+                continue
+            local_hr = ts.astimezone(self.tz).hour
+            pv_act = r.get("pv_actual_w")
+            pv_raw = r.get("pv_forecast_raw_w")
+            if pv_act is not None and math.isfinite(float(pv_act)):
+                pv_eff = max(0.0, float(pv_act))
+            elif (pv_raw is not None and math.isfinite(float(pv_raw)) and float(pv_raw) < 20.0) or (
+                0 <= local_hr < 5
+            ):
+                pv_eff = 0.0
+            else:
+                continue
+            batt_w = r.get("batt_ac_avg_w")
+            batt_eff = float(batt_w) if (batt_w is not None and math.isfinite(float(batt_w))) else 0.0
+            actual_house_w = float(grid_w) + pv_eff - batt_eff
+            if actual_house_w < 50.0:
+                continue
+            blk = cal_cfg.block_for_hour(local_hr)
+            pred_w = float(load_profile_w.get(blk.name, blk.default_w))
+            preds.append(pred_w)
+            actuals.append(actual_house_w)
+
+        if not preds:
+            return {
+                "avg_predicted_w": None,
+                "avg_actual_w": None,
+                "bias_w": None,
+                "mae_w": None,
+                "quarters_compared": 0,
+            }
+        n_q = len(preds)
+        avg_pred = sum(preds) / n_q
+        avg_act = sum(actuals) / n_q
+        bias = avg_act - avg_pred
+        mae = sum(abs(a - p) for a, p in zip(actuals, preds, strict=True)) / n_q
+        return {
+            "avg_predicted_w": round(avg_pred, 1),
+            "avg_actual_w": round(avg_act, 1),
+            "bias_w": round(bias, 1),
+            "mae_w": round(mae, 1),
+            "quarters_compared": n_q,
+        }
+
+    async def read_live_meter(self) -> dict[str, Any] | None:
+        """Read fresh 1-second smart-meter snapshot with 1.0s timeout, falling back to cached `latest_p1`.
+
+        Errors/timeouts are logged strictly at DEBUG level so high-frequency `/api/live` polling
+        never spams the ring buffer or SQLite `event_log`.
+        """
+        try:
+            reading = await asyncio.wait_for(self.meter.read(client=self._http), timeout=1.0)
+            p1_data = {
+                "power_w": reading.power_w,
+                "import_w": reading.import_w,
+                "export_w": reading.export_w,
+                "import_t1_kwh": reading.import_t1_kwh,
+                "import_t2_kwh": reading.import_t2_kwh,
+                "export_t1_kwh": reading.export_t1_kwh,
+                "export_t2_kwh": reading.export_t2_kwh,
+                "updated_at": reading.updated_at.isoformat() if reading.updated_at else None,
+                "age_s": reading.age_s,
+                "stale": reading.stale,
+            }
+            self.latest_p1 = p1_data
+            return p1_data
+        except Exception as exc:
+            logger.debug("Live meter read fallback to cache: %s", exc)
+            if self.latest_p1 is None:
+                return None
+            cached = dict(self.latest_p1)
+            upd = _parse_iso(cached.get("updated_at")) if isinstance(cached.get("updated_at"), str) else None
+            if upd is not None:
+                age_s = round(max(0.0, (datetime.now(timezone.utc) - upd).total_seconds()), 1)
+                cached["age_s"] = age_s
+                if age_s > self.settings.p1_bridge.stale_after_s:
+                    cached["stale"] = True
+            return cached
+
+    async def live_dict(self) -> dict[str, Any]:
+        """Fast 1.5s live dashboard payload: fresh 1s meter + RAM-cached battery (ZERO extra Modbus polls!)."""
+        now_utc = datetime.now(timezone.utc)
+        now_mono = time.monotonic()
+        p1 = await self.read_live_meter()
+        tel = self.latest_telemetry
+        active_ov = self._active_override(now_utc)
+        pv_w = self._fresh_pv_w(now_mono=now_mono)
+
+        batt_age_s: float | None = None
+        if tel is not None:
+            batt_age_s = round(max(0.0, (now_utc - tel.timestamp).total_seconds()), 1)
+
+        grid_w: float | None = (
+            float(p1["power_w"])
+            if (isinstance(p1, dict) and p1.get("power_w") is not None and math.isfinite(float(p1["power_w"])))
+            else None
+        )
+        batt_ac_w: float = float(tel.ac_power_w) if tel is not None else 0.0
+        home_net_load_w: float | None = None
+        if grid_w is not None:
+            if pv_w is not None:
+                home_net_load_w = round(grid_w + pv_w - batt_ac_w, 1)
+            else:
+                home_net_load_w = round(grid_w - batt_ac_w, 1)
+
+        return {
+            "timestamp_utc": now_utc.isoformat(),
+            "timezone": self.settings.location.timezone,
+            "dry_run": self.settings.modbus.dry_run,
+            "active_mode": self.active_mode.value,
+            "ev_charging": self.ev_charging,
+            "ev_power_w": self.ev_power_w,
+            "override_active": active_ov is not None,
+            "override": (
+                {
+                    "mode": active_ov.mode.value,
+                    "until_utc": active_ov.until_utc.isoformat(),
+                }
+                if active_ov
+                else None
+            ),
+            "circuit_breaker_open": self.modbus.drift_circuit_open,
+            "alarms": self.alarms_dict(),
+            "p1": p1,
+            "latest_pv_w": pv_w,
+            "home_net_load_w": home_net_load_w,
+            "home_load_includes_pv": pv_w is not None,
+            "battery": {
+                "configured": self.battery.is_configured,
+                "soc_pct": tel.soc_filtered_pct if tel else None,
+                "ac_power_w": tel.ac_power_w if tel else None,
+                "voltage_v": tel.battery_voltage_v if tel else None,
+                "last_poll_utc": tel.timestamp.isoformat() if tel else None,
+                "age_s": batt_age_s,
+                "circuit_breaker_open": self.modbus.drift_circuit_open,
+            },
+        }
+
     def status_dict(self) -> dict[str, Any]:
         cal = self.storage.load_calibration(self.settings.calibration)
         tel = self.latest_telemetry
         days_since_bal = self._days_since_balance(cal.last_full_balance_at)
         active_ov = self._active_override()
+        cal_cfg = self.settings.calibration
+        calibrated_blocks = sorted(self.storage.load_calibrated_block_names())
         return {
             "dry_run": self.settings.modbus.dry_run,
             "active_mode": self.active_mode.value,
@@ -1723,6 +1883,7 @@ class VenusPilotEngine:
             "days_since_balance": days_since_bal,
             "alarms": self.alarms_dict(),
             "battery": {
+                "configured": self.battery.is_configured,
                 "soc_pct": tel.soc_filtered_pct if tel else None,
                 "soc_raw_pct": tel.soc_raw_pct if tel else None,
                 "ac_power_w": tel.ac_power_w if tel else None,
@@ -1738,6 +1899,14 @@ class VenusPilotEngine:
                 "base_load_w": cal.base_load_w,
                 "load_profile_w": cal.load_profile_w,
                 "load_profile_quantiles": cal.load_profile_quantiles,
+                "block_defaults_w": {b.name: float(b.default_w) for b in cal_cfg.load_profile_blocks},
+                "block_bounds_w": {b.name: [float(b.min_w), float(b.max_w)] for b in cal_cfg.load_profile_blocks},
+                "block_hours": {b.name: [b.start_hour, b.end_hour] for b in cal_cfg.load_profile_blocks},
+                "calibrated_blocks": calibrated_blocks,
+                "accuracy": {
+                    "last_24h": self._compute_load_accuracy(cal.load_profile_w, hours=24),
+                    "last_7d": self._compute_load_accuracy(cal.load_profile_w, hours=168),
+                },
                 "pv_factor": cal.pv_factor,
                 "measured_rte": cal.measured_rte,
                 "measured_rte_pct": round(cal.measured_rte * 100.0, 1),
