@@ -235,3 +235,69 @@ def test_config_validation_and_env_overrides(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("MARSTEK_PORT", "99999")
     with pytest.raises(ValidationError):
         load_settings()
+
+
+@pytest.mark.asyncio
+async def test_energyzero_after_1300_fetches_two_days_and_merges_192_quarters() -> None:
+    """PR 3: After 13:00 local, EnergyZero does 2 GET calls (today + tomorrow) and merges 192 quarters."""
+    today_start = datetime(2026, 12, 23, 23, 0, tzinfo=timezone.utc)      # 2026-12-24 00:00 CET
+    tomorrow_start = datetime(2026, 12, 24, 23, 0, tzinfo=timezone.utc)   # 2026-12-25 00:00 CET
+    now_utc = datetime(2026, 12, 24, 13, 10, tzinfo=timezone.utc)         # 14:10 CET (> 13:00)
+
+    with respx.mock as mock:
+        route = mock.get(ENERGYZERO_PUBLIC_URL).mock(
+            side_effect=[
+                httpx.Response(200, json=_build_quarter_payload(today_start, 96)),
+                httpx.Response(200, json=_build_quarter_payload(tomorrow_start, 96)),
+            ]
+        )
+        slots, tomorrow_ok = await fetch_epex_prices(
+            TariffConfig(), now_utc=now_utc, tz_name="Europe/Amsterdam", include_past_today=True
+        )
+
+    assert route.call_count == 2
+    assert tomorrow_ok is True
+    assert len(slots) == 192
+
+
+@pytest.mark.asyncio
+async def test_energyzero_before_1300_makes_strictly_one_get_call() -> None:
+    """PR 3: Before 13:00 local, EnergyZero makes strictly 1 GET call (does not probe tomorrow early)."""
+    today_start = datetime(2026, 12, 23, 23, 0, tzinfo=timezone.utc)
+    now_utc = datetime(2026, 12, 24, 11, 55, tzinfo=timezone.utc)  # 12:55 CET (< 13:00)
+
+    with respx.mock as mock:
+        route = mock.get(ENERGYZERO_PUBLIC_URL).mock(
+            return_value=httpx.Response(200, json=_build_quarter_payload(today_start, 96))
+        )
+        slots, tomorrow_ok = await fetch_epex_prices(
+            TariffConfig(), now_utc=now_utc, tz_name="Europe/Amsterdam", include_past_today=True
+        )
+
+    assert route.call_count == 1
+    assert tomorrow_ok is False
+    assert len(slots) == 96
+
+
+@pytest.mark.asyncio
+async def test_energyzero_after_1300_tomorrow_404_keeps_today_without_legacy_fallback() -> None:
+    """PR 3: If tomorrow returns HTTP 404 after 13:00, keep today's 96 quarters without legacy hourly fallback."""
+    today_start = datetime(2026, 12, 23, 23, 0, tzinfo=timezone.utc)
+    now_utc = datetime(2026, 12, 24, 12, 15, tzinfo=timezone.utc)  # 13:15 CET (> 13:00)
+
+    with respx.mock as mock:
+        pub_route = mock.get(ENERGYZERO_PUBLIC_URL).mock(
+            side_effect=[
+                httpx.Response(200, json=_build_quarter_payload(today_start, 96)),
+                httpx.Response(404),
+            ]
+        )
+        legacy_route = mock.get(ENERGYZERO_LEGACY_URL).mock(return_value=httpx.Response(200, json={"Prices": []}))
+        slots, tomorrow_ok = await fetch_epex_prices(
+            TariffConfig(), now_utc=now_utc, tz_name="Europe/Amsterdam", include_past_today=True
+        )
+
+    assert pub_route.call_count == 2
+    assert legacy_route.call_count == 0
+    assert tomorrow_ok is False
+    assert len(slots) == 96

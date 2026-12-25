@@ -109,18 +109,14 @@ class TariffConfig(BaseModel):
     fixed_sell_eur_kwh: float | None = None
 
     def buy_price(self, epex_bare: float) -> float:
-        if self.type == "fixed" and self.fixed_buy_eur_kwh is not None:
-            return float(self.fixed_buy_eur_kwh)
-        if self.type == "passthrough":
-            return float(epex_bare)
-        return (1.0 + self.vat_rate) * epex_bare + self.buy_markup_eur_kwh + self.energy_tax_eur_kwh
+        from venuspilot.adapters.prices.tariffs import build_tariff_model
+
+        return float(build_tariff_model(self).buy_price(epex_bare))
 
     def sell_price(self, epex_bare: float) -> float:
-        if self.type == "fixed" and self.fixed_sell_eur_kwh is not None:
-            return float(self.fixed_sell_eur_kwh)
-        if self.type == "passthrough":
-            return float(epex_bare)
-        return epex_bare + self.sell_bonus_eur_kwh
+        from venuspilot.adapters.prices.tariffs import build_tariff_model
+
+        return float(build_tariff_model(self).sell_price(epex_bare))
 
 
 class PricesConfig(BaseModel):

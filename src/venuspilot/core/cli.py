@@ -209,7 +209,15 @@ async def _cmd_probe_modbus(
         await driver.close()
 
 
-async def _cmd_plan_once(*, config_path: str | None, soc_pct: float, ev: bool) -> int:
+async def _cmd_plan_once(
+    *,
+    config_path: str | None,
+    soc_pct: float,
+    ev: bool,
+    limit: int = 32,
+    show_all: bool = False,
+    use_db: bool = False,
+) -> int:
     settings = load_settings(config_path)
     tz = ZoneInfo(settings.location.timezone)
     now_utc = datetime.now(timezone.utc)
@@ -223,12 +231,28 @@ async def _cmd_plan_once(*, config_path: str | None, soc_pct: float, ev: bool) -
     current_q = floor_quarter(now_utc)
     active_prices = [s for s in all_prices if s.start_utc >= current_q]
     pv = await solar_provider.fetch_forecast()
-    cal = CalibrationSnapshot(
-        base_load_w=settings.calibration.night_block.default_w,
-        pv_factor=settings.calibration.pv_factor_default,
-        measured_rte=settings.calibration.rte_default,
-        load_profile_w=settings.calibration.default_load_profile(),
-    )
+
+    balancing_soft = False
+    balancing_hard = False
+    if use_db:
+        storage = Storage(settings.storage.db_path)
+        try:
+            cal = storage.load_calibration(settings.calibration)
+        finally:
+            storage.close()
+        from venuspilot.core.safety import BalanceMonitor
+
+        balancing_soft, balancing_hard = BalanceMonitor(settings.modbus).status(
+            cal.last_full_balance_at, now_utc=now_utc
+        )
+    else:
+        cal = CalibrationSnapshot(
+            base_load_w=settings.calibration.night_block.default_w,
+            pv_factor=settings.calibration.pv_factor_default,
+            measured_rte=settings.calibration.rte_default,
+            load_profile_w=settings.calibration.default_load_profile(),
+        )
+
     plan = build_plan(
         price_slots=active_prices,
         pv_forecast=pv,
@@ -240,23 +264,32 @@ async def _cmd_plan_once(*, config_path: str | None, soc_pct: float, ev: bool) -
         tariff_cfg=settings.tariff,
         day_reference_slots=all_prices,
         ev_charging=ev,
+        balancing_soft=balancing_soft,
+        balancing_hard=balancing_hard,
         tomorrow_available=tomorrow_ok,
         tz_name=settings.location.timezone,
         now_utc=now_utc,
     )
     print(
         f"Plan ({plan.horizon_quarters} quarters, tomorrow={plan.tomorrow_available}, "
-        f"v_end=€{plan.terminal_value_eur_kwh:.3f}/kWh, start SoC={soc_pct:.0f}%):"
+        f"v_end=€{plan.terminal_value_eur_kwh:.3f}/kWh, balancing={plan.balancing_active}, start SoC={soc_pct:.0f}%):"
     )
     print(f"{'Time (local)':<17} {'Mode':<10} {'Buy':>8} {'Sell':>8} {'PV(W)':>6} {'SoC%':>6} {'Reason'}")
-    for s in plan.slots[:32]:
+    shown = plan.slots if show_all else plan.slots[: max(1, limit)]
+    for s in shown:
         t_str = s.start_utc.astimezone(tz).strftime("%a %H:%M")
         print(
             f"{t_str:<17} {s.mode.value:<10} {s.price_buy_eur:>8.4f} {s.price_sell_eur:>8.4f} "
             f"{s.pv_pred_w:>6.0f} {s.expected_soc_pct:>6.1f} {s.reason}"
         )
-    if len(plan.slots) > 32:
-        print(f"... (+{len(plan.slots) - 32} more quarters)")
+    if len(plan.slots) > len(shown):
+        print(f"... (+{len(plan.slots) - len(shown)} more quarters; pass --all or --limit N to view more)")
+    note_db = (
+        "SQLite calibration & balance history loaded (--use-db)"
+        if use_db
+        else "default cold-start calibration without SQLite balance history (pass --use-db to match live /schedule)"
+    )
+    print(f"Note: mode_hysteresis_eur applies only to the active quarter (t=0); using {note_db}.")
     return 0
 
 
@@ -417,6 +450,13 @@ def main() -> None:
     p_plan = sub.add_parser("plan-once", help="Fetch live prices + solar forecast and display LP schedule")
     p_plan.add_argument("--soc", type=float, default=40.0, help="Current SoC (%) for simulation")
     p_plan.add_argument("--ev", action="store_true", help="Simulate active EV charging session")
+    p_plan.add_argument("--limit", type=int, default=32, help="Number of quarters to display (default: 32)")
+    p_plan.add_argument("--all", action="store_true", help="Display all quarters in the horizon")
+    p_plan.add_argument(
+        "--use-db",
+        action="store_true",
+        help="Load calibrated load profile and 100% balance history from SQLite",
+    )
 
     p_report = sub.add_parser(
         "report",
@@ -451,7 +491,16 @@ def main() -> None:
         )
         raise SystemExit(rc)
     if args.command == "plan-once":
-        rc = asyncio.run(_cmd_plan_once(config_path=args.config, soc_pct=args.soc, ev=args.ev))
+        rc = asyncio.run(
+            _cmd_plan_once(
+                config_path=args.config,
+                soc_pct=args.soc,
+                ev=args.ev,
+                limit=args.limit,
+                show_all=args.all,
+                use_db=args.use_db,
+            )
+        )
         raise SystemExit(rc)
     if args.command == "report":
         rc = _cmd_report(config_path=args.config, days=max(1, args.days))

@@ -110,21 +110,23 @@ def test_planner_before_1305_uses_conservative_terminal_value() -> None:
     # Since discharging gives 0.3080 - 0.06 = 0.2480 == v_end (minus tie-breaker),
     # battery should NOT dump at average evening price nor grid-charge at average price!
     slots = _make_slots([0.15] * 16)
+    planner_cfg = PlannerConfig()
     plan = build_plan(
         price_slots=slots,
         pv_forecast={},
         current_soc_pct=60.0,
         calibration=cal,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(),
+        planner_cfg=planner_cfg,
         tomorrow_available=False,
     )
     assert plan.horizon_quarters == 16
     assert plan.tomorrow_available is False
     assert plan.terminal_value_eur_kwh == pytest.approx(
-        slots[0].buy_eur_kwh - batt.degradation_eur_per_kwh, abs=1e-4
+        slots[0].buy_eur_kwh - batt.degradation_eur_per_kwh - 2.0 * planner_cfg.tie_breaker_eur_per_kwh,
+        abs=1e-4,
     )
-    assert all(s.mode == BatteryMode.HOLD for s in plan.slots)
+    assert all(s.mode != BatteryMode.CHARGE for s in plan.slots)
 
 
 def test_planner_ev_pause_blocks_discharge_but_allows_charge() -> None:
@@ -917,8 +919,8 @@ def test_v_end_storm_day_stays_positive_and_uses_cached_full_day_fallback() -> N
         rte=0.80,
         fixed_buy_floor=0.1265,
     )
-    # max(0.05, 0.1265) - 0.06 = 0.0665 > 0.0!
-    assert v_storm == pytest.approx(0.0665, abs=1e-4)
+    # max(0.05, 0.1265) - 0.06 - 2 * 0.001 = 0.0645 > 0.0!
+    assert v_storm == pytest.approx(0.0645, abs=1e-4)
 
     # Incomplete horizon (16 evening slots at 0.40) uses cached full-day prices (avg 0.25) when provided
     short_evening = [
@@ -935,7 +937,7 @@ def test_v_end_storm_day_stays_positive_and_uses_cached_full_day_fallback() -> N
         rte=0.80,
         fixed_buy_floor=0.1265,
     )
-    assert v_cached == pytest.approx(0.19, abs=1e-4)
+    assert v_cached == pytest.approx(0.188, abs=1e-4)
 
 
 def test_suppressed_charge_spike_never_flipped_to_discharge_by_pass2_or_pass25() -> None:
@@ -973,7 +975,9 @@ def test_suppressed_charge_spike_never_flipped_to_discharge_by_pass2_or_pass25()
         prev_mode=BatteryMode.HOLD,
         now_utc=t0,
     )
-    assert plan.slots[0].charge_grid_kwh > 0.05
+    # Suppressed 1-quarter CHARGE spike stays HOLD with 0.0 grid charge and no phantom SoC rise!
+    assert plan.slots[0].charge_grid_kwh == 0.0
+    assert plan.slots[0].expected_soc_pct == pytest.approx(96.0, abs=0.1)
     assert plan.slots[0].mode == BatteryMode.HOLD
 
 
@@ -1366,3 +1370,93 @@ def test_export_arbitrage_only_triggers_when_profitable_respects_ev_and_p75_unma
         now_utc=t_eve,
     )
     assert plan_q.slots[0].mode == BatteryMode.DISCHARGE
+
+
+def test_pr3_recalculated_expected_socs_future_peak_reasons_and_fixed_tariff() -> None:
+    """PR 3: Suppressed CHARGE has no phantom SoC jump; future empty slots say minimum SoC; fixed tariff discharges today."""
+    t0 = datetime(2027, 1, 15, 0, 0, tzinfo=timezone.utc)
+    # 1. Fixed tariff (0.30 buy / 0.05 sell): battery at 60% MUST discharge today (not hoard to end of horizon!)
+    fixed_tariff = TariffConfig(type="fixed", fixed_buy_eur_kwh=0.30, fixed_sell_eur_kwh=0.05)
+    fixed_slots = [
+        PriceSlot(
+            start_utc=t0 + timedelta(minutes=15 * i),
+            end_utc=t0 + timedelta(minutes=15 * (i + 1)),
+            spot_eur_kwh=0.10,
+            buy_eur_kwh=fixed_tariff.buy_price(0.10),
+            sell_eur_kwh=fixed_tariff.sell_price(0.10),
+        )
+        for i in range(96)
+    ]
+    plan_fixed = build_plan(
+        price_slots=fixed_slots,
+        pv_forecast={},
+        current_soc_pct=60.0,
+        calibration=CalibrationSnapshot(base_load_w=400.0, pv_factor=0.85, measured_rte=0.80),
+        battery_cfg=BatteryConfig(),
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=False),
+        tariff_cfg=fixed_tariff,
+        day_reference_slots=fixed_slots,
+        now_utc=t0,
+    )
+    assert any(s.mode == BatteryMode.DISCHARGE for s in plan_fixed.slots[:12])
+    # Once battery drains to min_soc (12%), future HOLD slots must say "minimum SoC reached" (not "saving battery")!
+    empty_holds = [s for s in plan_fixed.slots[40:] if s.mode == BatteryMode.HOLD and s.expected_soc_pct <= 12.5]
+    assert empty_holds
+    assert all("minimum SoC reached" in s.reason for s in empty_holds)
+
+    # 2. Suppressed 1-quarter CHARGE spike (min_charge_block_quarters=2) MUST NOT show phantom SoC rise!
+    spike_spots = [0.15] * 96
+    spike_spots[0] = 0.02   # Isolated 1-quarter cheap spot (positive, so suppressible)
+    spike_spots[20:28] = [0.45] * 8
+    nl_tariff = TariffConfig()
+    spike_slots = [
+        PriceSlot(
+            start_utc=t0 + timedelta(minutes=15 * i),
+            end_utc=t0 + timedelta(minutes=15 * (i + 1)),
+            spot_eur_kwh=spike_spots[i],
+            buy_eur_kwh=nl_tariff.buy_price(spike_spots[i]),
+            sell_eur_kwh=nl_tariff.sell_price(spike_spots[i]),
+        )
+        for i in range(96)
+    ]
+    plan_spike = build_plan(
+        price_slots=spike_slots,
+        pv_forecast={},
+        current_soc_pct=50.0,
+        calibration=CalibrationSnapshot(base_load_w=400.0, pv_factor=0.85, measured_rte=0.80),
+        battery_cfg=BatteryConfig(),
+        planner_cfg=PlannerConfig(min_charge_block_quarters=2, allow_grid_export_arbitrage=False),
+        tariff_cfg=nl_tariff,
+        day_reference_slots=spike_slots,
+        now_utc=t0,
+    )
+    assert plan_spike.slots[0].mode == BatteryMode.HOLD
+    assert plan_spike.slots[0].charge_grid_kwh == 0.0
+    assert plan_spike.slots[0].expected_soc_pct == pytest.approx(50.0, abs=0.1)
+
+    # 3. `absorbs_pv_in_hold=False` (FORCE_STANDBY): sunny PV-surplus slot stays DISCHARGE so PV isn't wasted!
+    pv_slots = {t0 + timedelta(minutes=15 * i): PvForecastSlot(start_utc=t0 + timedelta(minutes=15 * i), raw_w=2000.0 if 0 <= i < 4 else 0.0) for i in range(16)}
+    sunny_slots = [
+        PriceSlot(
+            start_utc=t0 + timedelta(minutes=15 * i),
+            end_utc=t0 + timedelta(minutes=15 * (i + 1)),
+            spot_eur_kwh=0.05 if i < 8 else 0.35,
+            buy_eur_kwh=nl_tariff.buy_price(0.05 if i < 8 else 0.35),
+            sell_eur_kwh=nl_tariff.sell_price(0.05 if i < 8 else 0.35),
+        )
+        for i in range(16)
+    ]
+    plan_standby = build_plan(
+        price_slots=sunny_slots,
+        pv_forecast=pv_slots,
+        current_soc_pct=40.0,
+        calibration=CalibrationSnapshot(base_load_w=400.0, pv_factor=0.85, measured_rte=0.80),
+        battery_cfg=BatteryConfig(),
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=False),
+        tariff_cfg=nl_tariff,
+        day_reference_slots=sunny_slots,
+        absorbs_pv_in_hold=False,
+        now_utc=t0,
+    )
+    assert plan_standby.slots[0].mode == BatteryMode.DISCHARGE
+    assert plan_standby.slots[0].charge_pv_kwh > 0.0

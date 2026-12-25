@@ -1323,6 +1323,9 @@ class VenusPilotEngine:
                     balancing_soft=soft_bal,
                     balancing_hard=hard_bal,
                     tomorrow_available=self._tomorrow_available,
+                    absorbs_pv_in_hold=(
+                        battery_caps.absorbs_pv_in_hold if battery_caps is not None else True
+                    ),
                     tz_name=self.settings.location.timezone,
                     now_utc=now_utc,
                 )
