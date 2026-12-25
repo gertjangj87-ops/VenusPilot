@@ -386,10 +386,30 @@ async def test_simulator_digital_twin_grid_math_in_engine(tmp_path) -> None:
         assert engine._accumulator.batt_ac_samples[-1] == pytest.approx(-600.0, abs=1.0)
 
         live = await engine.live_dict()
+        status = engine.status_dict()
         assert live["battery"]["simulated"] is True
         assert live["battery"]["ac_power_w"] == -600
         assert live["p1"]["power_w"] == pytest.approx(600.0)
         assert live["home_net_load_w"] == pytest.approx(600.0)
         assert live["simulated_grid_w"] == pytest.approx(0.0)
+        # /api/live and /api/status must expose consistent, non-null battery telemetry + webhook_secret_configured
+        for key in ("age_s", "soc_raw_pct", "total_charge_kwh", "total_discharge_kwh", "modbus_uptime_pct"):
+            assert live["battery"][key] is not None
+            assert status["battery"][key] is not None
+        assert live["webhook_secret_configured"] is False
+        assert status["webhook_secret_configured"] is False
+        # Brand-new simulator seeds last_full_balance_at so day-0 balancing_active is False (days_since_balance ~ 0.0)
+        assert status["days_since_balance"] is not None
+        assert status["days_since_balance"] < 0.1
     finally:
         await engine.stop()
+
+
+def test_configure_logging_mutes_httpx_info_noise_outside_debug() -> None:
+    import logging
+
+    from venuspilot.core.logging_utils import configure_logging
+
+    configure_logging("INFO", attach_ring_buffer=False)
+    assert logging.getLogger("httpx").level == logging.WARNING
+    assert logging.getLogger("httpcore").level == logging.WARNING
