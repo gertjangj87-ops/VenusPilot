@@ -1,11 +1,11 @@
 """Async runtime orchestrator for VenusPilot.
 
 Coordinates:
-- 30s Modbus TCP + P1-bridge + optional live PV polling & 15-min bucket aggregation
-- :00/:15/:30/:45 + 3s strategic LP planning & Modbus mode switching
+- 30s battery + smart-meter polling & 15-min bucket aggregation
+- :00/:15/:30/:45 + 3s strategic LP planning & battery mode switching
 - Immediate EV_PAUSE on `charging: true`, debounced release (30-60s) on `charging: false`
-- 03:10 local Homey 7d Insights sync -> 03:15 local calibration & daily mirror summary
-- 60s (and immediate on mode-change) Homey AVD pushes
+- Live PV push & optional 15m backfill via `POST /api/pv`
+- 03:15 local daily calibration + summary & 03:20 WAL-safe SQLite backup
 """
 
 from __future__ import annotations
@@ -32,10 +32,8 @@ from venuspilot.adapters.registry import (
     create_battery_driver,
     create_meter_provider,
     create_price_provider,
-    create_smarthome_adapter,
     create_solar_provider,
 )
-from venuspilot.adapters.smarthome.base import SmartHomeAdapter
 from venuspilot.adapters.solar.base import SolarProvider
 from venuspilot.core.calibration import (
     build_daily_summary,
@@ -58,7 +56,6 @@ from venuspilot.core.models import (
     PlanResult,
     PriceSlot,
     PvForecastSlot,
-    StatusSnapshot,
 )
 from venuspilot.core.planner import (
     _dedup_finite_reference_slots,
@@ -299,16 +296,14 @@ class VenusPilotEngine:
         prices: PriceProvider | None = None,
         solar: SolarProvider | None = None,
         meter: MeterProvider | None = None,
-        smarthome: SmartHomeAdapter | None = None,
         modbus: BatteryDriver | None = None,
-        homey: SmartHomeAdapter | None = None,
         http_client: httpx.AsyncClient | None = None,
         log_handler: RingBufferLogHandler | None = None,
     ) -> None:
         self.settings = settings
         self.storage = storage or Storage(settings.storage.db_path)
         self.log_handler: RingBufferLogHandler = log_handler or RingBufferLogHandler()
-        self.log_handler.register_secrets(settings.api.webhook_secret, settings.homey.api_key)
+        self.log_handler.register_secrets(settings.api.webhook_secret)
         self.log_handler.attach_storage(self.storage)
         attach_ring_buffer_handler(self.log_handler, logger_name="venuspilot")
         self._http = http_client or httpx.AsyncClient(timeout=15.0)
@@ -318,10 +313,6 @@ class VenusPilotEngine:
         self.prices: PriceProvider = prices or create_price_provider(settings)
         self.solar: SolarProvider = solar or create_solar_provider(settings)
         self.meter: MeterProvider = meter or create_meter_provider(settings)
-        self.smarthome: SmartHomeAdapter = (
-            smarthome or homey or create_smarthome_adapter(settings, client=http_client)
-        )
-        self.homey = self.smarthome  # Backwards-compatible alias
 
         self.tz = ZoneInfo(settings.location.timezone)
 
@@ -354,9 +345,18 @@ class VenusPilotEngine:
                 now_utc=now_init,
             )
         self.ev_power_w: float = 0.0
-        self._last_ev_fallback_poll_mono: float | None = None
-        self._last_ev_idle_poll_mono: float | None = None
         self.override: ManualOverride | None = None
+
+        # Live PV push state (via POST /api/pv; considered fresh for 120s)
+        self.latest_pv_w: float | None = None
+        self.latest_pv_updated_at: datetime | None = None
+        self._latest_pv_mono: float | None = None
+        self._pv_stale_after_s: float = 120.0
+
+        # Structured operational alarm flags (exposed via GET /api/status)
+        self._alarm_battery_unreachable: bool = False
+        self._alarm_epex_fallback: bool = False
+        self._alarm_planner_error: bool = False
 
         # Restore persisted 100%-balance timeout progress across restarts
         persisted_bal_s = self.storage.get_state_num("balance_high_soc_elapsed_s", 0.0)
@@ -395,7 +395,6 @@ class VenusPilotEngine:
         self._p1_stale_alerted: bool = False
         self._daily_counters: dict[str, dict[str, int]] = self.storage.load_daily_counters()
         self._balanced_today: bool = False
-        self._last_insights_day: str | None = self.storage.get_state_text("last_insights_day")
         self._last_calibration_day: str | None = self.storage.get_state_text("last_calibration_day")
         self._last_backup_day: str | None = self.storage.get_state_text("last_backup_day")
         self._stop_event = asyncio.Event()
@@ -536,15 +535,12 @@ class VenusPilotEngine:
                 )
 
         # Non-fatal cold-start bootstrap
-        await self._safe_run("startup_insights", self.sync_homey_insights)
         await self._safe_run("startup_poll", self.poll_once)
         await self._safe_run("startup_plan", lambda: self.replan_and_apply(force_fetch=True))
-        await self._safe_run("startup_homey_push", self.push_homey_state)
 
         self._tasks = [
             asyncio.create_task(self._poll_loop(), name="vp-poll-loop"),
             asyncio.create_task(self._quarter_planner_loop(), name="vp-planner-loop"),
-            asyncio.create_task(self._homey_push_loop(), name="vp-homey-loop"),
             asyncio.create_task(self._daily_maintenance_loop(), name="vp-daily-loop"),
             asyncio.create_task(self._watchdog_loop(), name="vp-watchdog-loop"),
         ]
@@ -601,24 +597,49 @@ class VenusPilotEngine:
             logger.exception("Error in %s: %s", label, exc)
             return False
 
-    async def _dispatch_post_lock(
+    # ------------------------------------------------------------------
+    # Live PV push & optional 15m backfill (POST /api/pv)
+    # ------------------------------------------------------------------
+    def _fresh_pv_w(self, *, now_mono: float | None = None) -> float | None:
+        if self.latest_pv_w is None or self._latest_pv_mono is None:
+            return None
+        ts_mono = now_mono if now_mono is not None else time.monotonic()
+        if (ts_mono - self._latest_pv_mono) <= self._pv_stale_after_s:
+            return self.latest_pv_w
+        return None
+
+    async def handle_pv_push(
         self,
         *,
-        should_push: bool = False,
-        pending_alerts: list[tuple[str, str, dict[str, Any]]] | None = None,
-    ) -> None:
-        """Dispatch Homey pushes and alerts strictly AFTER releasing `_plan_lock`."""
-        if should_push:
-            try:
-                await self.push_homey_state()
-            except Exception as exc:
-                logger.warning("Post-lock Homey state push failed: %s", exc)
-        if pending_alerts:
-            for event, msg, kwargs in pending_alerts:
-                try:
-                    await self.homey.send_alert(event, msg, **kwargs)
-                except Exception as exc:
-                    logger.warning("Post-lock Homey alert %r failed: %s", event, exc)
+        power_w: float | None = None,
+        slots: list[tuple[datetime, float]] | None = None,
+        now_utc: datetime | None = None,
+        now_mono: float | None = None,
+    ) -> dict[str, Any]:
+        """Accept live solar power and/or 15-minute historical PV slots via `POST /api/pv`."""
+        ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        ts_mono = now_mono if now_mono is not None else time.monotonic()
+
+        if power_w is not None:
+            self.latest_pv_w = float(power_w)
+            self.latest_pv_updated_at = ts_now
+            self._latest_pv_mono = ts_mono
+
+        slots_filled = 0
+        if slots:
+            slots_filled = await asyncio.to_thread(self.storage.backfill_pv_15m, slots)
+            logger.info(
+                "POST /api/pv backfilled %d/%d 15m PV slots",
+                slots_filled,
+                len(slots),
+                extra={"event": "pv_backfill"},
+            )
+
+        return {
+            "latest_pv_w": self.latest_pv_w,
+            "updated_at": self.latest_pv_updated_at.isoformat() if self.latest_pv_updated_at else None,
+            "slots_filled": slots_filled,
+        }
 
     # ------------------------------------------------------------------
     # EV webhook handler (immediate block on true, 30-60s debounce on false)
@@ -648,7 +669,7 @@ class VenusPilotEngine:
         await asyncio.to_thread(self._clear_ev_state_db, now_utc)
 
     async def handle_ev_event(self, *, charging: bool, power_w: float | None = None) -> dict[str, Any]:
-        """Handle incoming `POST /api/ev` from Homey Flow (serialized under `_plan_lock`).
+        """Handle incoming `POST /api/ev` (serialized under `_plan_lock`).
 
         - `charging=True`: cancels any pending release debounce and immediately
           triggers replan + mode switch (<1s).
@@ -656,8 +677,6 @@ class VenusPilotEngine:
           after `ev_release_debounce_s` (default 45s) so brief charger pauses do not cause
           mode flapping and restarts during debounce still release cleanly.
         """
-        should_push = False
-        pending_alerts: list[tuple[str, str, dict[str, Any]]] = []
         result: dict[str, Any]
         async with self._plan_lock:
             if power_w is not None:
@@ -689,8 +708,7 @@ class VenusPilotEngine:
                         self.ev_power_w,
                         extra={"event": "ev_pause"},
                     )
-                    _, _ = await self._replan_and_apply_locked(pending_alerts=pending_alerts)
-                    should_push = True
+                    await self._replan_and_apply_locked()
                 result = {
                     "ev_charging": True,
                     "debounce_pending": False,
@@ -707,8 +725,7 @@ class VenusPilotEngine:
                     }
                 elif delay_s <= 0:
                     await self._clear_ev_state_async(now_utc)
-                    _, _ = await self._replan_and_apply_locked(pending_alerts=pending_alerts)
-                    should_push = True
+                    await self._replan_and_apply_locked()
                     result = {
                         "ev_charging": False,
                         "debounce_pending": False,
@@ -738,14 +755,11 @@ class VenusPilotEngine:
                         "active_mode": self.active_mode.value,
                     }
 
-        await self._dispatch_post_lock(should_push=should_push, pending_alerts=pending_alerts)
         return result
 
     async def _debounced_ev_release(self, delay_s: float) -> None:
         try:
             await asyncio.sleep(max(0.0, delay_s))
-            released = False
-            pending_alerts: list[tuple[str, str, dict[str, Any]]] = []
             async with self._plan_lock:
                 if self.ev_charging and self.ev_release_at_utc is not None:
                     await self._clear_ev_state_async(datetime.now(timezone.utc))
@@ -754,9 +768,7 @@ class VenusPilotEngine:
                         delay_s,
                         extra={"event": "ev_resume"},
                     )
-                    _, _ = await self._replan_and_apply_locked(pending_alerts=pending_alerts)
-                    released = True
-            await self._dispatch_post_lock(should_push=released, pending_alerts=pending_alerts)
+                    await self._replan_and_apply_locked()
         except asyncio.CancelledError:
             pass
         except Exception as exc:
@@ -768,36 +780,19 @@ class VenusPilotEngine:
         now_utc: datetime | None = None,
         now_mono: float | None = None,
     ) -> bool:
-        """Prevent stuck EV_PAUSE AND catch missed EV-start webhooks via optional Homey polling.
+        """Prevent stuck EV_PAUSE via persisted debounce deadline and max pause timeout.
 
-        Returns `True` if EV state changed or a release debounce was newly scheduled.
+        Returns `True` if EV state changed.
         """
         ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        ts_mono = now_mono if now_mono is not None else time.monotonic()
+        _ = now_mono
 
-        # Idle EV-start polling fallback: catches missed `charging: true` webhooks (e.g. during Homey reboot)
         if not self.ev_charging:
-            if self.settings.homey.ev_device_id:
-                should_idle_poll = (
-                    self._last_ev_idle_poll_mono is None
-                    or (ts_mono - self._last_ev_idle_poll_mono)
-                    >= self.settings.homey.ev_idle_poll_interval_s
-                )
-                if should_idle_poll:
-                    self._last_ev_idle_poll_mono = ts_mono
-                    ev_active = await self.smarthome.poll_ev_charging(client=self._http)
-                    if ev_active is True:
-                        logger.warning(
-                            "Homey EV idle poll detected active charging (missed start webhook!) -> engaging EV_PAUSE"
-                        )
-                        await self.handle_ev_event(charging=True)
-                        return True
             return False
 
         # 0. Persisted debounce release deadline (survives container restarts during 45s debounce!)
         if self.ev_release_at_utc is not None and ts_now >= self.ev_release_at_utc:
             released = False
-            pending_alerts: list[tuple[str, str, dict[str, Any]]] = []
             async with self._plan_lock:
                 if self.ev_charging and self.ev_release_at_utc is not None and ts_now >= self.ev_release_at_utc:
                     if self._ev_release_task and not self._ev_release_task.done():
@@ -805,10 +800,9 @@ class VenusPilotEngine:
                         self._ev_release_task = None
                     logger.info("Persisted EV release deadline reached -> releasing EV_PAUSE and replanning")
                     await self._clear_ev_state_async(ts_now)
-                    _, _ = await self._replan_and_apply_locked(pending_alerts=pending_alerts)
+                    await self._replan_and_apply_locked()
                     released = True
             if released:
-                await self._dispatch_post_lock(should_push=True, pending_alerts=pending_alerts)
                 return True
 
         # 1. Hard max pause timeout (persisted across container restarts via `ev_charging_since`)
@@ -816,7 +810,6 @@ class VenusPilotEngine:
         if self.ev_charging_since is not None:
             elapsed_h = (ts_now - self.ev_charging_since).total_seconds() / 3600.0
             if elapsed_h >= max_h:
-                pending_alerts = []
                 async with self._plan_lock:
                     if self._ev_release_task and not self._ev_release_task.done():
                         self._ev_release_task.cancel()
@@ -826,34 +819,10 @@ class VenusPilotEngine:
                         "EV_PAUSE exceeded max timeout (%.1fh >= %.1fh); releasing and replanning",
                         elapsed_h,
                         max_h,
+                        extra={"event": "ev_pause_timeout"},
                     )
-                    _, _ = await self._replan_and_apply_locked(pending_alerts=pending_alerts)
-                pending_alerts.append(
-                    (
-                        "ev_pause_timeout",
-                        f"VenusPilot: EV_PAUSE automatically released after {max_h:.0f}h safety timeout.",
-                        {"now_utc": now_utc, "now_mono": now_mono},
-                    )
-                )
-                await self._dispatch_post_lock(should_push=True, pending_alerts=pending_alerts)
+                    await self._replan_and_apply_locked()
                 return True
-
-        # 2. Optional Homey EV charger stop-polling fallback (skip if release debounce already pending -> no livelock!)
-        if self.settings.homey.ev_device_id and self.ev_release_at_utc is None:
-            should_poll = (
-                self._last_ev_fallback_poll_mono is None
-                or (ts_mono - self._last_ev_fallback_poll_mono)
-                >= self.settings.homey.ev_poll_interval_s
-            )
-            if should_poll:
-                self._last_ev_fallback_poll_mono = ts_mono
-                ev_still_active = await self.smarthome.poll_ev_charging(client=self._http)
-                if ev_still_active is False:
-                    logger.info(
-                        "Homey EV polling fallback detected charger stopped; releasing EV_PAUSE via debounce"
-                    )
-                    await self.handle_ev_event(charging=False)
-                    return True
 
         return False
 
@@ -870,7 +839,6 @@ class VenusPilotEngine:
         target_soc_pct: int | None = None,
         force: bool = False,
     ) -> dict[str, Any]:
-        pending_alerts: list[tuple[str, str, dict[str, Any]]] = []
         result: dict[str, Any]
         async with self._plan_lock:
             self.modbus.reset_drift_circuit_breaker()
@@ -881,7 +849,7 @@ class VenusPilotEngine:
                     "Manual override cleared -> returning to AUTO",
                     extra={"event": "manual_override"},
                 )
-                _, _ = await self._replan_and_apply_locked(pending_alerts=pending_alerts)
+                await self._replan_and_apply_locked()
                 result = {
                     "override": None,
                     "active_mode": self.active_mode.value,
@@ -945,14 +913,13 @@ class VenusPilotEngine:
                         until.isoformat(),
                         extra={"event": "manual_override"},
                     )
-                await self._apply_current_command(pending_alerts=pending_alerts)
+                await self._apply_current_command()
                 result = {
                     "override": {"mode": parsed_mode.value, "until_utc": until.isoformat()},
                     "active_mode": self.active_mode.value,
                     "ev_charging_active": self.ev_charging,
                 }
 
-        await self._dispatch_post_lock(should_push=True, pending_alerts=pending_alerts)
         return result
 
     # ------------------------------------------------------------------
@@ -989,10 +956,9 @@ class VenusPilotEngine:
                     self._last_p1_stale_tick_mono = None
                     if self._p1_stale_alerted:
                         self._p1_stale_alerted = False
-                        await self.smarthome.send_alert(
-                            "p1_stale",
-                            "VenusPilot: Smart-meter data restored.",
-                            bypass_cooldown=True,
+                        logger.info(
+                            "Smart-meter data restored.",
+                            extra={"event": "p1_stale"},
                         )
                 else:
                     await self._track_p1_stale(now_mono, now_utc=now_utc)
@@ -1019,10 +985,11 @@ class VenusPilotEngine:
                         now_utc=counter_ts,
                     )
                 except sqlite3.Error as exc:
-                    logger.error("SQLite error flushing quarter %s: %s", old_acc.slot_start.isoformat(), exc)
-                    await self.homey.send_alert(
-                        "sqlite_error",
-                        f"VenusPilot: SQLite write error at quarter rollover: {exc}",
+                    logger.error(
+                        "SQLite error flushing quarter %s: %s",
+                        old_acc.slot_start.isoformat(),
+                        exc,
+                        extra={"event": "sqlite_error"},
                     )
                 carry_kwh = (
                     net_meter_kwh
@@ -1060,38 +1027,31 @@ class VenusPilotEngine:
                 self.latest_telemetry = telemetry
                 self.last_poll_success_at = now_utc
                 if self.modbus.consume_drift():
-                    drift_alerts: list[tuple[str, str, dict[str, Any]]] = []
                     async with self._plan_lock:
-                        await self._apply_current_command(pending_alerts=drift_alerts)
-                    await self._dispatch_post_lock(should_push=False, pending_alerts=drift_alerts)
+                        await self._apply_current_command()
             except Exception as exc:
                 logger.warning("Modbus poll failed: %s", exc)
 
             # Clear expired manual overrides within 30s instead of waiting for next quarter replan
             if self.override is not None and now_utc >= self.override.until_utc:
-                override_alerts: list[tuple[str, str, dict[str, Any]]] = []
-                override_changed = False
                 async with self._plan_lock:
                     if self.override is not None and now_utc >= self.override.until_utc:
-                        override_changed = await self._apply_current_command(
-                            pending_alerts=override_alerts
-                        )
-                await self._dispatch_post_lock(
-                    should_push=override_changed,
-                    pending_alerts=override_alerts,
-                )
+                        await self._apply_current_command()
 
             alert_down, alert_up = self.modbus.check_outage(now_mono=now_mono)
             if alert_down:
-                await self.homey.send_alert(
-                    "modbus_outage",
-                    f"VenusPilot: Marstek Modbus TCP ({self.settings.modbus.host}) unreachable (> {self.settings.modbus.outage_alert_after_s}s).",
+                self._alarm_battery_unreachable = True
+                logger.error(
+                    "Battery driver (%s) unreachable (> %ds).",
+                    self.settings.modbus.host,
+                    self.settings.modbus.outage_alert_after_s,
+                    extra={"event": "modbus_outage"},
                 )
             elif alert_up:
-                await self.homey.send_alert(
-                    "modbus_outage",
-                    "VenusPilot: Marstek Modbus TCP connection restored.",
-                    bypass_cooldown=True,
+                self._alarm_battery_unreachable = False
+                logger.info(
+                    "Battery driver connection restored.",
+                    extra={"event": "modbus_outage"},
                 )
 
             # Observe 100% balancing completion (monotonic!) & fixed-anchor RTE
@@ -1153,25 +1113,23 @@ class VenusPilotEngine:
                         now_utc=now_utc,
                     )
                 except (sqlite3.Error, ValueError) as exc:
-                    logger.error("Balance/RTE update error: %s", exc)
                     if isinstance(exc, sqlite3.Error):
-                        await self.homey.send_alert(
-                            "sqlite_error",
-                            f"VenusPilot: SQLite error during balance/RTE update: {exc}",
+                        logger.error(
+                            "SQLite error during balance/RTE update: %s",
+                            exc,
+                            extra={"event": "sqlite_error"},
                         )
+                    else:
+                        logger.error("Balance/RTE update error: %s", exc)
 
-            # 3. Check EV_PAUSE persisted release / timeout / optional Homey EV start+stop polling
+            # 3. Check EV_PAUSE persisted release / max-pause timeout
             try:
                 await self.check_ev_pause_safety(now_utc=now_utc, now_mono=now_mono)
             except Exception as exc:
                 logger.warning("EV pause safety check failed: %s", exc)
 
-            # 4. Optionally poll live PV power from smart-home adapter
-            pv_live_w: float | None = None
-            try:
-                pv_live_w = await self.smarthome.poll_live_pv_w(client=self._http)
-            except Exception as exc:
-                logger.warning("Smart-home live PV poll failed: %s", exc)
+            # 4. Use latest live PV power pushed via POST /api/pv (if fresh within 120s)
+            pv_live_w = self._fresh_pv_w(now_mono=now_mono)
 
             # 5. Accumulate in memory (flushed on quarter rollover & clean shutdown to minimize flash writes)
             self._accumulator.add(
@@ -1207,9 +1165,10 @@ class VenusPilotEngine:
         down_s = max(0.0, now_mono - self._p1_stale_since_mono)
         if down_s >= self.settings.p1_bridge.p1_stale_alert_after_s and not self._p1_stale_alerted:
             self._p1_stale_alerted = True
-            await self.homey.send_alert(
-                "p1_stale",
-                f"VenusPilot: No fresh P1 data received from p1-bridge (> {int(down_s)}s).",
+            logger.warning(
+                "No fresh P1 data received from p1-bridge (> %ds).",
+                int(down_s),
+                extra={"event": "p1_stale"},
             )
 
     # ------------------------------------------------------------------
@@ -1296,43 +1255,30 @@ class VenusPilotEngine:
     async def replan_and_apply(self, *, force_fetch: bool = False) -> PlanResult | None:
         # Run external HTTP fetches BEFORE acquiring `_plan_lock` so slow APIs never stall `POST /api/ev`
         await self._refresh_external_forecasts(force=force_fetch)
-        pending_alerts: list[tuple[str, str, dict[str, Any]]] = []
         async with self._plan_lock:
-            plan, should_push = await self._replan_and_apply_locked(pending_alerts=pending_alerts)
-        await self._dispatch_post_lock(should_push=should_push, pending_alerts=pending_alerts)
+            plan, _ = await self._replan_and_apply_locked()
         return plan
 
-    async def _replan_and_apply_locked(
-        self,
-        *,
-        pending_alerts: list[tuple[str, str, dict[str, Any]]] | None = None,
-    ) -> tuple[PlanResult | None, bool]:
+    async def _replan_and_apply_locked(self) -> tuple[PlanResult | None, bool]:
         now_utc = datetime.now(timezone.utc)
-        alerts_target = pending_alerts if pending_alerts is not None else []
         try:
             current_q = floor_quarter(now_utc)
             active_prices = [s for s in self._price_slots if s.start_utc >= current_q]
             if not active_prices:
+                self._alarm_epex_fallback = True
                 logger.warning(
                     "No active EPEX price slots available (cache exhausted); "
-                    "falling back to safe DISCHARGE (self-consumption)"
+                    "falling back to safe DISCHARGE (self-consumption)",
+                    extra={"event": "epex_cache_empty"},
                 )
                 await self._apply_command(
                     ModeCommand(
                         mode=BatteryMode.DISCHARGE,
                         reason="Fallback — no current EPEX prices available",
-                    ),
-                    pending_alerts=alerts_target,
+                    )
                 )
                 self.last_plan_at = now_utc
                 self._last_plan_at_mono = time.monotonic()
-                alerts_target.append(
-                    (
-                        "epex_cache_empty",
-                        "VenusPilot: EPEX price cache exhausted (>36h without prices); safely fell back to DISCHARGE.",
-                        {"now_utc": now_utc, "now_mono": time.monotonic()},
-                    )
-                )
                 return None, True
 
             cal = await asyncio.to_thread(self.storage.load_calibration, self.settings.calibration)
@@ -1376,27 +1322,24 @@ class VenusPilotEngine:
                     now_utc=now_utc,
                 )
             except (RuntimeError, ValueError) as exc:
+                self._alarm_planner_error = True
                 logger.error(
                     "LP planner failed (%s); falling back safely to DISCHARGE (self-consumption)",
                     exc,
+                    extra={"event": "planner_error"},
                 )
                 await self._apply_command(
                     ModeCommand(
                         mode=BatteryMode.DISCHARGE,
                         reason="Fallback — LP planner error",
-                    ),
-                    pending_alerts=alerts_target,
+                    )
                 )
                 self.last_plan_at = now_utc
                 self._last_plan_at_mono = time.monotonic()
-                alerts_target.append(
-                    (
-                        "planner_error",
-                        f"VenusPilot: LP planner error ({exc}); safely fell back to DISCHARGE.",
-                        {},
-                    )
-                )
                 return None, True
+
+            self._alarm_epex_fallback = False
+            self._alarm_planner_error = False
             if (
                 prev_plan is not None
                 and not prev_plan.tomorrow_available
@@ -1439,7 +1382,7 @@ class VenusPilotEngine:
                 except sqlite3.Error as exc:
                     logger.error("SQLite error persisting planned quarter: %s", exc)
 
-            mode_changed = await self._apply_current_command(pending_alerts=alerts_target)
+            mode_changed = await self._apply_current_command()
             return plan, mode_changed
         finally:
             # Always record planner loop liveness attempt (even on unexpected SQLite/LP errors)
@@ -1447,12 +1390,8 @@ class VenusPilotEngine:
             self.last_plan_attempt_at = attempt_now
             self._last_plan_attempt_mono = time.monotonic()
 
-    async def _apply_current_command(
-        self,
-        *,
-        pending_alerts: list[tuple[str, str, dict[str, Any]]] | None = None,
-    ) -> bool:
-        """Apply either manual override or active plan slot to Marstek Modbus.
+    async def _apply_current_command(self) -> bool:
+        """Apply either manual override or active plan slot to the battery driver.
 
         Returns `True` if the active mode changed.
         """
@@ -1481,46 +1420,37 @@ class VenusPilotEngine:
         else:
             return False
 
-        return await self._apply_command(cmd, pending_alerts=pending_alerts)
+        return await self._apply_command(cmd)
 
-    async def _apply_command(
-        self,
-        cmd: ModeCommand,
-        *,
-        pending_alerts: list[tuple[str, str, dict[str, Any]]] | None = None,
-    ) -> bool:
-        """Apply a concrete ModeCommand to Modbus and update state/telemetry."""
+    async def _apply_command(self, cmd: ModeCommand) -> bool:
+        """Apply a concrete ModeCommand to the battery driver and update state/telemetry."""
         now_utc = datetime.now(timezone.utc)
         prev_mode = self.active_mode
-
-        async def _emit_alert(event: str, msg: str, **kwargs: Any) -> None:
-            if pending_alerts is not None:
-                pending_alerts.append((event, msg, kwargs))
-            else:
-                await self.homey.send_alert(event, msg, **kwargs)
 
         try:
             verified_ok, _ = await self.modbus.apply_mode(cmd)
         except Exception as exc:
-            logger.error("Failed to apply Modbus mode %s: %s", cmd.mode.value, exc)
-            await _emit_alert(
-                "modbus_write_error",
-                f"VenusPilot: Modbus write error for mode {cmd.mode.value}: {exc}",
+            logger.error(
+                "Failed to apply battery mode %s: %s",
+                cmd.mode.value,
+                exc,
+                extra={"event": "modbus_write_error"},
             )
             return False
 
         if not verified_ok:
             if self.modbus.consume_drift_circuit_alert():
-                await _emit_alert(
-                    "modbus_drift_circuit_open",
-                    f"CRITICAL VenusPilot: Modbus read-back failed 3x in a row for {cmd.mode.value}; "
+                logger.critical(
+                    "Battery read-back failed 3x in a row for %s; "
                     "drift circuit breaker OPEN (60m pause to protect flash/EEPROM).",
-                    bypass_cooldown=True,
+                    cmd.mode.value,
+                    extra={"event": "modbus_drift_circuit_open"},
                 )
             else:
-                await _emit_alert(
-                    "modbus_verify_error",
-                    f"VenusPilot: Modbus read-back verification failed for mode {cmd.mode.value}.",
+                logger.warning(
+                    "Battery read-back verification failed for mode %s.",
+                    cmd.mode.value,
+                    extra={"event": "modbus_verify_error"},
                 )
             return False
 
@@ -1551,17 +1481,8 @@ class VenusPilotEngine:
         return self.active_mode != prev_mode
 
     # ------------------------------------------------------------------
-    # Homey Insights sync (03:10) & Daily Calibration (03:15)
+    # Daily Calibration (03:15) & Backup (03:20)
     # ------------------------------------------------------------------
-    async def sync_homey_insights(self) -> None:
-        grid_rows, pv_rows = await self.smarthome.fetch_history_7d(client=self._http)
-        if grid_rows:
-            inserted = await asyncio.to_thread(self.storage.backfill_insights_grid, grid_rows)
-            logger.info("Smart-home 7d grid backfill: %d rows fetched, %d filled", len(grid_rows), inserted)
-        if pv_rows:
-            updated = await asyncio.to_thread(self.storage.backfill_insights_pv, pv_rows)
-            logger.info("Smart-home 7d PV backfill: %d rows fetched, %d filled", len(pv_rows), updated)
-
     async def run_daily_calibration(self, *, target_day: str | None = None) -> None:
         now_utc = datetime.now(timezone.utc)
         local_yesterday = (now_utc.astimezone(self.tz).date() - timedelta(days=1)).strftime("%Y-%m-%d")
@@ -1645,7 +1566,7 @@ class VenusPilotEngine:
         )
 
     # ------------------------------------------------------------------
-    # Homey AVD Push & Status Snapshot
+    # Status, Alarms & Schedule Snapshots
     # ------------------------------------------------------------------
     def compute_today_savings(self) -> float:
         now_local = datetime.now(self.tz)
@@ -1658,33 +1579,26 @@ class VenusPilotEngine:
         savings, _, _ = compute_savings_eur(rows)
         return round(savings, 2)
 
-    def _load_homey_push_snapshot(self) -> tuple[Any, float]:
-        cal = self.storage.load_calibration(self.settings.calibration)
-        savings = self.compute_today_savings()
-        return cal, savings
-
-    async def push_homey_state(self) -> None:
-        tel = self.latest_telemetry
-        if tel is None:
-            logger.debug("Skipping Homey AVD push: no Modbus telemetry received yet")
-            return
-        cal, savings_today = await asyncio.to_thread(self._load_homey_push_snapshot)
-        mode_label = (
-            f"SHADOW: {self.active_mode.value}"
-            if self.settings.modbus.dry_run
-            else self.active_mode.value
-        )
-        await self.smarthome.push_status(
-            StatusSnapshot(
-                soc_pct=tel.soc_filtered_pct,
-                power_w=tel.ac_power_w,
-                mode_label=mode_label,
-                base_load_w=cal.base_load_w,
-                pv_factor=cal.pv_factor,
-                rte_pct=cal.measured_rte * 100.0,
-                savings_today_eur=savings_today,
-            )
-        )
+    def alarms_dict(self) -> dict[str, bool]:
+        battery_unreachable = self._alarm_battery_unreachable
+        circuit_breaker_open = bool(self.modbus.drift_circuit_open)
+        meter_stale = bool(self._p1_stale_alerted)
+        epex_fallback = self._alarm_epex_fallback
+        planner_error = self._alarm_planner_error
+        return {
+            "any_active": (
+                battery_unreachable
+                or circuit_breaker_open
+                or meter_stale
+                or epex_fallback
+                or planner_error
+            ),
+            "battery_unreachable": battery_unreachable,
+            "circuit_breaker_open": circuit_breaker_open,
+            "meter_stale": meter_stale,
+            "epex_fallback": epex_fallback,
+            "planner_error": planner_error,
+        }
 
     def _days_since_balance(self, last_full_balance_at: datetime | None) -> float | None:
         if last_full_balance_at is None:
@@ -1719,6 +1633,7 @@ class VenusPilotEngine:
             ),
             "circuit_breaker_open": self.modbus.drift_circuit_open,
             "days_since_balance": days_since_bal,
+            "alarms": self.alarms_dict(),
             "battery": {
                 "soc_pct": tel.soc_filtered_pct if tel else None,
                 "soc_raw_pct": tel.soc_raw_pct if tel else None,
@@ -1937,42 +1852,12 @@ class VenusPilotEngine:
                 logger.exception("Unhandled error in _quarter_planner_loop: %s", exc)
                 await asyncio.sleep(5.0)
 
-    async def _homey_push_loop(self) -> None:
-        while not self._stop_event.is_set():
-            try:
-                try:
-                    await asyncio.wait_for(
-                        self._stop_event.wait(),
-                        timeout=float(self.settings.homey.push_interval_s),
-                    )
-                except asyncio.TimeoutError:
-                    await self._safe_run("push_homey_state", self.push_homey_state)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.exception("Unhandled error in _homey_push_loop: %s", exc)
-                await asyncio.sleep(5.0)
-
     async def _daily_maintenance_loop(self) -> None:
-        """Run Homey Insights sync at 03:10 local and calibration+summary at 03:15 local."""
+        """Run daily calibration+summary at 03:15 local and WAL-safe backup at 03:20 local."""
         while not self._stop_event.is_set():
             try:
                 local_now = datetime.now(self.tz)
                 today_key = local_now.strftime("%Y-%m-%d")
-
-                if (
-                    local_now.hour == 3
-                    and local_now.minute >= 10
-                    and self._last_insights_day != today_key
-                ):
-                    if await self._safe_run("daily_insights_sync", self.sync_homey_insights):
-                        self._last_insights_day = today_key
-                        try:
-                            await asyncio.to_thread(
-                                self.storage.set_state, "last_insights_day", value_text=today_key
-                            )
-                        except sqlite3.Error as exc:
-                            logger.error("SQLite error saving last_insights_day: %s", exc)
 
                 if (
                     local_now.hour == 3

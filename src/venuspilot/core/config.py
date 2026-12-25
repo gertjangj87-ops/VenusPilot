@@ -148,13 +148,6 @@ class MeterConfig(BaseModel):
     options: dict[str, Any] = Field(default_factory=dict)
 
 
-class SmartHomeConfig(BaseModel):
-    """Modular smart-home / notification adapter selection."""
-
-    type: str = "homey"
-    options: dict[str, Any] = Field(default_factory=dict)
-
-
 class PlannerConfig(BaseModel):
     horizon_quarters: int = Field(default=144, ge=4, le=192)
     mode_threshold_kwh: float = Field(default=0.025, ge=0.0)
@@ -332,43 +325,6 @@ class P1BridgeConfig(BaseModel):
     p1_stale_alert_after_s: float = Field(default=60.0, gt=5.0)
 
 
-class HomeyAvdCapabilitiesConfig(BaseModel):
-    soc: str = "measure_battery"
-    power: str = "measure_power"
-    mode: str = "string_mode"
-    base_load: str = "number_base_load"
-    pv_factor: str = "number_pv_factor"
-    rte: str = "number_rte"
-    savings_today: str = "number_savings_today"
-
-
-class HomeyInsightsConfig(BaseModel):
-    grid_power_uri: str = ""
-    grid_power_id: str = ""
-    pv_power_uri: str = ""
-    pv_power_id: str = ""
-    pv_live_device_id: str = ""
-    pv_live_capability: str = "measure_power"
-
-
-class HomeyConfig(BaseModel):
-    base_url: str = ""
-    api_key: str = ""
-    avd_device_id: str = ""
-    push_interval_s: int = Field(default=60, ge=15)
-    homey_webhook_path: str = "/webhook"
-    alert_webhook_event: str = "venuspilot_alert"
-    alert_cooldown_s: int = Field(default=1800, ge=60)
-    homey_power_invert_sign: bool = False
-    ev_device_id: str = ""
-    ev_power_capability: str = "measure_power"
-    ev_active_threshold_w: float = Field(default=500.0, ge=0.0)
-    ev_poll_interval_s: int = Field(default=600, ge=60)
-    ev_idle_poll_interval_s: int = Field(default=180, ge=30)
-    avd_capabilities: HomeyAvdCapabilitiesConfig = Field(default_factory=HomeyAvdCapabilitiesConfig)
-    insights: HomeyInsightsConfig = Field(default_factory=HomeyInsightsConfig)
-
-
 class ApiConfig(BaseModel):
     host: str = "0.0.0.0"
     port: int = Field(default=8080, ge=1, le=65535)
@@ -390,7 +346,6 @@ class Settings(BaseModel):
     prices: PricesConfig = Field(default_factory=PricesConfig)
     solar: SolarConfig = Field(default_factory=SolarConfig)
     meter: MeterConfig = Field(default_factory=MeterConfig)
-    smarthome: SmartHomeConfig = Field(default_factory=SmartHomeConfig)
     planner: PlannerConfig = Field(default_factory=PlannerConfig)
     calibration: CalibrationConfig = Field(default_factory=CalibrationConfig)
     api: ApiConfig = Field(default_factory=ApiConfig)
@@ -401,13 +356,12 @@ class Settings(BaseModel):
     tariff: TariffConfig = Field(default_factory=TariffConfig)
     modbus: ModbusConfig = Field(default_factory=ModbusConfig)
     p1_bridge: P1BridgeConfig = Field(default_factory=P1BridgeConfig)
-    homey: HomeyConfig = Field(default_factory=HomeyConfig)
 
     @model_validator(mode="before")
     @classmethod
     def _normalize_modular_and_legacy_sections(cls, data: Any) -> Any:
-        """Keep modular `prices`/`solar`/`meter`/`smarthome`/`battery.driver` and legacy
-        `tariff`/`pv_planes`/`p1_bridge`/`homey`/`modbus` sections seamlessly synchronized."""
+        """Keep modular `prices`/`solar`/`meter`/`battery.driver` and legacy
+        `tariff`/`pv_planes`/`p1_bridge`/`modbus` sections seamlessly synchronized."""
         if not isinstance(data, dict):
             return data
         out = dict(data)
@@ -458,16 +412,6 @@ class Settings(BaseModel):
             if "p1_stale_alert_after_s" in p1b:
                 m_copy["stale_alert_after_s"] = p1b["p1_stale_alert_after_s"]
             out["meter"] = m_copy
-
-        # 5. SmartHome <-> homey sync
-        sh = out.get("smarthome")
-        if isinstance(sh, dict) and "homey" not in out and sh.get("type", "homey") == "homey":
-            opts = sh.get("options") if isinstance(sh.get("options"), dict) else {}
-            # Allow flat Homey keys directly under `smarthome:` as well as under `smarthome.options:`
-            homey_keys = {k: v for k, v in sh.items() if k not in {"type", "options"}}
-            merged_homey = {**homey_keys, **opts}
-            if merged_homey:
-                out["homey"] = merged_homey
 
         return out
 
@@ -522,8 +466,6 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         settings.solar.type = v.strip()
     if v := os.getenv("METER_TYPE"):
         settings.meter.type = v.strip()
-    if v := os.getenv("SMARTHOME_TYPE"):
-        settings.smarthome.type = v.strip()
     if (v := os.getenv("DRY_RUN")) is not None and v != "":
         settings.modbus.dry_run = _parse_bool(v)
         settings.battery.driver["dry_run"] = settings.modbus.dry_run
@@ -533,7 +475,7 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         settings.modbus.port = int(v)
     if v := os.getenv("MARSTEK_UNIT_ID"):
         settings.modbus.unit_id = int(v)
-    if v := os.getenv("HOMEY_DONGLE_WS_URL"):
+    if v := (os.getenv("P1_DONGLE_WS_URL") or os.getenv("HOMEY_DONGLE_WS_URL")):
         settings.p1_bridge.dongle_ws_url = v
     if v := os.getenv("P1_BRIDGE_URL"):
         settings.p1_bridge.venuspilot_p1_url = v
@@ -547,14 +489,6 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         if mode_val not in {"503", "zero"}:
             raise ValueError(f"Invalid P1_STALE_HTTP_MODE={v!r}; expected '503' or 'zero'")
         settings.p1_bridge.stale_http_mode = mode_val  # type: ignore[assignment]
-    if v := os.getenv("HOMEY_BASE_URL"):
-        settings.homey.base_url = v.rstrip("/")
-    if v := os.getenv("HOMEY_API_KEY"):
-        settings.homey.api_key = v
-    if v := os.getenv("HOMEY_AVD_DEVICE_ID"):
-        settings.homey.avd_device_id = v
-    if v := os.getenv("HOMEY_WEBHOOK_PATH"):
-        settings.homey.homey_webhook_path = v
     if v := os.getenv("WEBHOOK_SECRET"):
         settings.api.webhook_secret = v
     if v := os.getenv("API_HOST"):

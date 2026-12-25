@@ -1,8 +1,8 @@
-"""Lightweight adapter registry for batteries, prices, solar, meters, and smart-home.
+"""Lightweight adapter registry for batteries, prices, solar, and smart meters.
 
 Contributors register new adapters in their own package using the category decorators
 (`@register_battery`, `@register_price`, `@register_solar`, `@register_meter`,
-`@register_p1_source`, `@register_smarthome`) without modifying any file in `core/`.
+`@register_p1_source`) without modifying any file in `core/`.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from venuspilot.core.config import Settings
 
 logger = logging.getLogger("venuspilot.adapters.registry")
 
-AdapterCategory = Literal["battery", "price", "solar", "meter", "p1_source", "smarthome"]
+AdapterCategory = Literal["battery", "price", "solar", "meter", "p1_source"]
 SupportTier = Literal["core", "community", "experimental"]
 
 
@@ -38,7 +38,6 @@ _REGISTRY: dict[AdapterCategory, dict[str, AdapterMeta]] = {
     "solar": {},
     "meter": {},
     "p1_source": {},
-    "smarthome": {},
 }
 
 _BUILTIN_MODULES: tuple[str, ...] = (
@@ -49,8 +48,6 @@ _BUILTIN_MODULES: tuple[str, ...] = (
     "venuspilot.adapters.solar.none",
     "venuspilot.adapters.meters.p1_bridge_http",
     "venuspilot.adapters.meters.dsmr_bridge.sources.homey_dongle_ws",
-    "venuspilot.adapters.smarthome.homey",
-    "venuspilot.adapters.smarthome.none",
 )
 
 _builtins_loaded = False
@@ -115,10 +112,6 @@ def register_p1_source(name: str, *, description: str = "", tier: SupportTier = 
     return register_adapter("p1_source", name, description=description, tier=tier)
 
 
-def register_smarthome(name: str, *, description: str = "", tier: SupportTier = "community") -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    return register_adapter("smarthome", name, description=description, tier=tier)
-
-
 def list_adapters(category: AdapterCategory | None = None) -> dict[str, list[AdapterMeta]]:
     """List all registered adapters grouped by category."""
     ensure_builtins_loaded()
@@ -165,8 +158,3 @@ def create_meter_provider(settings: Settings, **kwargs: Any) -> Any:
 def create_p1_source(source_type: str, *args: Any, **kwargs: Any) -> Any:
     meta = _resolve("p1_source", source_type)
     return meta.factory(*args, **kwargs)
-
-
-def create_smarthome_adapter(settings: Settings, **kwargs: Any) -> Any:
-    meta = _resolve("smarthome", settings.smarthome.type)
-    return meta.factory(settings, **kwargs)
