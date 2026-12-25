@@ -11,6 +11,7 @@ Coordinates:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import os
@@ -396,6 +397,7 @@ class VenusPilotEngine:
         self._balanced_local_day: str | None = None
         self._last_calibration_day: str | None = self.storage.get_state_text("last_calibration_day")
         self._last_backup_day: str | None = self.storage.get_state_text("last_backup_day")
+        self._restore_simulator_state_sync()
         self._stop_event = asyncio.Event()
         self._os_watchdog_stop = threading.Event()
         self._os_watchdog_thread: threading.Thread | None = None
@@ -587,6 +589,7 @@ class VenusPilotEngine:
         self._tasks.clear()
         try:
             self._persist_balance_progress_if_changed(force=True)
+            self._persist_simulator_state_sync()
             self._flush_daily_counters_sync()
             self._accumulator.flush(self.storage, final=False)
         except sqlite3.Error as exc:
@@ -616,6 +619,41 @@ class VenusPilotEngine:
             return
         self.storage.set_state("balance_high_soc_elapsed_s", value_num=cur_s, now_utc=now_utc)
         self._persisted_balance_elapsed_s = cur_s
+
+    def _restore_simulator_state_sync(self) -> None:
+        if not getattr(self.battery.capabilities, "is_simulated", False):
+            return
+        restore_fn = getattr(self.battery, "restore_state", None)
+        if restore_fn is None:
+            return
+        raw = self.storage.get_state_text("simulator_state_json")
+        if not raw:
+            return
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                restore_fn(parsed)
+                logger.info(
+                    "Restored simulated battery state from SQLite (SoC=%.1f%%, chg=%.3f kWh, dis=%.3f kWh)",
+                    float(parsed.get("soc_pct", 0.0)),
+                    float(parsed.get("total_charge_kwh", 0.0)),
+                    float(parsed.get("total_discharge_kwh", 0.0)),
+                )
+        except (ValueError, TypeError) as exc:
+            logger.warning("Ignoring invalid persisted simulator_state_json: %s", exc)
+
+    def _persist_simulator_state_sync(self, *, now_utc: datetime | None = None) -> None:
+        if not getattr(self.battery.capabilities, "is_simulated", False):
+            return
+        export_fn = getattr(self.battery, "export_state", None)
+        if export_fn is None:
+            return
+        state = export_fn()
+        self.storage.set_state(
+            "simulator_state_json",
+            value_text=json.dumps(state, sort_keys=True),
+            now_utc=now_utc,
+        )
 
     async def _safe_run(self, label: str, coro_factory: Any) -> bool:
         try:
@@ -1022,6 +1060,8 @@ class VenusPilotEngine:
                 logger.debug("Meter poll error: %s", exc)
                 await self._track_p1_stale(now_mono, now_utc=now_utc)
 
+            is_sim = bool(getattr(self.battery.capabilities, "is_simulated", False))
+
             if current_q != self._accumulator.slot_start:
                 old_acc = self._accumulator
                 counter_snapshot, counter_ts = self._snapshot_daily_counters(now_utc)
@@ -1030,7 +1070,7 @@ class VenusPilotEngine:
                         old_acc.flush,
                         self.storage,
                         final=True,
-                        closing_net_meter_kwh=net_meter_kwh,
+                        closing_net_meter_kwh=None if is_sim else net_meter_kwh,
                         closing_ts=now_utc,
                         closing_mono=now_mono,
                     )
@@ -1040,6 +1080,8 @@ class VenusPilotEngine:
                         max_days=3,
                         now_utc=counter_ts,
                     )
+                    if is_sim:
+                        await asyncio.to_thread(self._persist_simulator_state_sync, now_utc=now_utc)
                 except sqlite3.Error as exc:
                     logger.error(
                         "SQLite error flushing quarter %s: %s",
@@ -1048,9 +1090,13 @@ class VenusPilotEngine:
                         extra={"event": "sqlite_error"},
                     )
                 carry_kwh = (
-                    net_meter_kwh
-                    if net_meter_kwh is not None
-                    else old_acc.end_net_meter_kwh
+                    None
+                    if is_sim
+                    else (
+                        net_meter_kwh
+                        if net_meter_kwh is not None
+                        else old_acc.end_net_meter_kwh
+                    )
                 )
                 carry_ts = (
                     now_utc
@@ -1079,6 +1125,10 @@ class VenusPilotEngine:
             # 2. Poll configured BatteryDriver (skip cleanly in pre-hardware standby)
             telemetry: BatteryTelemetry | None = None
             if self.battery.is_configured:
+                if is_sim:
+                    update_grid = getattr(self.battery, "update_grid_context", None)
+                    if update_grid is not None:
+                        update_grid(grid_w)
                 try:
                     telemetry = await self.modbus.poll(now_utc=now_utc, now_mono=now_mono)
                     self.latest_telemetry = telemetry
@@ -1116,6 +1166,13 @@ class VenusPilotEngine:
                         if self.override is not None and now_utc >= self.override.until_utc:
                             await self._apply_current_command()
 
+            # Digital-twin grid adjustment: real P1 meter does not include simulated battery power
+            effective_grid_w = (
+                grid_w + float(telemetry.ac_power_w)
+                if (is_sim and grid_w is not None and telemetry is not None)
+                else grid_w
+            )
+
             # Observe 100% balancing completion (monotonic!) & fixed-anchor RTE
             if telemetry is not None:
                 try:
@@ -1123,7 +1180,7 @@ class VenusPilotEngine:
                     soft_bal, hard_bal = self.modbus.balance_monitor.status(
                         cal.last_full_balance_at, now_utc=now_utc
                     )
-                    pv_surplus_w = max(0.0, -(grid_w or 0.0)) + max(0.0, float(telemetry.ac_power_w))
+                    pv_surplus_w = max(0.0, -(effective_grid_w or 0.0)) + max(0.0, float(telemetry.ac_power_w))
                     is_charging_ctx = self.active_mode == BatteryMode.CHARGE or (
                         self.active_mode in {BatteryMode.HOLD, BatteryMode.DISCHARGE}
                         and pv_surplus_w > 100.0
@@ -1191,14 +1248,14 @@ class VenusPilotEngine:
 
             # 5. Accumulate in memory (flushed on quarter rollover & clean shutdown to minimize flash writes)
             self._accumulator.add(
-                grid_w=grid_w,
+                grid_w=effective_grid_w,
                 pv_w=pv_live_w,
                 batt_ac_w=float(telemetry.ac_power_w) if telemetry else None,
                 soc_pct=telemetry.soc_filtered_pct if telemetry else None,
                 chg_kwh=telemetry.total_charge_kwh if telemetry else None,
                 dis_kwh=telemetry.total_discharge_kwh if telemetry else None,
                 ev_charging=self.ev_charging,
-                net_meter_kwh=net_meter_kwh,
+                net_meter_kwh=None if is_sim else net_meter_kwh,
                 sample_ts=now_utc,
                 sample_mono=now_mono,
             )
@@ -1817,10 +1874,16 @@ class VenusPilotEngine:
             if (isinstance(p1, dict) and p1.get("power_w") is not None and math.isfinite(float(p1["power_w"])))
             else None
         )
+        is_sim = bool(getattr(self.battery.capabilities, "is_simulated", False))
         batt_ac_w: float = float(tel.ac_power_w) if tel is not None else 0.0
         home_net_load_w: float | None = None
+        simulated_grid_w: float | None = None
         if grid_w is not None:
-            if pv_w is not None:
+            if is_sim:
+                # Real P1 does not physically include the virtual battery, so house load is grid_w (+ pv_w)
+                home_net_load_w = round(grid_w + pv_w, 1) if pv_w is not None else round(grid_w, 1)
+                simulated_grid_w = round(grid_w + batt_ac_w, 1)
+            elif pv_w is not None:
                 home_net_load_w = round(grid_w + pv_w - batt_ac_w, 1)
             else:
                 home_net_load_w = round(grid_w - batt_ac_w, 1)
@@ -1844,11 +1907,13 @@ class VenusPilotEngine:
             "circuit_breaker_open": self.modbus.drift_circuit_open,
             "alarms": self.alarms_dict(),
             "p1": p1,
+            "simulated_grid_w": simulated_grid_w,
             "latest_pv_w": pv_w,
             "home_net_load_w": home_net_load_w,
             "home_load_includes_pv": pv_w is not None,
             "battery": {
                 "configured": self.battery.is_configured,
+                "simulated": is_sim,
                 "soc_pct": tel.soc_filtered_pct if tel else None,
                 "ac_power_w": tel.ac_power_w if tel else None,
                 "voltage_v": tel.battery_voltage_v if tel else None,
@@ -1884,6 +1949,7 @@ class VenusPilotEngine:
             "alarms": self.alarms_dict(),
             "battery": {
                 "configured": self.battery.is_configured,
+                "simulated": bool(getattr(self.battery.capabilities, "is_simulated", False)),
                 "soc_pct": tel.soc_filtered_pct if tel else None,
                 "soc_raw_pct": tel.soc_raw_pct if tel else None,
                 "ac_power_w": tel.ac_power_w if tel else None,
@@ -1950,6 +2016,7 @@ class VenusPilotEngine:
             "load_profile_w": cal.load_profile_w,
             "days_since_balance": days_since_bal,
             "battery": {
+                "simulated": bool(getattr(self.battery.capabilities, "is_simulated", False)),
                 "soc_pct": tel.soc_filtered_pct if tel else None,
                 "ac_power_w": tel.ac_power_w if tel else None,
             },

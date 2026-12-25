@@ -247,6 +247,7 @@ class HealthResponse(BaseModel):
 
 class BatteryStatusModel(BaseModel):
     configured: bool | None = Field(default=None, description="True when a battery driver host/simulator is configured.")
+    simulated: bool | None = Field(default=None, description="True when running with the in-memory virtual simulator battery.")
     soc_pct: float | None = Field(default=None, description="Glitch-filtered battery State of Charge (%).")
     soc_raw_pct: float | None = Field(default=None, description="Raw battery SoC (%).")
     ac_power_w: int | None = Field(default=None, description="Inverter AC power in Watts (+ charging / - discharging).")
@@ -291,6 +292,7 @@ class LiveResponse(BaseModel):
     circuit_breaker_open: bool = Field(..., description="True when battery drift circuit breaker is OPEN.")
     alarms: AlarmsStatusModel = Field(..., description="Structured operational alarm flags.")
     p1: dict[str, Any] | None = Field(..., description="Fresh 1-second smart-meter snapshot (or cached fallback).")
+    simulated_grid_w: float | None = Field(default=None, description="Effective net grid power (W) including the simulated battery (only when `battery.simulated=true`).")
     latest_pv_w: float | None = Field(default=None, description="Latest live solar power pushed via POST /api/pv (W), or null if stale/absent.")
     home_net_load_w: float | None = Field(default=None, description="Derived net home load (W).")
     home_load_includes_pv: bool = Field(..., description="True when `latest_pv_w` is included in `home_net_load_w`.")

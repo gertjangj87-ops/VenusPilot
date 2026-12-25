@@ -272,17 +272,20 @@
       return node;
     }
 
-    function renderFlow(gridW, homeW, battW, battSoc, battConfigured, pvW) {
+    function renderFlow(gridW, homeW, battW, battSoc, battConfigured, pvW, battSimulated) {
       const svg = document.getElementById("flow-svg");
       svg.replaceChildren();
 
       const hasPv = pvW !== null && pvW !== undefined && Number.isFinite(Number(pvW));
+      const battLabel = battSimulated
+        ? `Battery Sim (${battSoc != null ? Math.round(battSoc) + "%" : "—"})`
+        : (battConfigured ? `Battery (${battSoc != null ? Math.round(battSoc) + "%" : "—"})` : "Battery (Standby)");
       const nodes = [
-        { x: 40, y: 26, w: 150, h: 60, title: "Grid (P1)", val: fmtW(gridW), stroke: (gridW != null && gridW < 0) ? "#10b981" : "#f97316" },
+        { x: 40, y: 26, w: 150, h: 60, title: battSimulated ? "Grid (Sim)" : "Grid (P1)", val: fmtW(gridW), stroke: (gridW != null && gridW < 0) ? "#10b981" : "#f97316" },
         { x: 305, y: 26, w: 150, h: 60, title: "Home", val: fmtAbsW(homeW), stroke: "#38bdf8" },
         {
           x: 570, y: 26, w: 150, h: 60,
-          title: battConfigured ? `Battery (${battSoc != null ? Math.round(battSoc) + "%" : "—"})` : "Battery (Standby)",
+          title: battLabel,
           val: battConfigured ? fmtW(battW) : "Not connected",
           stroke: battConfigured ? ((battW != null && battW > 0) ? "#3b82f6" : "#10b981") : "#475569"
         }
@@ -489,15 +492,18 @@
 
         const batt = d.battery || {};
         const battCfg = Boolean(batt.configured);
+        const battSim = Boolean(batt.simulated);
         const battW = (battCfg && batt.ac_power_w != null) ? Number(batt.ac_power_w) : null;
         const battSoc = (battCfg && batt.soc_pct != null) ? Number(batt.soc_pct) : null;
+        const flowGridW = (battSim && d.simulated_grid_w != null) ? Number(d.simulated_grid_w) : gridW;
         document.getElementById("batt-age").textContent = (battCfg && batt.age_s != null) ? `${Math.round(batt.age_s)}s ago` : "";
         if (!battCfg || battSoc === null) {
           document.getElementById("val-batt").textContent = "—";
           document.getElementById("sub-batt").textContent = battCfg ? "Waiting for battery poll" : "No battery connected (standby)";
         } else {
           document.getElementById("val-batt").textContent = `${battSoc.toFixed(1)}% · ${fmtW(battW)}`;
-          document.getElementById("sub-batt").textContent = batt.voltage_v != null ? `DC ${Number(batt.voltage_v).toFixed(2)} V` : "Connected";
+          const dcText = batt.voltage_v != null ? `DC ${Number(batt.voltage_v).toFixed(2)} V` : "Connected";
+          document.getElementById("sub-batt").textContent = battSim ? `Simulated · ${dcText}` : dcText;
         }
 
         const homeW = d.home_net_load_w != null ? Number(d.home_net_load_w) : null;
@@ -508,7 +514,7 @@
 
         document.getElementById("val-mode").textContent = d.active_mode || "—";
         const modeNotes = [];
-        if (d.dry_run) modeNotes.push("Shadow Mode (zero writes)");
+        if (d.dry_run) modeNotes.push(battSim ? "Shadow Mode (virtual battery active)" : "Shadow Mode (zero writes)");
         if (d.ev_charging) modeNotes.push(`EV active (${Math.round(d.ev_power_w || 0)} W)`);
         if (d.override_active && d.override) modeNotes.push(`Override: ${d.override.mode}`);
         document.getElementById("sub-mode").textContent = modeNotes.length ? modeNotes.join(" · ") : "Automatic LP schedule";
@@ -519,9 +525,9 @@
         document.getElementById("cnt-exp-t2").textContent = fmtKwh(p1 && p1.export_t2_kwh);
 
         renderAlarms(d.alarms);
-        renderFlow(gridW, homeW, battW, battSoc, battCfg, d.latest_pv_w);
+        renderFlow(flowGridW, homeW, battW, battSoc, battCfg, d.latest_pv_w, battSim);
 
-        history.push({ ts: Date.now(), gridW, battW });
+        history.push({ ts: Date.now(), gridW: flowGridW, battW });
         if (history.length > MAX_POINTS) history.shift();
         renderRollingChart();
 
