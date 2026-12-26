@@ -1359,6 +1359,10 @@ async def test_api_status_today_summary_and_live_pv_charging(tmp_path) -> None:
             )
 
         st = client.get("/api/status").json()
+        assert st["battery"]["type"] == settings.battery.type
+        assert st["battery"]["min_soc_pct"] == settings.battery.min_soc_pct
+        assert st["battery"]["max_soc_pct"] == settings.battery.max_soc_pct
+        assert st["battery"]["usable_capacity_kwh"] == settings.battery.usable_capacity_kwh
         today = st["today"]
         assert today["charged_kwh"] == pytest.approx(0.40, abs=1e-6)
         assert today["discharged_kwh"] == pytest.approx(0.20, abs=1e-6)

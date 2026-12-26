@@ -249,8 +249,12 @@ class HealthResponse(BaseModel):
 
 
 class BatteryStatusModel(BaseModel):
+    type: str | None = Field(default=None, description="Configured battery adapter type (e.g. `marstek_venus_e3`, `simulator`).")
     configured: bool | None = Field(default=None, description="True when a battery driver host/simulator is configured.")
     simulated: bool | None = Field(default=None, description="True when running with the in-memory virtual simulator battery.")
+    min_soc_pct: float | None = Field(default=None, description="Configured minimum SoC reserve (%).")
+    max_soc_pct: float | None = Field(default=None, description="Configured maximum SoC ceiling (%).")
+    usable_capacity_kwh: float | None = Field(default=None, description="Configured AC-dischargeable capacity across [min_soc_pct, max_soc_pct] (kWh).")
     soc_pct: float | None = Field(default=None, description="Glitch-filtered battery State of Charge (%).")
     soc_raw_pct: float | None = Field(default=None, description="Raw battery SoC (%).")
     ac_power_w: int | None = Field(default=None, description="Inverter AC power in Watts (+ charging / - discharging).")
