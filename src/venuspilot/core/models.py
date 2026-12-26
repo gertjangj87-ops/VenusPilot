@@ -38,10 +38,12 @@ class PriceSlot:
 
 @dataclass(frozen=True)
 class PvForecastSlot:
-    """Single 15-minute raw PV power forecast (before `pv_factor` scaling)."""
+    """Single 15-minute raw PV power forecast (before `pv_factor` scaling) + optional DNI/DHI (W/m²)."""
 
     start_utc: datetime
     raw_w: float
+    dni_w_m2: float | None = None
+    dhi_w_m2: float | None = None
 
 
 @dataclass(frozen=True)

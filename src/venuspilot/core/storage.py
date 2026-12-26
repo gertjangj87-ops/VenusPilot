@@ -37,7 +37,10 @@ CREATE TABLE IF NOT EXISTS telemetry_15m (
     planned_charge_w       INTEGER,
     planned_discharge_w    INTEGER,
     planned_target_soc_pct REAL,
-    home_state             TEXT NOT NULL DEFAULT 'home'
+    home_state             TEXT NOT NULL DEFAULT 'home',
+    pv_forecast_da_w       REAL,
+    dni_w_m2               REAL,
+    dhi_w_m2               REAL
 );
 
 CREATE TABLE IF NOT EXISTS calibration_state (
@@ -134,6 +137,9 @@ class Storage:
             ("planned_discharge_w", "INTEGER"),
             ("planned_target_soc_pct", "REAL"),
             ("home_state", "TEXT NOT NULL DEFAULT 'home'"),
+            ("pv_forecast_da_w", "REAL"),
+            ("dni_w_m2", "REAL"),
+            ("dhi_w_m2", "REAL"),
         )
         for col, col_type in migrations:
             if col not in existing:
@@ -183,8 +189,15 @@ class Storage:
         planned_discharge_w: int | None = None,
         planned_target_soc_pct: float | None = None,
         home_state: str | None = None,
+        pv_forecast_da_w: float | None = None,
+        dni_w_m2: float | None = None,
+        dhi_w_m2: float | None = None,
     ) -> None:
-        """Insert or merge a 15-minute live telemetry row (preserving non-null existing values when omitted)."""
+        """Insert or merge a 15-minute live telemetry row (preserving non-null existing values when omitted).
+
+        `pv_forecast_da_w` is strictly write-once (`COALESCE(existing, new)`) so the frozen
+        day-ahead PV forecast is never overwritten by later intra-day weather updates.
+        """
         key = _iso(slot_start)
         ev_int = None if ev_charging is None else (1 if ev_charging else 0)
         norm_home_state = home_state if home_state in ("home", "away") else None
@@ -196,8 +209,9 @@ class Storage:
                     batt_ac_avg_w, soc_start_pct, soc_end_pct,
                     chg_kwh_counter, dis_kwh_counter, ev_charging,
                     price_buy_eur, price_sell_eur, planned_mode, actual_mode, reason,
-                    planned_charge_w, planned_discharge_w, planned_target_soc_pct, home_state
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'home'))
+                    planned_charge_w, planned_discharge_w, planned_target_soc_pct, home_state,
+                    pv_forecast_da_w, dni_w_m2, dhi_w_m2
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'home'), ?, ?, ?)
                 ON CONFLICT(slot_start) DO UPDATE SET
                     grid_avg_w             = COALESCE(excluded.grid_avg_w, telemetry_15m.grid_avg_w),
                     pv_actual_w            = COALESCE(excluded.pv_actual_w, telemetry_15m.pv_actual_w),
@@ -220,7 +234,10 @@ class Storage:
                         WHEN ? IS NULL THEN telemetry_15m.home_state
                         WHEN telemetry_15m.home_state = 'away' OR ? = 'away' THEN 'away'
                         ELSE 'home'
-                    END
+                    END,
+                    pv_forecast_da_w       = COALESCE(telemetry_15m.pv_forecast_da_w, excluded.pv_forecast_da_w),
+                    dni_w_m2               = COALESCE(excluded.dni_w_m2, telemetry_15m.dni_w_m2),
+                    dhi_w_m2               = COALESCE(excluded.dhi_w_m2, telemetry_15m.dhi_w_m2)
                 """,
                 (
                     key,
@@ -242,12 +259,44 @@ class Storage:
                     planned_discharge_w,
                     planned_target_soc_pct,
                     norm_home_state,
+                    pv_forecast_da_w,
+                    dni_w_m2,
+                    dhi_w_m2,
                     ev_int,
                     ev_int or 0,
                     norm_home_state,
                     norm_home_state,
                 ),
             )
+
+    def freeze_day_ahead_pv_forecast(
+        self,
+        pv_forecast: dict[datetime, PvForecastSlot],
+        *,
+        start_utc: datetime,
+        end_utc: datetime,
+    ) -> int:
+        """Write-once freeze of day-ahead `pv_forecast_da_w` (and initial `dni`/`dhi`) for upcoming slots."""
+        params = [
+            (_iso(dt), round(float(slot.raw_w), 1), slot.dni_w_m2, slot.dhi_w_m2)
+            for dt, slot in sorted(pv_forecast.items())
+            if start_utc <= dt < end_utc and math.isfinite(slot.raw_w) and slot.raw_w >= 0.0
+        ]
+        if not params:
+            return 0
+        with self._lock, self._conn:
+            cur = self._conn.executemany(
+                """
+                INSERT INTO telemetry_15m (slot_start, pv_forecast_da_w, dni_w_m2, dhi_w_m2)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(slot_start) DO UPDATE SET
+                    pv_forecast_da_w = COALESCE(telemetry_15m.pv_forecast_da_w, excluded.pv_forecast_da_w),
+                    dni_w_m2         = COALESCE(telemetry_15m.dni_w_m2, excluded.dni_w_m2),
+                    dhi_w_m2         = COALESCE(telemetry_15m.dhi_w_m2, excluded.dhi_w_m2)
+                """,
+                params,
+            )
+            return max(cur.rowcount, 0)
 
     def backfill_insights_grid(self, rows: list[tuple[datetime, float]]) -> int:
         """Backfill historical Homey grid power without ever overwriting existing live 15m data.
@@ -664,9 +713,9 @@ class Storage:
         *,
         now_utc: datetime | None = None,
     ) -> None:
-        """Persist freshly fetched Open-Meteo PV forecast as compact JSON."""
+        """Persist freshly fetched Open-Meteo PV forecast (+ optional DNI/DHI) as compact JSON."""
         payload = [
-            [_iso(dt), round(float(slot.raw_w), 1)]
+            [_iso(dt), round(float(slot.raw_w), 1), slot.dni_w_m2, slot.dhi_w_m2]
             for dt, slot in sorted(pv_forecast.items())
             if math.isfinite(slot.raw_w) and slot.raw_w >= 0.0
         ]
@@ -688,16 +737,22 @@ class Storage:
             return {}
         result: dict[datetime, PvForecastSlot] = {}
         for item in parsed:
-            if not isinstance(item, list) or len(item) != 2:
+            if not isinstance(item, list) or len(item) not in (2, 4):
                 continue
             try:
                 dt = _parse_iso(str(item[0]))
                 raw_w = float(item[1])
+                dni = float(item[2]) if (len(item) == 4 and item[2] is not None) else None
+                dhi = float(item[3]) if (len(item) == 4 and item[3] is not None) else None
             except (TypeError, ValueError):
                 continue
             if dt is None or not math.isfinite(raw_w) or raw_w < 0.0:
                 continue
-            result[dt] = PvForecastSlot(start_utc=dt, raw_w=raw_w)
+            if dni is not None and (not math.isfinite(dni) or dni < 0.0):
+                dni = None
+            if dhi is not None and (not math.isfinite(dhi) or dhi < 0.0):
+                dhi = None
+            result[dt] = PvForecastSlot(start_utc=dt, raw_w=raw_w, dni_w_m2=dni, dhi_w_m2=dhi)
         return result
 
     def save_daily_counters(

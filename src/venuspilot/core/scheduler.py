@@ -1495,6 +1495,21 @@ class VenusPilotEngine:
                             await asyncio.to_thread(
                                 self.storage.save_cached_pv_forecast, fresh_pv, now_utc=now_utc
                             )
+                            # Write-once freeze of tomorrow's day-ahead PV forecast (+ DNI/DHI) in telemetry_15m
+                            loc_tmrw = now_utc.astimezone(self.tz).date() + timedelta(days=1)
+                            tmrw_start = datetime(
+                                loc_tmrw.year, loc_tmrw.month, loc_tmrw.day, 0, 0, tzinfo=self.tz
+                            ).astimezone(timezone.utc)
+                            tmrw_end = (
+                                datetime(loc_tmrw.year, loc_tmrw.month, loc_tmrw.day, 0, 0, tzinfo=self.tz)
+                                + timedelta(days=1)
+                            ).astimezone(timezone.utc)
+                            await asyncio.to_thread(
+                                self.storage.freeze_day_ahead_pv_forecast,
+                                fresh_pv,
+                                start_utc=tmrw_start,
+                                end_utc=tmrw_end,
+                            )
                         except sqlite3.Error as db_exc:
                             logger.error("SQLite error caching PV forecast: %s", db_exc)
                         logger.info("Fetched %d Open-Meteo 15m GTI slots", len(self._pv_forecast))
@@ -1625,16 +1640,18 @@ class VenusPilotEngine:
             # Record current quarter forecast + prices in telemetry_15m (keep NULL if PV forecast missing!)
             cur = plan.current_slot
             if cur is not None:
-                raw_pv: float | None = (
-                    self._pv_forecast[cur.start_utc].raw_w
-                    if cur.start_utc in self._pv_forecast
-                    else None
-                )
+                fc_slot = self._pv_forecast.get(cur.start_utc)
+                raw_pv: float | None = fc_slot.raw_w if fc_slot is not None else None
+                dni_val: float | None = fc_slot.dni_w_m2 if fc_slot is not None else None
+                dhi_val: float | None = fc_slot.dhi_w_m2 if fc_slot is not None else None
                 try:
                     await asyncio.to_thread(
                         self.storage.upsert_telemetry_15m,
                         cur.start_utc,
                         pv_forecast_raw_w=raw_pv,
+                        pv_forecast_da_w=raw_pv,
+                        dni_w_m2=dni_val,
+                        dhi_w_m2=dhi_val,
                         price_buy_eur=cur.price_buy_eur,
                         price_sell_eur=cur.price_sell_eur,
                         planned_mode=cur.mode.value,
