@@ -565,7 +565,11 @@ class MarstekModbusDriver:
             ]
 
         if cmd.mode in {BatteryMode.HOLD, BatteryMode.EV_PAUSE}:
-            if self.cfg.neutral_strategy == NeutralStrategy.FORCE_STANDBY:
+            # Pure RAM Force Standby (42000=0x55AA, 42010=0) when neutral_strategy is FORCE_STANDBY
+            # OR when HOLD explicitly requests PV passthrough (`block_pv_charge=True`, zero EEPROM writes!).
+            if self.cfg.neutral_strategy == NeutralStrategy.FORCE_STANDBY or (
+                cmd.mode == BatteryMode.HOLD and cmd.block_pv_charge
+            ):
                 if self.cfg.enable_rs485_before_force_mode:
                     return [
                         (REG_RS485_CONTROL, RS485_ENABLE),
@@ -685,7 +689,9 @@ class MarstekModbusDriver:
             )
 
         if cmd.mode in {BatteryMode.HOLD, BatteryMode.EV_PAUSE}:
-            if self.cfg.neutral_strategy == NeutralStrategy.FORCE_STANDBY:
+            if self.cfg.neutral_strategy == NeutralStrategy.FORCE_STANDBY or (
+                cmd.mode == BatteryMode.HOLD and cmd.block_pv_charge
+            ):
                 ok = rs485_ctrl == RS485_ENABLE and force_mode == FORCE_MODE_STOP
                 return ok, f"rs485={rs485_ctrl:#x} force_mode={force_mode}"
             ok = (

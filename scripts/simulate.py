@@ -730,6 +730,7 @@ class PhysicalBatteryState:
         house_plus_ev_w: float,
         pv_w: float,
         target_discharge_w: int = 0,
+        block_pv_charge: bool = False,
     ) -> tuple[float, float, float, float]:
         max_chg_kwh = (self.battery_cfg.max_charge_w / 1000.0) * QUARTER_H
         max_dis_kwh = (self.battery_cfg.max_discharge_w / 1000.0) * QUARTER_H
@@ -755,7 +756,7 @@ class PhysicalBatteryState:
             dis_ac_kwh = min(req_dis_kwh, max_dis_kwh, self.energy_ac_kwh)
             self.energy_ac_kwh = max(0.0, self.energy_ac_kwh - dis_ac_kwh)
         elif mode in {BatteryMode.HOLD, BatteryMode.EV_PAUSE}:
-            if pv_surplus_kwh > 0.0:
+            if pv_surplus_kwh > 0.0 and not (mode == BatteryMode.HOLD and block_pv_charge):
                 headroom_ac_out = max(0.0, e_max - self.energy_ac_kwh)
                 chg_ac_kwh = min(pv_surplus_kwh, max_chg_kwh, headroom_ac_out / self.true_rte)
                 self.energy_ac_kwh = min(e_max, self.energy_ac_kwh + chg_ac_kwh * self.true_rte)
@@ -1091,7 +1092,10 @@ def simulate_period(
 
         if hard_bal and cur.mode == BatteryMode.HOLD and "paused" in cur.reason.lower():
             balance_peak_pauses += 1
-        if ev_on and cur.mode in {BatteryMode.DISCHARGE, BatteryMode.EXPORT}:
+        if ev_on and (
+            cur.mode == BatteryMode.EXPORT
+            or (cur.mode == BatteryMode.DISCHARGE and not planner_cfg.ev_allow_peak_discharge)
+        ):
             anomalies.append(f"{ts_local.isoformat()}: {cur.mode.value} during EV!")
 
         soc_before = plant_vp.soc_pct
@@ -1102,6 +1106,7 @@ def simulate_period(
             target_soc_pct=cur.target_soc_pct,
             house_plus_ev_w=total_load_w,
             pv_w=pv_w,
+            block_pv_charge=cur.block_pv_charge,
         )
         bill_vp += _bill_for_grid_w(g_vp, slot)
         if g_vp >= 0.0:

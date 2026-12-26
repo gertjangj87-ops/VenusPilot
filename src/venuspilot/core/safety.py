@@ -253,6 +253,7 @@ class ModeCommand:
     charge_power_w: int | None = None
     discharge_power_w: int | None = None
     target_soc_pct: int = 100
+    block_pv_charge: bool = False
     reason: str = field(default="", compare=False)
 
     def __post_init__(self) -> None:
@@ -260,3 +261,5 @@ class ModeCommand:
             object.__setattr__(self, "charge_power_w", None)
         if self.mode != BatteryMode.EXPORT:
             object.__setattr__(self, "discharge_power_w", None)
+        if self.mode != BatteryMode.HOLD:
+            object.__setattr__(self, "block_pv_charge", False)

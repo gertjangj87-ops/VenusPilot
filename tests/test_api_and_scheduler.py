@@ -77,6 +77,7 @@ async def test_ev_debounce_blocks_immediately_and_delays_release() -> None:
     settings = Settings()
     settings.modbus.dry_run = True
     settings.planner.ev_release_debounce_s = 1  # Fast 1s debounce for unit test
+    settings.planner.ev_allow_peak_discharge = False
     settings.planner.allow_grid_export_arbitrage = False
 
     engine = _seed_engine(settings)

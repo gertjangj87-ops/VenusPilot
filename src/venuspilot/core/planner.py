@@ -81,10 +81,13 @@ def _solve_lp(
         #   g_exp_t = pv_surplus_t - c_pv_t + d_export_t
         # Extra arbitrage safety margin applies to grid charging (`c_grid`) and grid export trading
         # (`d_export`), NOT PV self-consumption storage (`c_pv`).
-        c_grid_coef = buy_prices[t] + min_arbitrage_margin + tie_breaker
-        c_pv_coef = sell_prices[t] + tie_breaker
-        c_house_coef = degradation - buy_prices[t] + tie_breaker
-        c_export_coef = degradation + min_arbitrage_margin - sell_prices[t] + tie_breaker
+        # Tiny chronological tie-breaker (`1e-5 * t`, max €0.0014 over 36h) breaks flat-price
+        # degeneracy in favor of earlier PV absorption & earlier discharging ("bird-in-the-hand").
+        time_eps = 1e-5 * t
+        c_grid_coef = buy_prices[t] + min_arbitrage_margin + tie_breaker + time_eps
+        c_pv_coef = sell_prices[t] + tie_breaker + time_eps
+        c_house_coef = degradation - buy_prices[t] + tie_breaker + time_eps
+        c_export_coef = degradation + min_arbitrage_margin - sell_prices[t] + tie_breaker + time_eps
 
         c[idx + 0] = c_grid_coef
         c[idx + 1] = c_pv_coef
@@ -503,6 +506,7 @@ def build_plan(
     balancing_hard: bool = False,
     tomorrow_available: bool = True,
     absorbs_pv_in_hold: bool = True,
+    supports_pv_block_in_hold: bool = True,
     tz_name: str = "Europe/Amsterdam",
     now_utc: datetime | None = None,
 ) -> PlanResult:
@@ -613,8 +617,25 @@ def build_plan(
         tie_breaker=planner_cfg.tie_breaker_eur_per_kwh,
     )
 
+    ev_peak_discharge_allowed = False
+    if ev_charging and planner_cfg.ev_allow_peak_discharge and n >= 2:
+        ev_day_peaks = _identify_peak_slots(slots, reference_slots=ref_slots, tz_name=tz_name)
+        if 0 in ev_day_peaks:
+            refill_costs: list[float] = []
+            for k in range(1, n):
+                if pv_surpluses_kwh[k] >= planner_cfg.mode_threshold_kwh:
+                    refill_costs.append(sell_prices[k] / rte + deg)
+                else:
+                    refill_costs.append(
+                        (buy_prices[k] + planner_cfg.min_arbitrage_margin_eur) / rte + deg
+                    )
+            if refill_costs and (
+                buy_prices[0] - min(refill_costs) >= planner_cfg.ev_peak_discharge_min_spread_eur
+            ):
+                ev_peak_discharge_allowed = True
+
     ev_blocked_chg: set[int] = {0} if (ev_charging and planner_cfg.ev_block_grid_charging) else set()
-    ev_blocked_dis: set[int] = {0} if ev_charging else set()
+    ev_blocked_dis: set[int] = {0} if (ev_charging and not ev_peak_discharge_allowed) else set()
     allow_export = bool(planner_cfg.allow_grid_export_arbitrage)
 
     # Solve unconstrained base LP first
@@ -828,13 +849,22 @@ def build_plan(
             mode = BatteryMode.HOLD
             chg_w = 0
 
-        # EV_PAUSE overrides current non-CHARGE slot (including EXPORT, and CHARGE when `ev_block_grid_charging=True`)
-        if ev_charging and t == 0 and (mode != BatteryMode.CHARGE or planner_cfg.ev_block_grid_charging):
+        # EV_PAUSE overrides current non-CHARGE slot (including EXPORT, and DISCHARGE unless peak-discharge
+        # is explicitly profitable & enabled, plus CHARGE when `ev_block_grid_charging=True`).
+        if ev_charging and t == 0:
             if mode == BatteryMode.CHARGE and planner_cfg.ev_block_grid_charging:
                 ev_blocked_charge_t0 = True
-            mode = BatteryMode.EV_PAUSE
-            chg_w = 0
-            dis_w = 0
+                mode = BatteryMode.EV_PAUSE
+                chg_w = 0
+                dis_w = 0
+            elif mode == BatteryMode.DISCHARGE and not ev_peak_discharge_allowed:
+                mode = BatteryMode.EV_PAUSE
+                chg_w = 0
+                dis_w = 0
+            elif mode in {BatteryMode.EXPORT, BatteryMode.HOLD}:
+                mode = BatteryMode.EV_PAUSE
+                chg_w = 0
+                dis_w = 0
 
         raw_modes.append(mode)
         raw_charge_w.append(chg_w)
@@ -869,12 +899,19 @@ def build_plan(
                 balancing_soft and expected_socs[end_t] >= battery_cfg.max_soc_pct - 2.0
             )
             has_negative_spot = any(slots[k].spot_eur_kwh < 0.0 for k in range(t, end_t + 1))
+            future_peak_after = max(buy_prices[end_t + 1 :], default=terminal_value + deg)
+            has_high_spread = any(
+                ((future_peak_after - deg) - (slots[k].buy_eur_kwh / rte))
+                >= planner_cfg.single_quarter_charge_min_spread_eur
+                for k in range(t, end_t + 1)
+            )
             if (
                 run_len < min_chg_q
                 and not is_continuing_charge
                 and not is_soft_taper
                 and not is_soft_completion
                 and not has_negative_spot
+                and not has_high_spread
             ):
                 for k in range(t, end_t + 1):
                     raw_modes[k] = BatteryMode.EV_PAUSE if (ev_charging and k == 0) else BatteryMode.HOLD
@@ -882,13 +919,45 @@ def build_plan(
                     suppressed_charge_slots.add(k)
             t = end_t + 1
 
+    # Pass 1.75: LP-guided PV passthrough (`block_pv_charge` in HOLD via RAM Standby).
+    # When the LP explicitly rejected forecasted PV surplus (`c_pv[t] < 0.005`) while headroom exists,
+    # block passive PV absorption ONLY when waiting saves >= `pv_passthrough_min_spread_eur` (e.g.
+    # morning +€0.12 export before negative midday EPEX, or RTE loss > future buy benefit).
+    block_pv_charge_slots: set[int] = set()
+    if (
+        planner_cfg.allow_pv_passthrough_hold
+        and supports_pv_block_in_hold
+        and not balancing_hard
+        and not balancing_soft
+    ):
+        min_pv_spread = planner_cfg.pv_passthrough_min_spread_eur
+        for t in range(n):
+            if raw_modes[t] != BatteryMode.HOLD or t in suppressed_charge_slots:
+                continue
+            if pv_surpluses_kwh[t] < thresh or float(c_pv[t]) >= 0.005:
+                continue
+            e_before_t = e_init if t == 0 else float(e_next[t - 1])
+            if (e_max - e_before_t) < 0.10:
+                continue
+            future_max_buy_t = max(buy_prices[t:], default=buy_prices[t])
+            rte_unprofitable = (sell_prices[t] / rte + deg) >= (future_max_buy_t + min_pv_spread)
+            future_pv_sells = [sell_prices[k] for k in range(t + 1, n) if pv_surpluses_kwh[k] >= thresh]
+            min_future_pv_sell = min(future_pv_sells) if future_pv_sells else sell_prices[t]
+            will_fill_cheaper = (
+                max(expected_socs[t:], default=0.0) >= battery_cfg.max_soc_pct - 3.0
+                and (sell_prices[t] - min_future_pv_sell) >= min_pv_spread
+            )
+            if rte_unprofitable or will_fill_cheaper:
+                block_pv_charge_slots.add(t)
+
     # Second pass: unmask PV-masked HOLD quarters (`net_load < mode_threshold_kwh` and `pv_pred > 0`,
-    # or upper-quartile P75 load exceeding PV on a busy day). Never flips suppressed CHARGE spikes or EXPORT.
+    # or upper-quartile P75 load exceeding PV on a busy day). Never flips suppressed CHARGE spikes,
+    # LP-rejected PV passthrough slots, or EXPORT.
     pv_unmasked_slots: set[int] = set()
     for t in range(n):
         if raw_modes[t] != BatteryMode.HOLD:
             continue
-        if t in suppressed_charge_slots:
+        if t in suppressed_charge_slots or t in block_pv_charge_slots:
             continue
         p75_can_exceed_pv = (
             slot_load_p75_w_list[t] > slot_load_w_list[t]
@@ -941,6 +1010,7 @@ def build_plan(
         and raw_modes[0] in {BatteryMode.HOLD, BatteryMode.DISCHARGE}
         and raw_modes[0] != prev_mode
         and 0 not in suppressed_charge_slots
+        and 0 not in block_pv_charge_slots
         and not ev_charging
         and not balancing_hard
         and current_soc_pct > battery_cfg.min_soc_pct + 0.5
@@ -1017,7 +1087,8 @@ def build_plan(
             cg_t = 0.0
             dh_t = 0.0
             de_t = 0.0
-            cpv_t = min(pv_surpluses_kwh[t], max_chg_kwh, max_ac_in) if absorbs_pv_in_hold else 0.0
+            allow_pv_t = absorbs_pv_in_hold and (t not in block_pv_charge_slots)
+            cpv_t = min(pv_surpluses_kwh[t], max_chg_kwh, max_ac_in) if allow_pv_t else 0.0
 
         e_cur = max(0.0, min(e_max, e_cur + rte * (cg_t + cpv_t) - dh_t - de_t))
         sim_c_grid.append(cg_t)
@@ -1087,6 +1158,11 @@ def build_plan(
                 reason = f"Hold — hysteresis (€ {slot.buy_eur_kwh:.2f}/kWh)"
             elif balancing_hard and t <= hard_balance_end_idx and t in peak_slots:
                 reason = f"100% balancing paused — price peak (€ {slot.buy_eur_kwh:.2f}/kWh)"
+            elif t in block_pv_charge_slots:
+                reason = (
+                    f"Hold (PV passthrough) — exporting solar (€ {slot.sell_eur_kwh:.2f}/kWh) "
+                    "to save room for cheaper hours"
+                )
             elif sim_c_pv[t] >= thresh:
                 reason = "Hold — absorbing free PV surplus"
             elif soc_start_t <= battery_cfg.min_soc_pct + 0.5:
@@ -1112,6 +1188,7 @@ def build_plan(
                 charge_pv_kwh=sim_c_pv[t],
                 discharge_kwh=sim_d_house[t],
                 export_kwh=sim_d_export[t],
+                block_pv_charge=(t in block_pv_charge_slots),
                 reason=reason,
             )
         )

@@ -332,6 +332,8 @@
           fill: COLORS[slot.mode] || "#475569",
           opacity: i === 0 ? "1" : "0.78",
           rx: 1,
+          stroke: (slot.mode === "HOLD" && slot.block_pv_charge) ? "#fbbf24" : "none",
+          "stroke-width": (slot.mode === "HOLD" && slot.block_pv_charge) ? 1.2 : 0,
           style: "cursor:pointer"
         });
         rect.addEventListener("mouseenter", () => showDetail(slot, tz));

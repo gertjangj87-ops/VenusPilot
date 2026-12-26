@@ -1495,6 +1495,9 @@ class VenusPilotEngine:
                     absorbs_pv_in_hold=(
                         battery_caps.absorbs_pv_in_hold if battery_caps is not None else True
                     ),
+                    supports_pv_block_in_hold=(
+                        battery_caps.supports_pv_block_in_hold if battery_caps is not None else True
+                    ),
                     tz_name=self.settings.location.timezone,
                     now_utc=now_utc,
                 )
@@ -1592,6 +1595,7 @@ class VenusPilotEngine:
                 charge_power_w=slot.target_charge_w,
                 discharge_power_w=slot.target_discharge_w,
                 target_soc_pct=int(round(slot.target_soc_pct)),
+                block_pv_charge=bool(slot.block_pv_charge),
                 reason=slot.reason,
             )
         else:
@@ -2034,6 +2038,12 @@ class VenusPilotEngine:
             "dry_run": self.settings.modbus.dry_run,
             "webhook_secret_configured": bool(self.settings.api.webhook_secret),
             "active_mode": self.active_mode.value,
+            "block_pv_charge": bool(
+                self.override is None
+                and self.latest_plan is not None
+                and self.latest_plan.current_slot is not None
+                and self.latest_plan.current_slot.block_pv_charge
+            ),
             "ev_charging": self.ev_charging,
             "ev_power_w": self.ev_power_w,
             "override_active": active_ov is not None,
@@ -2067,6 +2077,12 @@ class VenusPilotEngine:
             "dry_run": self.settings.modbus.dry_run,
             "webhook_secret_configured": bool(self.settings.api.webhook_secret),
             "active_mode": self.active_mode.value,
+            "block_pv_charge": bool(
+                self.override is None
+                and self.latest_plan is not None
+                and self.latest_plan.current_slot is not None
+                and self.latest_plan.current_slot.block_pv_charge
+            ),
             "ev_charging": self.ev_charging,
             "ev_power_w": self.ev_power_w,
             "override_active": active_ov is not None,

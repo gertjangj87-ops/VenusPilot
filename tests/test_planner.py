@@ -641,7 +641,7 @@ def test_min_charge_block_quarters_suppresses_isolated_noise_spike_only() -> Non
         current_soc_pct=85.0,  # Only ~1 quarter needed to cover small peak
         calibration=cal,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(min_charge_block_quarters=2),
+        planner_cfg=PlannerConfig(min_charge_block_quarters=2, single_quarter_charge_min_spread_eur=0.50),
         prev_mode=BatteryMode.HOLD,
     )
     assert plan_fresh.slots[0].mode == BatteryMode.HOLD
@@ -666,7 +666,7 @@ def test_min_charge_block_quarters_suppresses_isolated_noise_spike_only() -> Non
         current_soc_pct=85.0,
         calibration=cal,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(min_charge_block_quarters=2),
+        planner_cfg=PlannerConfig(min_charge_block_quarters=2, single_quarter_charge_min_spread_eur=0.50),
         prev_mode=BatteryMode.HOLD,
     )
     assert plan_neg.slots[0].mode == BatteryMode.CHARGE
@@ -970,7 +970,7 @@ def test_suppressed_charge_spike_never_flipped_to_discharge_by_pass2_or_pass25()
         current_soc_pct=96.0,
         calibration=cal,
         battery_cfg=BatteryConfig(),
-        planner_cfg=PlannerConfig(min_charge_block_quarters=2),
+        planner_cfg=PlannerConfig(min_charge_block_quarters=2, single_quarter_charge_min_spread_eur=0.50),
         calibration_cfg=ccfg,
         prev_mode=BatteryMode.HOLD,
         now_utc=t0,
@@ -1425,7 +1425,11 @@ def test_pr3_recalculated_expected_socs_future_peak_reasons_and_fixed_tariff() -
         current_soc_pct=50.0,
         calibration=CalibrationSnapshot(base_load_w=400.0, pv_factor=0.85, measured_rte=0.80),
         battery_cfg=BatteryConfig(),
-        planner_cfg=PlannerConfig(min_charge_block_quarters=2, allow_grid_export_arbitrage=False),
+        planner_cfg=PlannerConfig(
+            min_charge_block_quarters=2,
+            single_quarter_charge_min_spread_eur=0.50,
+            allow_grid_export_arbitrage=False,
+        ),
         tariff_cfg=nl_tariff,
         day_reference_slots=spike_slots,
         now_utc=t0,
@@ -1460,3 +1464,138 @@ def test_pr3_recalculated_expected_socs_future_peak_reasons_and_fixed_tariff() -
     )
     assert plan_standby.slots[0].mode == BatteryMode.DISCHARGE
     assert plan_standby.slots[0].charge_pv_kwh > 0.0
+
+
+def test_pv_passthrough_blocks_morning_pv_before_negative_midday_and_fills_early_on_flat_day() -> None:
+    """Optimizations 1 & 2: Morning PV passthrough saves headroom for negative midday EPEX; flat day fills early."""
+    t0 = datetime(2027, 6, 15, 6, 0, tzinfo=timezone.utc)  # 08:00 CEST
+    tariff = TariffConfig()
+    # 08:00-12:00 (16q): +€0.10 spot (sell €0.12), sunny 1500W
+    # 12:00-16:00 (16q): -€0.08 spot (sell -€0.06), sunny 2200W (enough to fill 4.7 kWh!)
+    # 16:00-24:00 (32q): +€0.20 spot (buy €0.37), dark
+    spots = [0.10] * 16 + [-0.08] * 16 + [0.20] * 32
+    slots = [
+        PriceSlot(
+            start_utc=t0 + timedelta(minutes=15 * i),
+            end_utc=t0 + timedelta(minutes=15 * (i + 1)),
+            spot_eur_kwh=spots[i],
+            buy_eur_kwh=tariff.buy_price(spots[i]),
+            sell_eur_kwh=tariff.sell_price(spots[i]),
+        )
+        for i in range(64)
+    ]
+    pv_map = {
+        slots[i].start_utc: PvForecastSlot(
+            start_utc=slots[i].start_utc,
+            raw_w=1800.0 if i < 16 else (2600.0 if i < 32 else 0.0),
+        )
+        for i in range(64)
+    }
+    cal = CalibrationSnapshot(base_load_w=300.0, pv_factor=0.85, measured_rte=0.80)
+    plan = build_plan(
+        price_slots=slots,
+        pv_forecast=pv_map,
+        current_soc_pct=12.0,
+        calibration=cal,
+        battery_cfg=BatteryConfig(max_charge_w=1500, max_discharge_w=1500),
+        planner_cfg=PlannerConfig(allow_pv_passthrough_hold=True, pv_passthrough_min_spread_eur=0.02),
+        tariff_cfg=tariff,
+        day_reference_slots=slots,
+        now_utc=t0,
+    )
+    # Morning slot 0 (+€0.12 export) MUST be HOLD with block_pv_charge=True (NOT unmasked to DISCHARGE!)
+    assert plan.slots[0].mode == BatteryMode.HOLD
+    assert plan.slots[0].block_pv_charge is True
+    assert plan.slots[0].charge_pv_kwh == 0.0
+    assert "PV passthrough" in plan.slots[0].reason
+    # Midday negative slot (index 16) absorbs PV normally (block_pv_charge=False)
+    assert plan.slots[16].block_pv_charge is False
+    assert plan.slots[16].charge_pv_kwh > 0.0
+
+    # Flat sunny day (constant €0.05 export all day): chronological tie-breaker absorbs PV EARLY (no passthrough!)
+    fixed_tariff = TariffConfig(type="fixed", fixed_buy_eur_kwh=0.28, fixed_sell_eur_kwh=0.05)
+    flat_slots = [
+        PriceSlot(
+            start_utc=t0 + timedelta(minutes=15 * i),
+            end_utc=t0 + timedelta(minutes=15 * (i + 1)),
+            spot_eur_kwh=0.05,
+            buy_eur_kwh=0.28,
+            sell_eur_kwh=0.05,
+        )
+        for i in range(64)
+    ]
+    plan_flat = build_plan(
+        price_slots=flat_slots,
+        pv_forecast=pv_map,
+        current_soc_pct=20.0,
+        calibration=cal,
+        battery_cfg=BatteryConfig(max_charge_w=1500, max_discharge_w=1500),
+        planner_cfg=PlannerConfig(allow_pv_passthrough_hold=True, allow_grid_export_arbitrage=False),
+        tariff_cfg=fixed_tariff,
+        day_reference_slots=flat_slots,
+        now_utc=t0,
+    )
+    assert plan_flat.slots[0].block_pv_charge is False
+    assert plan_flat.slots[0].charge_pv_kwh > 0.0
+
+
+def test_single_quarter_high_spread_charge_and_peak_aware_ev_pause() -> None:
+    """Optimizations 3 & 4: High-spread 15m dip allowed as CHARGE; EV_PAUSE allows DISCHARGE only on true peaks."""
+    t0 = datetime(2027, 1, 15, 0, 0, tzinfo=timezone.utc)
+    cal = CalibrationSnapshot(base_load_w=400.0, pv_factor=0.85, measured_rte=0.80)
+
+    # 1. Single 15m dip: tiny spread (+€0.015 net) suppressed, large spread (+€0.18 net) allowed
+    small_spots = [0.08] + [0.12] * 15 + [0.19] * 4
+    small_plan = build_plan(
+        price_slots=_make_slots(small_spots, start=t0),
+        pv_forecast={},
+        current_soc_pct=85.0,
+        calibration=cal,
+        battery_cfg=BatteryConfig(),
+        planner_cfg=PlannerConfig(min_charge_block_quarters=2, single_quarter_charge_min_spread_eur=0.05),
+        prev_mode=BatteryMode.HOLD,
+    )
+    assert small_plan.slots[0].mode == BatteryMode.HOLD
+
+    big_spots = [0.02] + [0.12] * 15 + [0.35] * 4
+    big_plan = build_plan(
+        price_slots=_make_slots(big_spots, start=t0),
+        pv_forecast={},
+        current_soc_pct=85.0,
+        calibration=cal,
+        battery_cfg=BatteryConfig(),
+        planner_cfg=PlannerConfig(min_charge_block_quarters=2, single_quarter_charge_min_spread_eur=0.05),
+        prev_mode=BatteryMode.HOLD,
+    )
+    assert big_plan.slots[0].mode == BatteryMode.CHARGE
+
+    # 2. EV_PAUSE: gray hour (€0.22) blocked -> EV_PAUSE; true peak (€0.48) with cheap refill (€0.15) -> DISCHARGE!
+    ev_gray_spots = [0.08] * 4 + [0.08] * 12 + [0.35] * 4
+    ev_gray_slots = _make_slots(ev_gray_spots, start=t0)
+    plan_ev_gray = build_plan(
+        price_slots=ev_gray_slots,
+        pv_forecast={},
+        current_soc_pct=70.0,
+        calibration=cal,
+        battery_cfg=BatteryConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=True),
+        day_reference_slots=ev_gray_slots,
+        ev_charging=True,
+        now_utc=t0,
+    )
+    assert plan_ev_gray.slots[0].mode == BatteryMode.EV_PAUSE
+
+    ev_peak_spots = [0.35] * 4 + [0.02] * 16
+    ev_peak_slots = _make_slots(ev_peak_spots, start=t0)
+    plan_ev_peak = build_plan(
+        price_slots=ev_peak_slots,
+        pv_forecast={},
+        current_soc_pct=70.0,
+        calibration=cal,
+        battery_cfg=BatteryConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=True, allow_grid_export_arbitrage=False),
+        day_reference_slots=ev_peak_slots,
+        ev_charging=True,
+        now_utc=t0,
+    )
+    assert plan_ev_peak.slots[0].mode == BatteryMode.DISCHARGE

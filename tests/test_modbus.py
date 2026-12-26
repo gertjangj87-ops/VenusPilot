@@ -994,3 +994,41 @@ async def test_sign_mismatch_detection_between_30006_and_35100(caplog) -> None:
     driver.cfg = driver.cfg.model_copy(update={"ac_power_invert_sign": True})
     await driver.poll(now_mono=70.0)
     assert driver.sign_mismatch_detected is False
+
+
+@pytest.mark.asyncio
+async def test_hold_pv_passthrough_uses_ram_standby_without_touching_eeprom() -> None:
+    """HOLD with block_pv_charge=True writes only RAM 42000/42010 and skips EEPROM 44002/44003 on exit."""
+    fake = _FakeModbusClient()
+    driver = MarstekModbusDriver(
+        ModbusConfig(
+            dry_run=False,
+            neutral_strategy=NeutralStrategy.MAX_DISCHARGE_ZERO,
+            readback_delay_s=0.0,
+            inter_request_delay_ms=0,
+        ),
+        BatteryConfig(),
+        client=fake,
+    )
+    # 1. Start in normal HOLD (44002=800, 44003=0)
+    ok0, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.HOLD, block_pv_charge=False))
+    assert ok0 is True
+    assert fake.regs[REG_MAX_DISCHARGE_W] == 0
+
+    # 2. Switch to HOLD (block_pv_charge=True): ONLY writes RAM 42000=0x55AA (42010 is already 0!)
+    fake.writes.clear()
+    ok1, wrote1 = await driver.apply_mode(ModeCommand(mode=BatteryMode.HOLD, block_pv_charge=True))
+    assert ok1 is True and wrote1 is True
+    written_addrs_enter = {addr for addr, _ in fake.writes}
+    assert REG_RS485_CONTROL in written_addrs_enter
+    assert REG_MAX_CHARGE_W not in written_addrs_enter
+    assert REG_MAX_DISCHARGE_W not in written_addrs_enter
+
+    # 3. Return to normal HOLD (block_pv_charge=False): ONLY writes RAM 42000=0x55BB (zero EEPROM writes!)
+    fake.writes.clear()
+    ok2, wrote2 = await driver.apply_mode(ModeCommand(mode=BatteryMode.HOLD, block_pv_charge=False))
+    assert ok2 is True and wrote2 is True
+    written_addrs_exit = {addr for addr, _ in fake.writes}
+    assert written_addrs_exit == {REG_RS485_CONTROL}
+    assert REG_MAX_CHARGE_W not in written_addrs_exit
+    assert REG_MAX_DISCHARGE_W not in written_addrs_exit

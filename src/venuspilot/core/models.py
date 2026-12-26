@@ -65,6 +65,7 @@ class PlannedSlot:
     reason: str
     export_kwh: float = 0.0
     target_discharge_w: int = 0
+    block_pv_charge: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -84,6 +85,7 @@ class PlannedSlot:
             "charge_pv_kwh": round(self.charge_pv_kwh, 4),
             "discharge_kwh": round(self.discharge_kwh, 4),
             "export_kwh": round(self.export_kwh, 4),
+            "block_pv_charge": bool(self.block_pv_charge),
             "reason": self.reason,
         }
 

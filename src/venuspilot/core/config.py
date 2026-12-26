@@ -167,11 +167,16 @@ class PlannerConfig(BaseModel):
     mode_threshold_kwh: float = Field(default=0.025, ge=0.0)
     min_arbitrage_margin_eur: float = Field(default=0.01, ge=0.0)
     tie_breaker_eur_per_kwh: float = Field(default=0.001, ge=0.0)
-    mode_hysteresis_eur: float = Field(default=0.015, ge=0.0, le=0.20)
+    mode_hysteresis_eur: float = Field(default=0.010, ge=0.0, le=0.20)
     min_charge_block_quarters: int = Field(default=2, ge=1, le=8)
+    single_quarter_charge_min_spread_eur: float = Field(default=0.05, ge=0.0, le=0.50)
+    allow_pv_passthrough_hold: bool = True
+    pv_passthrough_min_spread_eur: float = Field(default=0.02, ge=0.0, le=0.20)
     ev_release_debounce_s: int = Field(default=45, ge=0, le=300)
     ev_max_pause_hours: float = Field(default=12.0, gt=0.0, le=48.0)
     ev_block_grid_charging: bool = False
+    ev_allow_peak_discharge: bool = True
+    ev_peak_discharge_min_spread_eur: float = Field(default=0.04, ge=0.0, le=0.50)
     allow_grid_export_arbitrage: bool = True
 
 
