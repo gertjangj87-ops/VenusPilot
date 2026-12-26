@@ -34,24 +34,34 @@ def test_zonneplan_2027_tariff_exact_formula() -> None:
     assert tariff.buy_price(-0.104) > 0.0
 
     # Sell (Zonnebonus 2027):
-    # 1. Daylight & spot + 0.02 > 0 -> (spot + 0.02) * 1.10
+    # 1. Daylight & spot > 0 -> (spot + bonus) * 1.10
     noon_utc = datetime(2027, 6, 21, 11, 0, tzinfo=timezone.utc)  # 13:00 CEST (daylight)
     assert is_daylight_utc(noon_utc, latitude=52.10, longitude=5.10) is True
     assert tariff.sell_price(0.052, slot_start_utc=noon_utc) == pytest.approx((0.052 + 0.02) * 1.10, abs=1e-9)
-    assert tariff.sell_price(0.00, slot_start_utc=noon_utc) == pytest.approx(0.0220, abs=1e-9)
     assert tariff.sell_price(0.10, slot_start_utc=noon_utc) == pytest.approx(0.1320, abs=1e-9)
 
     # 2. Outside daylight (night) -> bare spot (NO +0.02, NO * 1.10)
     night_utc = datetime(2027, 1, 15, 22, 0, tzinfo=timezone.utc)  # 23:00 CET (night)
     assert is_daylight_utc(night_utc, latitude=52.10, longitude=5.10) is False
     assert tariff.sell_price(0.20, slot_start_utc=night_utc) == pytest.approx(0.2000, abs=1e-9)
+    assert tariff.sell_price(0.10, slot_start_utc=night_utc) == pytest.approx(0.1000, abs=1e-9)
     assert tariff.sell_price(0.00, slot_start_utc=night_utc) == pytest.approx(0.0000, abs=1e-9)
 
-    # 3. Negative base (spot + 0.02 <= 0) -> bare spot (unclamped, NO +0.02, NO * 1.10)
+    # 3. spot <= 0 -> multiplier NEVER applied (prevents -0.10 * 1.10 = -0.11!)
+    assert tariff.sell_price(0.00, slot_start_utc=noon_utc) == pytest.approx(0.0000, abs=1e-9)
     assert tariff.sell_price(-0.02, slot_start_utc=noon_utc) == pytest.approx(-0.02, abs=1e-9)
-    assert tariff.sell_price(-0.05, slot_start_utc=noon_utc) == pytest.approx(-0.05, abs=1e-9)
+    assert tariff.sell_price(-0.10, slot_start_utc=noon_utc) == pytest.approx(-0.10, abs=1e-9)
+    assert tariff.sell_price(-0.10, slot_start_utc=night_utc) == pytest.approx(-0.10, abs=1e-9)
     assert tariff.sell_price(-0.15, slot_start_utc=noon_utc) == pytest.approx(-0.15, abs=1e-9)
     assert tariff.sell_price(-0.15) == pytest.approx(-0.15, abs=1e-9)
+
+    # Even with sell_bonus_eur_kwh=0.0 and sell_bonus_positive_only=False, negative spot is never amplified
+    tariff_zero_bonus = TariffConfig(sell_bonus_eur_kwh=0.0, sell_bonus_multiplier=1.10, sell_bonus_positive_only=False)
+    assert tariff_zero_bonus.sell_price(0.10, slot_start_utc=noon_utc) == pytest.approx(0.1100, abs=1e-9)
+    assert tariff_zero_bonus.sell_price(0.10, slot_start_utc=night_utc) == pytest.approx(0.1000, abs=1e-9)
+    assert tariff_zero_bonus.sell_price(0.00, slot_start_utc=noon_utc) == pytest.approx(0.0000, abs=1e-9)
+    assert tariff_zero_bonus.sell_price(-0.10, slot_start_utc=noon_utc) == pytest.approx(-0.1000, abs=1e-9)
+    assert tariff_zero_bonus.sell_price(-0.10, slot_start_utc=night_utc) == pytest.approx(-0.1000, abs=1e-9)
 
 
 def _build_quarter_payload(start_utc: datetime, num_quarters: int) -> dict:

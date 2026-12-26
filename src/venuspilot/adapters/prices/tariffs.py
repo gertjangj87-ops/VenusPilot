@@ -92,12 +92,14 @@ class NlDynamic2027Tariff:
         longitude: float = 5.10,
     ) -> float:
         base = spot_eur_kwh + self.sell_bonus_eur_kwh
-        if self.sell_bonus_positive_only and base <= 0.0:
+        if self.sell_bonus_positive_only and (spot_eur_kwh <= 0.0 or base <= 0.0):
             return spot_eur_kwh
         if self.sell_bonus_daylight_only and slot_start_utc is not None:
             midpoint = slot_start_utc.astimezone(timezone.utc) + timedelta(minutes=7, seconds=30)
             if not is_daylight_utc(midpoint, latitude=latitude, longitude=longitude):
                 return spot_eur_kwh
+        if spot_eur_kwh <= 0.0:
+            return base
         return base * self.sell_bonus_multiplier
 
 

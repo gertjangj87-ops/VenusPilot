@@ -227,12 +227,15 @@ def _pick_soft_balance_slot(
     max_chg_kwh: float,
     rte: float,
     blocked_grid_charge_slots: set[int] | None = None,
+    peak_slots: set[int] | None = None,
+    pv_threshold_kwh: float = 0.025,
 ) -> int | None:
     """Choose the optimal target slot index for soft 100% balance (using slack if horizon is short).
 
-    Ranks each eligible slot by its true blended opportunity cost (`sell_prices` on the PV-surplus
-    fraction, `buy_prices` on the grid fraction) so negative export prices prioritize solar slots
-    rather than penalizing them, and excludes `blocked_grid_charge_slots`.
+    When meaningful PV surplus is forecast in the horizon, places the 100% target at the LAST
+    non-peak quarter with PV surplus (`pv_surpluses_kwh[t] >= pv_threshold_kwh`) so the LP uses
+    all available solar before topping up any remaining shortfall from the grid at night.
+    Otherwise falls back to ranking eligible slots by blended opportunity cost.
     """
     n = len(buy_prices)
     if n == 0:
@@ -247,6 +250,18 @@ def _pick_soft_balance_slot(
 
     min_slots = math.ceil(needed_ac_kwh / max_gain_per_slot)
     blocked = blocked_grid_charge_slots or set()
+    peaks = peak_slots or set()
+
+    # Prefer the end of forecasted PV surplus (before evening peak) so solar is never stranded
+    pv_candidates = [
+        t
+        for t in range(n)
+        if t not in blocked and t not in peaks and pv_surpluses_kwh[t] >= pv_threshold_kwh
+    ]
+    if pv_candidates:
+        last_pv_idx = pv_candidates[-1]
+        if last_pv_idx >= min_slots - 1:
+            return last_pv_idx
 
     effective_costs: list[tuple[float, int]] = []
     for t in range(n):
@@ -667,6 +682,7 @@ def build_plan(
     balancing_active = False
     peak_slots: set[int] = set()
     hard_balance_end_idx: int = -1
+    soft_balance_target_slot: int | None = None
     hard_balance_lp_failed: bool = False
     soft_peaks: set[int] = (
         _identify_peak_slots(slots, reference_slots=ref_slots, tz_name=tz_name)
@@ -764,6 +780,8 @@ def build_plan(
                 max_chg_kwh,
                 rte,
                 blocked_grid_charge_slots=soft_blocked_chg,
+                peak_slots=soft_peaks,
+                pv_threshold_kwh=planner_cfg.mode_threshold_kwh,
             )
             if bal_slot is not None:
                 try:
@@ -789,6 +807,7 @@ def build_plan(
                         allow_export=allow_export,
                     )
                     balancing_active = True
+                    soft_balance_target_slot = bal_slot
                 except RuntimeError as exc:
                     logger.warning("Soft-balance LP failed (%s); keeping base plan", exc)
         else:
@@ -1173,6 +1192,8 @@ def build_plan(
                 reason = f"100% cell balancing active (€ {slot.buy_eur_kwh:.2f}/kWh)"
             elif balancing_active and target_soc >= 99.5:
                 reason = f"Cheap grid charge + 100% balance (€ {slot.buy_eur_kwh:.2f}/kWh)"
+            elif balancing_active and soft_balance_target_slot is not None and t <= soft_balance_target_slot:
+                reason = f"Cheap grid charge (€ {slot.buy_eur_kwh:.2f}) + 100% balance target"
             elif slot.spot_eur_kwh < 0.0:
                 reason = f"Negative EPEX price (€ {slot.buy_eur_kwh:.2f}/kWh) — charging"
             else:
