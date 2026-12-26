@@ -1282,6 +1282,13 @@ def build_plan(
             )
         )
 
+    today_local = slots[0].start_utc.astimezone(tz).date()
+    expected_solar_spill_today_kwh = sum(
+        max(0.0, pv_surpluses_kwh[t] - sim_c_pv[t])
+        for t in range(n)
+        if slots[t].start_utc.astimezone(tz).date() == today_local
+    )
+
     return PlanResult(
         generated_at=ts_now,
         current_soc_pct=current_soc_pct,
@@ -1292,4 +1299,5 @@ def build_plan(
         ev_charging=ev_charging,
         slots=planned_slots,
         marginal_energy_value_eur_kwh=marginal_values[0] if marginal_values else None,
+        expected_solar_spill_today_kwh=round(expected_solar_spill_today_kwh, 2),
     )

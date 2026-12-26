@@ -2007,6 +2007,26 @@ class VenusPilotEngine:
             "savings_eur": round(savings, 2),
         }
 
+    def _curtail_pv_recommended(
+        self,
+        *,
+        grid_w: float | None,
+        is_sim: bool,
+        batt_ac_w: float,
+        soc_pct: float | None,
+    ) -> bool:
+        """Return True when exporting PV overflow at a negative export price (full battery or >100 W grid export)."""
+        if self.active_mode == BatteryMode.EXPORT:
+            return False
+        if self.latest_plan is None or self.latest_plan.current_slot is None:
+            return False
+        if self.latest_plan.current_slot.price_sell_eur >= 0.0:
+            return False
+        eff_grid_w = (grid_w + batt_ac_w) if (is_sim and grid_w is not None) else grid_w
+        full_battery = soc_pct is not None and soc_pct >= (self.settings.battery.max_soc_pct - 2.0)
+        exporting_overflow = eff_grid_w is not None and eff_grid_w < -100.0
+        return bool(full_battery or exporting_overflow)
+
     def _battery_status_dict(self, *, now_utc: datetime | None = None) -> dict[str, Any]:
         """Unified battery telemetry snapshot shared by `/api/live` and `/api/status`."""
         ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -2100,6 +2120,12 @@ class VenusPilotEngine:
                 if self.latest_plan is not None
                 else None
             ),
+            "curtail_pv_recommended": self._curtail_pv_recommended(
+                grid_w=grid_w,
+                is_sim=is_sim,
+                batt_ac_w=batt_ac_w,
+                soc_pct=tel.soc_filtered_pct if tel is not None else None,
+            ),
             "ev_charging": self.ev_charging,
             "ev_power_w": self.ev_power_w,
             "override_active": active_ov is not None,
@@ -2169,6 +2195,25 @@ class VenusPilotEngine:
                 self.latest_plan.marginal_energy_value_eur_kwh
                 if self.latest_plan is not None
                 else None
+            ),
+            "expected_solar_spill_today_kwh": (
+                self.latest_plan.expected_solar_spill_today_kwh
+                if self.latest_plan is not None
+                else 0.0
+            ),
+            "curtail_pv_recommended": self._curtail_pv_recommended(
+                grid_w=(
+                    float(self.latest_p1["power_w"])
+                    if (
+                        isinstance(self.latest_p1, dict)
+                        and self.latest_p1.get("power_w") is not None
+                        and math.isfinite(float(self.latest_p1["power_w"]))
+                    )
+                    else None
+                ),
+                is_sim=bool(getattr(self.battery.capabilities, "is_simulated", False)),
+                batt_ac_w=float(self.latest_telemetry.ac_power_w) if self.latest_telemetry is not None else 0.0,
+                soc_pct=self.latest_telemetry.soc_filtered_pct if self.latest_telemetry is not None else None,
             ),
             "calibration": {
                 "base_load_w": cal.base_load_w,

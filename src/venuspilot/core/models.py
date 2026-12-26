@@ -109,6 +109,7 @@ class PlanResult:
     ev_charging: bool
     slots: list[PlannedSlot] = field(default_factory=list)
     marginal_energy_value_eur_kwh: float | None = None
+    expected_solar_spill_today_kwh: float = 0.0
 
     @property
     def current_slot(self) -> PlannedSlot | None:
@@ -126,6 +127,7 @@ class PlanResult:
                 if self.marginal_energy_value_eur_kwh is not None
                 else None
             ),
+            "expected_solar_spill_today_kwh": round(self.expected_solar_spill_today_kwh, 2),
             "balancing_active": self.balancing_active,
             "ev_charging": self.ev_charging,
             "slots": [slot.to_dict() for slot in self.slots],

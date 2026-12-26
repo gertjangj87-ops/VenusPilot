@@ -1424,3 +1424,105 @@ async def test_api_status_today_summary_and_live_pv_charging(tmp_path) -> None:
         assert live4["pv_charge_w"] == 0.0
     finally:
         await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_solar_spill_today_and_curtail_pv_recommended_signals(tmp_path) -> None:
+    """5.2 + 4.5c: expected_solar_spill_today_kwh and curtail_pv_recommended (full battery OR 800W overflow at neg sell)."""
+    from venuspilot.core.models import BatteryTelemetry, MeterReading, PlannedSlot, PlanResult
+
+    settings = Settings()
+    settings.storage.db_path = str(tmp_path / "spill.db")
+    settings.modbus.dry_run = True
+
+    meter_w = {"w": -600.0}  # 600 W overflow spilling onto grid while battery charges at 800 W
+
+    class _Meter:
+        async def read(self, *, client=None):
+            _ = client
+            w = meter_w["w"]
+            return MeterReading(
+                power_w=w, import_w=max(0.0, w), export_w=max(0.0, -w),
+                updated_at=datetime.now(timezone.utc), stale=False, age_s=0.1,
+            )
+
+    engine = VenusPilotEngine(settings, meter=_Meter())
+    app = create_app(engine, manage_lifecycle=False)
+    client = TestClient(app)
+
+    try:
+        now_utc = datetime.now(timezone.utc)
+        neg_slot = PlannedSlot(
+            start_utc=now_utc,
+            end_utc=now_utc + timedelta(minutes=15),
+            mode=BatteryMode.HOLD,
+            target_charge_w=0,
+            target_soc_pct=100.0,
+            expected_soc_pct=60.0,
+            price_spot_eur=-0.08,
+            price_buy_eur=0.03,
+            price_sell_eur=-0.08,
+            pv_pred_w=2000.0,
+            base_load_w=400.0,
+            charge_grid_kwh=0.0,
+            charge_pv_kwh=0.20,
+            discharge_kwh=0.0,
+            reason="Hold — absorbing free PV surplus",
+        )
+        engine.active_mode = BatteryMode.HOLD
+        engine.latest_plan = PlanResult(
+            generated_at=now_utc,
+            current_soc_pct=55.0,
+            horizon_quarters=1,
+            tomorrow_available=False,
+            terminal_value_eur_kwh=0.15,
+            balancing_active=False,
+            ev_charging=False,
+            slots=[neg_slot],
+            expected_solar_spill_today_kwh=3.45,
+        )
+        engine.latest_telemetry = BatteryTelemetry(
+            timestamp=now_utc,
+            battery_voltage_v=52.0,
+            battery_current_a=15.0,
+            battery_power_dc_w=800,
+            soc_raw_pct=55.0,
+            soc_filtered_pct=55.0,
+            ac_voltage_v=230.0,
+            ac_power_w=800,
+            total_charge_kwh=1.0,
+            total_discharge_kwh=0.5,
+        )
+        # 1. Battery at 55% charging at 800 W, STILL exporting 600 W at -€0.08 -> curtail recommended!
+        live1 = client.get("/api/live").json()
+        assert live1["curtail_pv_recommended"] is True
+        st1 = client.get("/api/status").json()
+        assert st1["expected_solar_spill_today_kwh"] == 3.45
+        assert st1["curtail_pv_recommended"] is True
+        sched1 = client.get("/api/schedule").json()
+        assert sched1["expected_solar_spill_today_kwh"] == 3.45
+
+        # 2. If grid export stops (importing +50 W) and battery is not full -> curtail False
+        meter_w["w"] = 50.0
+        assert client.get("/api/live").json()["curtail_pv_recommended"] is False
+
+        # 3. Battery full (99% SoC) at negative export price -> curtail True even at 0 W grid
+        engine.latest_telemetry = BatteryTelemetry(
+            timestamp=now_utc,
+            battery_voltage_v=53.5,
+            battery_current_a=0.0,
+            battery_power_dc_w=0,
+            soc_raw_pct=99.0,
+            soc_filtered_pct=99.0,
+            ac_voltage_v=230.0,
+            ac_power_w=0,
+            total_charge_kwh=1.0,
+            total_discharge_kwh=0.5,
+        )
+        assert client.get("/api/live").json()["curtail_pv_recommended"] is True
+
+        # 4. In EXPORT mode -> never recommends curtailing PV
+        engine.active_mode = BatteryMode.EXPORT
+        assert client.get("/api/live").json()["curtail_pv_recommended"] is False
+    finally:
+        await engine.stop()
