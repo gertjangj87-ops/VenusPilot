@@ -1744,3 +1744,67 @@ def test_scenario_b_changeable_day_30m_epex_gap_and_late_peak() -> None:
         1 for q in range(40, 56) if plan.slots[q].mode in {BatteryMode.DISCHARGE, BatteryMode.EXPORT}
     )
     assert peak_dis_quarters >= 12
+
+
+def test_soft_balance_targets_end_of_pv_surplus_and_labels_night_charge_tooltip() -> None:
+    """Soft balance shifts `soft_full_at_slot` to the end of PV surplus (before evening peak) and annotates pre-target CHARGE tooltips."""
+    tariff = TariffConfig(sell_bonus_eur_kwh=0.0, sell_bonus_multiplier=1.10)
+    batt = BatteryConfig(max_charge_w=1200, max_discharge_w=1200)
+    cal = CalibrationSnapshot(base_load_w=450.0, pv_factor=1.0, measured_rte=0.80)
+    # 2026-12-27 00:00 CET = 2026-12-26 23:00 UTC (96 quarters)
+    day_start = datetime(2026, 12, 26, 23, 0, tzinfo=timezone.utc)
+    slots: list[PriceSlot] = []
+    pv_map: dict[datetime, PvForecastSlot] = {}
+    for q in range(96):
+        ts = day_start + timedelta(minutes=15 * q)
+        hr = q / 4.0  # local CET hour
+        if 3.0 <= hr < 6.5:
+            spot = 0.005  # Cheap night (€0.133 buy)
+        elif 9.5 <= hr < 15.25:
+            spot = 0.085  # Sunny winter day (€0.094 export, €0.229 buy)
+        elif 16.5 <= hr < 21.0:
+            spot = 0.125  # Evening peak (€0.278 buy)
+        else:
+            spot = 0.095
+        slots.append(
+            PriceSlot(
+                start_utc=ts,
+                end_utc=ts + timedelta(minutes=15),
+                spot_eur_kwh=spot,
+                buy_eur_kwh=tariff.buy_price(spot),
+                sell_eur_kwh=tariff.sell_price(spot, slot_start_utc=ts),
+            )
+        )
+        # PV peaks at 12:00 CET (1450 W) and tapers to 700 W through 15:00 CET (still 250 W surplus > 100 W!)
+        if 9.5 <= hr < 12.75:
+            raw_w = 1400.0
+        elif 12.75 <= hr < 15.25:
+            raw_w = 750.0  # 300 W surplus -> 0.075 kWh/q (> 0.025 kWh threshold)
+        else:
+            raw_w = 0.0
+        pv_map[ts] = PvForecastSlot(start_utc=ts, raw_w=raw_w)
+
+    plan = build_plan(
+        price_slots=slots,
+        pv_forecast=pv_map,
+        current_soc_pct=12.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=True),
+        tariff_cfg=tariff,
+        day_reference_slots=slots,
+        balancing_soft=True,
+        now_utc=day_start,
+    )
+
+    assert plan.balancing_active is True
+    # Battery should NOT reach 100% prematurely at 12:45 CET (q=50) while afternoon PV (q=51..60) is still available!
+    assert plan.slots[50].expected_soc_pct < 99.0
+    # Instead, it uses afternoon PV (13:00-15:00 CET, q=52..60) and hits ~100% at the end of PV surplus (q=60 = 15:00 CET)
+    assert sum(plan.slots[q].charge_pv_kwh for q in range(52, 61)) > 0.5
+    assert plan.slots[60].expected_soc_pct >= 99.0
+
+    # Night CHARGE slots before `soft_full_at_slot` must mention `100% balance` in the tooltip even if target_soc < 99.5%
+    night_charges = [s for s in plan.slots[:32] if s.mode == BatteryMode.CHARGE]
+    assert night_charges
+    assert all("100% balance" in s.reason for s in night_charges)
