@@ -2095,6 +2095,11 @@ class VenusPilotEngine:
             ),
             "pv_charging": pv_charging,
             "pv_charge_w": pv_charge_w,
+            "marginal_energy_value_eur_kwh": (
+                self.latest_plan.marginal_energy_value_eur_kwh
+                if self.latest_plan is not None
+                else None
+            ),
             "ev_charging": self.ev_charging,
             "ev_power_w": self.ev_power_w,
             "override_active": active_ov is not None,
@@ -2160,6 +2165,11 @@ class VenusPilotEngine:
             "p1": self.latest_p1,
             "pv": self._pv_summary_dict(now_utc=now_utc, cal=cal, today_rows=today_rows),
             "today": today_summary,
+            "marginal_energy_value_eur_kwh": (
+                self.latest_plan.marginal_energy_value_eur_kwh
+                if self.latest_plan is not None
+                else None
+            ),
             "calibration": {
                 "base_load_w": cal.base_load_w,
                 "load_profile_w": cal.load_profile_w,

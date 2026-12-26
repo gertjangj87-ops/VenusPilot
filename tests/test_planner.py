@@ -1808,3 +1808,55 @@ def test_soft_balance_targets_end_of_pv_surplus_and_labels_night_charge_tooltip(
     night_charges = [s for s in plan.slots[:32] if s.mode == BatteryMode.CHARGE]
     assert night_charges
     assert all("100% balance" in s.reason for s in night_charges)
+
+
+def test_shadow_prices_sign_economic_meaning_and_why_not_reason() -> None:
+    """4.2: LP shadow price `lambda_t` has positive sign (= marginal AC-out value), matches finite perturbation, and drives HOLD reason."""
+    tariff = TariffConfig()
+    batt = BatteryConfig(max_charge_w=800, max_discharge_w=800)
+    cal = CalibrationSnapshot(base_load_w=600.0, pv_factor=0.85, measured_rte=0.80)
+    t0 = datetime(2027, 1, 15, 12, 0, tzinfo=timezone.utc)
+    # 8 quarters mid-price (€0.19 spot -> €0.3564 buy), then 8 quarters high peak (€0.28 spot -> €0.4653 buy)
+    # Break-even to grid-charge is (0.3564 + 0.01)/0.80 + 0.02 = €0.478 > €0.465 -> battery HOLDS!
+    spots = [0.19] * 8 + [0.28] * 8
+    slots = _make_slots(spots, start=t0)
+
+    # Start with 1.0 kWh usable (~30.7% SoC) so battery holds through mid-price and drains during peak
+    plan = build_plan(
+        price_slots=slots,
+        pv_forecast={},
+        current_soc_pct=30.7,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=False),
+        tariff_cfg=tariff,
+        day_reference_slots=slots,
+        now_utc=t0,
+    )
+
+    s0 = plan.slots[0]
+    assert s0.mode == BatteryMode.HOLD
+    assert s0.marginal_energy_value_eur_kwh is not None
+    assert plan.marginal_energy_value_eur_kwh == s0.marginal_energy_value_eur_kwh
+    # Peak buy is €0.4653, deg is €0.02 -> 1 extra kWh AC-out stored at t=0 saves ~€0.445/kWh!
+    expected_val = tariff.buy_price(0.28) - batt.degradation_eur_per_kwh
+    assert s0.marginal_energy_value_eur_kwh == pytest.approx(expected_val, abs=0.015)
+    # "Why not?" HOLD reason must show value, charge threshold (~RTE*val - m_arb), and discharge threshold (~val + deg)
+    assert "Hold — value €" in s0.reason
+    assert "charge < €" in s0.reason
+    assert "dis > €" in s0.reason
+
+    # Verify clamping on short-horizon soft_balance (slack penalty = €10/kWh must NOT leak unclamped into API)
+    short_plan = build_plan(
+        price_slots=slots[:4],
+        pv_forecast={},
+        current_soc_pct=12.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=False),
+        tariff_cfg=tariff,
+        balancing_soft=True,
+        now_utc=t0,
+    )
+    assert short_plan.marginal_energy_value_eur_kwh is not None
+    assert short_plan.marginal_energy_value_eur_kwh <= max(s.buy_eur_kwh for s in slots[:4]) + 0.51

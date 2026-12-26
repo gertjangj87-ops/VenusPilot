@@ -66,6 +66,7 @@ class PlannedSlot:
     export_kwh: float = 0.0
     target_discharge_w: int = 0
     block_pv_charge: bool = False
+    marginal_energy_value_eur_kwh: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -86,6 +87,11 @@ class PlannedSlot:
             "discharge_kwh": round(self.discharge_kwh, 4),
             "export_kwh": round(self.export_kwh, 4),
             "block_pv_charge": bool(self.block_pv_charge),
+            "marginal_energy_value_eur_kwh": (
+                round(self.marginal_energy_value_eur_kwh, 4)
+                if self.marginal_energy_value_eur_kwh is not None
+                else None
+            ),
             "reason": self.reason,
         }
 
@@ -102,6 +108,7 @@ class PlanResult:
     balancing_active: bool
     ev_charging: bool
     slots: list[PlannedSlot] = field(default_factory=list)
+    marginal_energy_value_eur_kwh: float | None = None
 
     @property
     def current_slot(self) -> PlannedSlot | None:
@@ -114,6 +121,11 @@ class PlanResult:
             "horizon_quarters": self.horizon_quarters,
             "tomorrow_available": self.tomorrow_available,
             "terminal_value_eur_kwh": round(self.terminal_value_eur_kwh, 5),
+            "marginal_energy_value_eur_kwh": (
+                round(self.marginal_energy_value_eur_kwh, 4)
+                if self.marginal_energy_value_eur_kwh is not None
+                else None
+            ),
             "balancing_active": self.balancing_active,
             "ev_charging": self.ev_charging,
             "slots": [slot.to_dict() for slot in self.slots],
