@@ -1487,7 +1487,7 @@ def test_pv_passthrough_blocks_morning_pv_before_negative_midday_and_fills_early
     pv_map = {
         slots[i].start_utc: PvForecastSlot(
             start_utc=slots[i].start_utc,
-            raw_w=1800.0 if i < 16 else (2600.0 if i < 32 else 0.0),
+            raw_w=1800.0 if i < 16 else (3200.0 if i < 32 else 0.0),
         )
         for i in range(64)
     }
@@ -1599,3 +1599,148 @@ def test_single_quarter_high_spread_charge_and_peak_aware_ev_pause() -> None:
         now_utc=t0,
     )
     assert plan_ev_peak.slots[0].mode == BatteryMode.DISCHARGE
+
+
+def test_scenario_a_sunny_day_zonnebonus_pv_passthrough_and_export() -> None:
+    """Scenario (a): Clear sunny June day with Zonnebonus 2027, PV passthrough (>=1.5x buffer) and evening EXPORT."""
+    tariff = TariffConfig()
+    batt = BatteryConfig(max_charge_w=1200, max_discharge_w=1200)
+    cal = CalibrationSnapshot(base_load_w=350.0, pv_factor=1.0, measured_rte=0.80)
+    # 2027-06-21 00:00 CEST = 2027-06-20 22:00 UTC (96 quarters)
+    day_start = datetime(2027, 6, 20, 22, 0, tzinfo=timezone.utc)
+    slots: list[PriceSlot] = []
+    pv_map: dict[datetime, PvForecastSlot] = {}
+    for q in range(96):
+        ts = day_start + timedelta(minutes=15 * q)
+        hr = q / 4.0  # local CEST hour
+        if 7.0 <= hr < 11.0:
+            spot = 0.11  # Sunny morning: Zonnebonus daylight export = (0.11+0.02)*1.10 = €0.143
+        elif 11.0 <= hr < 16.5:
+            spot = -0.06  # Negative midday dip: Zonnebonus inactive -> -€0.06
+        elif 17.5 <= hr < 21.5:
+            spot = 0.24  # Strong evening peak (still daylight until ~22:00 CEST -> Zonnebonus export = €0.286)
+        else:
+            spot = 0.08
+        slots.append(
+            PriceSlot(
+                start_utc=ts,
+                end_utc=ts + timedelta(minutes=15),
+                spot_eur_kwh=spot,
+                buy_eur_kwh=tariff.buy_price(spot),
+                sell_eur_kwh=tariff.sell_price(spot, slot_start_utc=ts),
+            )
+        )
+        # Clear 4 kWp South bell curve: ~25 kWh total PV (~6.5 kWh AC-in at 1200W during negative midday >> 1.5x 4.7/0.8)
+        if 6.0 <= hr <= 20.5:
+            import math
+            raw_w = max(0.0, 3400.0 * math.sin(math.pi * (hr - 6.0) / 14.5))
+        else:
+            raw_w = 0.0
+        pv_map[ts] = PvForecastSlot(start_utc=ts, raw_w=raw_w)
+
+    # Closed-loop rolling-horizon simulation over the sunny day starting at 12% SoC
+    soc = 12.0
+    prev_mode: BatteryMode | None = None
+    pv_pass_quarters = 0
+    export_quarters = 0
+    max_soc_reached = soc
+    for q in range(96):
+        plan = build_plan(
+            price_slots=slots[q:],
+            pv_forecast=pv_map,
+            current_soc_pct=soc,
+            calibration=cal,
+            battery_cfg=batt,
+            planner_cfg=PlannerConfig(
+                allow_pv_passthrough_hold=True,
+                allow_grid_export_arbitrage=True,
+            ),
+            tariff_cfg=tariff,
+            day_reference_slots=slots,
+            prev_mode=prev_mode,
+            now_utc=slots[q].start_utc,
+        )
+        s0 = plan.slots[0]
+        prev_mode = s0.mode
+        if s0.mode == BatteryMode.HOLD and s0.block_pv_charge:
+            pv_pass_quarters += 1
+        if s0.mode == BatteryMode.EXPORT:
+            export_quarters += 1
+        soc = s0.expected_soc_pct
+        max_soc_reached = max(max_soc_reached, soc)
+
+    # Morning PV passthrough MUST trigger (midday negative surplus >> 1.5x needed AC-in)
+    assert pv_pass_quarters >= 6
+    # Battery MUST still fill to ~100% during negative midday PV
+    assert max_soc_reached >= 99.0
+    # Evening daylight Zonnebonus peak MUST trigger profitable EXPORT
+    assert export_quarters >= 4
+
+
+def test_scenario_b_changeable_day_30m_epex_gap_and_late_peak() -> None:
+    """Scenario (b): Changeable cloudy day (<1.5x midday buffer keeps morning PV), 30m EPEX gap blocks CHARGE/EXPORT, late peak discharges."""
+    tariff = TariffConfig()
+    batt = BatteryConfig(max_charge_w=800, max_discharge_w=800)
+    cal = CalibrationSnapshot(base_load_w=400.0, pv_factor=1.0, measured_rte=0.80)
+    # 2027-04-15 07:00 CEST = 05:00 UTC (64 quarters -> 07:00..23:00 CEST)
+    t0 = datetime(2027, 4, 15, 5, 0, tzinfo=timezone.utc)
+    all_slots: list[PriceSlot] = []
+    pv_map: dict[datetime, PvForecastSlot] = {}
+    for q in range(64):
+        ts = t0 + timedelta(minutes=15 * q)
+        hr = 7.0 + q / 4.0
+        if 7.0 <= hr < 11.0:
+            spot = 0.09  # Morning
+            raw_w = 1000.0  # 600 W surplus -> 0.15 kWh/q
+        elif 11.0 <= hr < 14.0:
+            spot = -0.02  # Modest midday dip (3h = 12q * 0.20 kWh = 2.4 kWh << 1.5 * 5.875 kWh needed!)
+            raw_w = 1200.0  # 800 W surplus -> 0.20 kWh/q
+        elif 14.0 <= hr < 15.0:
+            spot = -0.15  # Deep dip where 30m EPEX gap will sit at q=29,30 (14:15, 14:30 CEST)
+            raw_w = 150.0
+        elif 17.0 <= hr < 21.0:
+            spot = 0.30  # Steep late afternoon / evening peak (buy = €0.4895)
+            raw_w = 0.0
+        else:
+            spot = 0.10
+            raw_w = 100.0
+        all_slots.append(
+            PriceSlot(
+                start_utc=ts,
+                end_utc=ts + timedelta(minutes=15),
+                spot_eur_kwh=spot,
+                buy_eur_kwh=tariff.buy_price(spot),
+                sell_eur_kwh=tariff.sell_price(spot, slot_start_utc=ts),
+            )
+        )
+        pv_map[ts] = PvForecastSlot(start_utc=ts, raw_w=raw_w)
+
+    # Remove 2 quarters (30-minute EPEX gap at q=29, q=30: 14:15 & 14:30 CEST) -> forward-filled from q=28 (spot=-0.15!)
+    slots_with_gap = [s for idx, s in enumerate(all_slots) if idx not in {29, 30}]
+
+    plan = build_plan(
+        price_slots=slots_with_gap,
+        pv_forecast=pv_map,
+        current_soc_pct=12.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(
+            allow_pv_passthrough_hold=True,
+            pv_passthrough_min_surplus_ratio=1.5,
+            allow_grid_export_arbitrage=True,
+        ),
+        tariff_cfg=tariff,
+        day_reference_slots=all_slots,
+        now_utc=t0,
+    )
+
+    # 1. Borderline/changeable solar (<1.5x midday buffer): morning slots MUST NOT block PV absorption!
+    assert all(not plan.slots[q].block_pv_charge for q in range(16))
+    # 2. 30-minute EPEX gap (indices 29 and 30): CHARGE and EXPORT MUST be blocked on forward-filled prices!
+    assert plan.slots[29].mode not in {BatteryMode.CHARGE, BatteryMode.EXPORT}
+    assert plan.slots[30].mode not in {BatteryMode.CHARGE, BatteryMode.EXPORT}
+    # 3. Late afternoon peak (q=40..55, 17:00..21:00 CEST): discharges cleanly into the peak
+    peak_dis_quarters = sum(
+        1 for q in range(40, 56) if plan.slots[q].mode in {BatteryMode.DISCHARGE, BatteryMode.EXPORT}
+    )
+    assert peak_dis_quarters >= 12
