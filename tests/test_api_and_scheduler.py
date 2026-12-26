@@ -1300,3 +1300,123 @@ async def test_pr6_api_live_zero_extra_modbus_polls_fallback_and_calibration_acc
         assert cal["accuracy"]["last_7d"]["quarters_compared"] == 4
     finally:
         await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_api_status_today_summary_and_live_pv_charging(tmp_path) -> None:
+    """GET /api/status exposes `today` energy/savings totals; GET /api/live exposes `pv_charging` & `pv_charge_w`."""
+    from zoneinfo import ZoneInfo
+
+    from venuspilot.core.models import BatteryTelemetry, MeterReading
+
+    settings = Settings()
+    settings.storage.db_path = str(tmp_path / "today_pv.db")
+    settings.modbus.dry_run = True
+    settings.api.webhook_secret = "pv-sec"
+
+    meter_power = {"w": -200.0}
+
+    class _Meter:
+        async def read(self, *, client=None):
+            _ = client
+            w = meter_power["w"]
+            return MeterReading(
+                power_w=w,
+                import_w=max(0.0, w),
+                export_w=max(0.0, -w),
+                updated_at=datetime.now(timezone.utc),
+                stale=False,
+                age_s=0.2,
+            )
+
+    engine = VenusPilotEngine(settings, meter=_Meter())
+    app = create_app(engine, manage_lifecycle=False)
+    client = TestClient(app)
+
+    try:
+        tz = ZoneInfo(settings.location.timezone)
+        today_local = datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0)
+        # Seed 4 today quarters:
+        #   Q0 (00:00): grid import 800 W, batt charging +800 W at €0.10 buy (0.20 kWh chg, 0.20 kWh imp)
+        #   Q1 (00:15): grid export -1000 W, PV 2000 W, batt charging +800 W at €0.05 sell (0.20 kWh chg, 0.50 kWh PV, 0.25 kWh exp)
+        #   Q2 (00:30): grid import 400 W, batt discharging -800 W at €0.40 buy (0.20 kWh dis, 0.10 kWh imp)
+        #   Q3 (00:45): grid import 0 W, PV 1000 W, batt idle 0 W (0.25 kWh PV)
+        rows_spec = [
+            (0, 800.0, 0.0, 800.0, 0.10, 0.05),
+            (15, -1000.0, 2000.0, 800.0, 0.15, 0.05),
+            (30, 400.0, 0.0, -800.0, 0.40, 0.20),
+            (45, 0.0, 1000.0, 0.0, 0.20, 0.10),
+        ]
+        for mins, g_w, pv_w, b_w, p_buy, p_sell in rows_spec:
+            slot_utc = (today_local + timedelta(minutes=mins)).astimezone(timezone.utc)
+            engine.storage.upsert_telemetry_15m(
+                slot_utc,
+                grid_avg_w=g_w,
+                pv_actual_w=pv_w,
+                batt_ac_avg_w=b_w,
+                price_buy_eur=p_buy,
+                price_sell_eur=p_sell,
+            )
+
+        st = client.get("/api/status").json()
+        today = st["today"]
+        assert today["charged_kwh"] == pytest.approx(0.40, abs=1e-6)
+        assert today["discharged_kwh"] == pytest.approx(0.20, abs=1e-6)
+        assert today["pv_kwh"] == pytest.approx(0.75, abs=1e-6)
+        assert today["grid_import_kwh"] == pytest.approx(0.30, abs=1e-6)
+        assert today["grid_export_kwh"] == pytest.approx(0.25, abs=1e-6)
+        assert today["savings_eur"] == st["savings_today_eur"]
+
+        # 1. Live PV surplus charging in DISCHARGE/HOLD mode
+        engine.active_mode = BatteryMode.DISCHARGE
+        engine.latest_telemetry = BatteryTelemetry(
+            timestamp=datetime.now(timezone.utc),
+            soc_raw_pct=55.0,
+            soc_filtered_pct=55.0,
+            ac_voltage_v=230.0,
+            ac_power_w=800,
+            battery_power_dc_w=800,
+            battery_voltage_v=52.0,
+            battery_current_a=15.0,
+            total_charge_kwh=10.0,
+            total_discharge_kwh=8.0,
+        )
+        client.post("/api/pv", headers={"X-API-Key": "pv-sec"}, json={"power_w": 1200.0})
+        live1 = client.get("/api/live").json()
+        assert live1["pv_charging"] is True
+        assert live1["pv_charge_w"] == 800.0
+
+        # 2. Nighttime Force CHARGE (PV = 0 W, grid import = +1200 W) -> NOT pv_charging
+        engine.active_mode = BatteryMode.CHARGE
+        meter_power["w"] = 1200.0
+        client.post("/api/pv", headers={"X-API-Key": "pv-sec"}, json={"power_w": 0.0})
+        live2 = client.get("/api/live").json()
+        assert live2["pv_charging"] is False
+        assert live2["pv_charge_w"] == 0.0
+
+        # 3. Daytime Force CHARGE with partial PV (batt +800 W, grid import +500 W, PV 600 W) -> 300 W from PV
+        meter_power["w"] = 500.0
+        client.post("/api/pv", headers={"X-API-Key": "pv-sec"}, json={"power_w": 600.0})
+        live3 = client.get("/api/live").json()
+        assert live3["pv_charging"] is True
+        assert live3["pv_charge_w"] == 300.0
+
+        # 4. Discharging (-500 W) -> NOT pv_charging
+        engine.active_mode = BatteryMode.DISCHARGE
+        engine.latest_telemetry = BatteryTelemetry(
+            timestamp=datetime.now(timezone.utc),
+            soc_raw_pct=55.0,
+            soc_filtered_pct=55.0,
+            ac_voltage_v=230.0,
+            ac_power_w=-500,
+            battery_power_dc_w=-500,
+            battery_voltage_v=52.0,
+            battery_current_a=-10.0,
+            total_charge_kwh=10.0,
+            total_discharge_kwh=8.0,
+        )
+        live4 = client.get("/api/live").json()
+        assert live4["pv_charging"] is False
+        assert live4["pv_charge_w"] == 0.0
+    finally:
+        await engine.stop()

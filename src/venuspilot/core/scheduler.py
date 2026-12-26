@@ -1917,6 +1917,7 @@ class VenusPilotEngine:
         now_utc: datetime | None = None,
         now_mono: float | None = None,
         cal: CalibrationSnapshot | None = None,
+        today_rows: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Compact solar PV summary (live push, current forecast, today/tomorrow kWh totals)."""
         ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -1949,12 +1950,13 @@ class VenusPilotEngine:
             elif d_loc == local_tomorrow:
                 tomorrow_pred_kwh += max(0.0, fc_slot.raw_w * pv_factor) * 0.25 / 1000.0
 
-        day_start_local = datetime(local_today.year, local_today.month, local_today.day, 0, 0, tzinfo=self.tz)
-        day_end_local = day_start_local + timedelta(days=1)
-        today_rows = self.storage.get_telemetry_range(
-            day_start_local.astimezone(timezone.utc),
-            day_end_local.astimezone(timezone.utc),
-        )
+        if today_rows is None:
+            day_start_local = datetime(local_today.year, local_today.month, local_today.day, 0, 0, tzinfo=self.tz)
+            day_end_local = day_start_local + timedelta(days=1)
+            today_rows = self.storage.get_telemetry_range(
+                day_start_local.astimezone(timezone.utc),
+                day_end_local.astimezone(timezone.utc),
+            )
         today_actual_kwh: float | None = None
         act_sum = 0.0
         has_act = False
@@ -1976,6 +1978,33 @@ class VenusPilotEngine:
             "today_actual_kwh": today_actual_kwh,
             "tomorrow_pred_kwh": round(tomorrow_pred_kwh, 2),
             "pv_factor": round(pv_factor, 4),
+        }
+
+    @staticmethod
+    def _today_summary_dict(today_rows: list[dict[str, Any]]) -> dict[str, float]:
+        """Compute today's cumulative energy & savings totals from local-day `telemetry_15m` rows."""
+        savings, charged_kwh, discharged_kwh = compute_savings_eur(today_rows)
+        pv_kwh = 0.0
+        grid_import_kwh = 0.0
+        grid_export_kwh = 0.0
+        for row in today_rows:
+            pv_v = row.get("pv_actual_w")
+            if pv_v is not None and math.isfinite(float(pv_v)):
+                pv_kwh += max(0.0, float(pv_v)) * 0.25 / 1000.0
+            grid_v = row.get("grid_avg_w")
+            if grid_v is not None and math.isfinite(float(grid_v)):
+                g = float(grid_v)
+                if g >= 0.0:
+                    grid_import_kwh += g * 0.25 / 1000.0
+                else:
+                    grid_export_kwh += (-g) * 0.25 / 1000.0
+        return {
+            "charged_kwh": round(charged_kwh, 2),
+            "discharged_kwh": round(discharged_kwh, 2),
+            "pv_kwh": round(pv_kwh, 2),
+            "grid_import_kwh": round(grid_import_kwh, 2),
+            "grid_export_kwh": round(grid_export_kwh, 2),
+            "savings_eur": round(savings, 2),
         }
 
     def _battery_status_dict(self, *, now_utc: datetime | None = None) -> dict[str, Any]:
@@ -2029,6 +2058,23 @@ class VenusPilotEngine:
             else:
                 home_net_load_w = round(max(0.0, grid_w - batt_ac_w), 1)
 
+        pv_charge_w = 0.0
+        if batt_ac_w > 25.0:
+            if self.active_mode == BatteryMode.CHARGE:
+                # During Force Charge, only the portion not drawn from grid import comes from PV surplus
+                if grid_w is not None:
+                    eff_grid_w = (grid_w + batt_ac_w) if is_sim else grid_w
+                    pv_charge_w = max(0.0, batt_ac_w - max(0.0, eff_grid_w))
+                elif pv_w is not None:
+                    pv_charge_w = min(batt_ac_w, max(0.0, pv_w))
+                if pv_w is not None:
+                    pv_charge_w = min(pv_charge_w, max(0.0, pv_w))
+            else:
+                # In DISCHARGE / HOLD / EV_PAUSE (Self-Consumption), charging is purely PV surplus
+                pv_charge_w = min(batt_ac_w, max(0.0, pv_w)) if pv_w is not None else batt_ac_w
+        pv_charge_w = round(max(0.0, pv_charge_w), 1)
+        pv_charging = pv_charge_w > 25.0
+
         pv_summary = await asyncio.to_thread(self._pv_summary_dict, now_utc=now_utc, now_mono=now_mono)
 
         return {
@@ -2043,6 +2089,8 @@ class VenusPilotEngine:
                 and self.latest_plan.current_slot is not None
                 and self.latest_plan.current_slot.block_pv_charge
             ),
+            "pv_charging": pv_charging,
+            "pv_charge_w": pv_charge_w,
             "ev_charging": self.ev_charging,
             "ev_power_w": self.ev_power_w,
             "override_active": active_ov is not None,
@@ -2072,6 +2120,14 @@ class VenusPilotEngine:
         active_ov = self._active_override(now_utc)
         cal_cfg = self.settings.calibration
         calibrated_blocks = sorted(self.storage.load_calibrated_block_names())
+        local_today = now_utc.astimezone(self.tz).date()
+        day_start_local = datetime(local_today.year, local_today.month, local_today.day, 0, 0, tzinfo=self.tz)
+        day_end_local = day_start_local + timedelta(days=1)
+        today_rows = self.storage.get_telemetry_range(
+            day_start_local.astimezone(timezone.utc),
+            day_end_local.astimezone(timezone.utc),
+        )
+        today_summary = self._today_summary_dict(today_rows)
         return {
             "dry_run": self.settings.modbus.dry_run,
             "webhook_secret_configured": bool(self.settings.api.webhook_secret),
@@ -2098,7 +2154,8 @@ class VenusPilotEngine:
             "alarms": self.alarms_dict(),
             "battery": self._battery_status_dict(now_utc=now_utc),
             "p1": self.latest_p1,
-            "pv": self._pv_summary_dict(now_utc=now_utc, cal=cal),
+            "pv": self._pv_summary_dict(now_utc=now_utc, cal=cal, today_rows=today_rows),
+            "today": today_summary,
             "calibration": {
                 "base_load_w": cal.base_load_w,
                 "load_profile_w": cal.load_profile_w,
@@ -2119,7 +2176,7 @@ class VenusPilotEngine:
                 else None,
                 "days_since_balance": days_since_bal,
             },
-            "savings_today_eur": self.compute_today_savings(),
+            "savings_today_eur": today_summary["savings_eur"],
             "tomorrow_prices_available": self._tomorrow_available,
             "timezone": self.settings.location.timezone,
         }
