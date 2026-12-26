@@ -30,7 +30,7 @@ from venuspilot.adapters.meters.dsmr_bridge.sources.homey_dongle_ws import (
 from venuspilot.adapters.registry import create_p1_source
 from venuspilot.core.config import P1BridgeConfig, load_settings
 from venuspilot.core.logging_utils import configure_logging
-from venuspilot.core.models import P1Reading
+from venuspilot.core.models import MeterReading
 
 logger = logging.getLogger("venuspilot.p1_bridge")
 
@@ -54,7 +54,7 @@ class BridgeState:
     stale_after_s: float = 15.0
     stale_http_mode: str = "503"
     max_plausible_power_w: float = 30000.0
-    latest: P1Reading | None = None
+    latest: MeterReading | None = None
     connected: bool = False
     telegrams_received: int = 0
     crc_errors: int = 0
@@ -64,7 +64,7 @@ class BridgeState:
     last_error: str | None = None
     _was_stale: bool = False
 
-    def update(self, reading: P1Reading) -> None:
+    def update(self, reading: MeterReading) -> None:
         if self._was_stale:
             logger.info(
                 "P1 data fresh again (power=%.1f W after stale period)",

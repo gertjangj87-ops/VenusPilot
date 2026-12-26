@@ -326,7 +326,6 @@ class VenusPilotEngine:
         self._http = http_client or httpx.AsyncClient(timeout=15.0)
         self._owns_http = http_client is None
         self.battery: BatteryDriver = battery or modbus or create_battery_driver(settings)
-        self.modbus = self.battery  # Backwards-compatible alias
         self.prices: PriceProvider = prices or create_price_provider(settings)
         self.solar: SolarProvider = solar or create_solar_provider(settings)
         self.meter: MeterProvider = meter or create_meter_provider(settings)
@@ -378,7 +377,7 @@ class VenusPilotEngine:
         # Restore persisted 100%-balance timeout progress across restarts
         persisted_bal_s = self.storage.get_state_num("balance_high_soc_elapsed_s", 0.0)
         if persisted_bal_s > 0.0:
-            self.modbus.balance_monitor.restore_high_soc_elapsed_s(persisted_bal_s)
+            self.battery.balance_monitor.restore_high_soc_elapsed_s(persisted_bal_s)
         self._persisted_balance_elapsed_s: float = persisted_bal_s
         self._persisted_active_mode_label: str | None = self.storage.get_state_text("active_mode")
         self._last_actual_mode_quarter: datetime | None = None
@@ -484,8 +483,8 @@ class VenusPilotEngine:
         """Fold live Modbus write & BMS glitch deltas into today's local-day counter bucket."""
         local_day = now_utc.astimezone(self.tz).strftime("%Y-%m-%d")
         bucket = self._ensure_counter_bucket(local_day)
-        bucket["modbus_writes"] += self.modbus.consume_write_register_calls()
-        bucket["bms_glitches"] += self.modbus.soc_filter.consume_glitches_suppressed()
+        bucket["modbus_writes"] += self.battery.consume_write_register_calls()
+        bucket["bms_glitches"] += self.battery.soc_filter.consume_glitches_suppressed()
         return local_day
 
     def _snapshot_daily_counters(
@@ -613,7 +612,7 @@ class VenusPilotEngine:
         except sqlite3.Error as exc:
             logger.error("SQLite error during clean shutdown flush: %s", exc)
         logger.info("Stopping VenusPilot engine", extra={"event": "engine_stop"})
-        await self.modbus.close()
+        await self.battery.close()
         if self._owns_http:
             await self._http.aclose()
         detach_ring_buffer_handler(self.log_handler, logger_name="venuspilot")
@@ -627,7 +626,7 @@ class VenusPilotEngine:
         force: bool = False,
         now_utc: datetime | None = None,
     ) -> None:
-        cur_s = round(self.modbus.balance_monitor.high_soc_elapsed_s, 1)
+        cur_s = round(self.battery.balance_monitor.high_soc_elapsed_s, 1)
         changed = (
             (force and cur_s != self._persisted_balance_elapsed_s)
             or abs(cur_s - self._persisted_balance_elapsed_s) >= 60.0
@@ -973,7 +972,7 @@ class VenusPilotEngine:
     ) -> dict[str, Any]:
         result: dict[str, Any]
         async with self._plan_lock:
-            self.modbus.reset_drift_circuit_breaker()
+            self.battery.reset_drift_circuit_breaker()
             upper_mode = mode.strip().upper()
             if upper_mode == "AUTO":
                 self.override = None
@@ -1182,10 +1181,10 @@ class VenusPilotEngine:
                     if update_grid is not None:
                         update_grid(grid_w)
                 try:
-                    telemetry = await self.modbus.poll(now_utc=now_utc, now_mono=now_mono)
+                    telemetry = await self.battery.poll(now_utc=now_utc, now_mono=now_mono)
                     self.latest_telemetry = telemetry
                     self.last_poll_success_at = now_utc
-                    if self.modbus.consume_drift():
+                    if self.battery.consume_drift():
                         async with self._plan_lock:
                             await self._apply_current_command()
                 except Exception as exc:
@@ -1197,7 +1196,7 @@ class VenusPilotEngine:
                         if self.override is not None and now_utc >= self.override.until_utc:
                             await self._apply_current_command()
 
-                alert_down, alert_up = self.modbus.check_outage(now_mono=now_mono)
+                alert_down, alert_up = self.battery.check_outage(now_mono=now_mono)
                 if alert_down:
                     self._alarm_battery_unreachable = True
                     logger.error(
@@ -1229,7 +1228,7 @@ class VenusPilotEngine:
             if telemetry is not None:
                 try:
                     cal = await asyncio.to_thread(self.storage.load_calibration, self.settings.calibration)
-                    soft_bal, hard_bal = self.modbus.balance_monitor.status(
+                    soft_bal, hard_bal = self.battery.balance_monitor.status(
                         cal.last_full_balance_at, now_utc=now_utc
                     )
                     pv_surplus_w = max(0.0, -(effective_grid_w or 0.0)) + max(0.0, float(telemetry.ac_power_w))
@@ -1239,7 +1238,7 @@ class VenusPilotEngine:
                     )
                     fw_reset_done = bool(telemetry.charge_stopped_by_bms)
                     just_balanced = False
-                    if (soft_bal or hard_bal) and self.modbus.balance_monitor.observe(
+                    if (soft_bal or hard_bal) and self.battery.balance_monitor.observe(
                         soc_pct=telemetry.soc_filtered_pct,
                         ac_power_w=telemetry.ac_power_w,
                         is_actively_charging_context=is_charging_ctx,
@@ -1273,7 +1272,7 @@ class VenusPilotEngine:
                         current_dis_kwh=telemetry.total_discharge_kwh,
                         ac_power_w=telemetry.ac_power_w,
                         soc_is_clean=(
-                            self.modbus.soc_filter.is_settled
+                            self.battery.soc_filter.is_settled
                             and telemetry.soc_raw_pct == telemetry.soc_filtered_pct
                         ),
                         force_post_balance=just_balanced,
@@ -1461,7 +1460,7 @@ class VenusPilotEngine:
                 if self.latest_telemetry is not None
                 else 50.0
             )
-            soft_bal, hard_bal = self.modbus.balance_monitor.status(
+            soft_bal, hard_bal = self.battery.balance_monitor.status(
                 cal.last_full_balance_at, now_utc=now_utc
             )
 
@@ -1628,7 +1627,7 @@ class VenusPilotEngine:
             return self.active_mode != prev_mode
 
         try:
-            verified_ok, _ = await self.modbus.apply_mode(cmd)
+            verified_ok, _ = await self.battery.apply_mode(cmd)
         except Exception as exc:
             logger.error(
                 "Failed to apply battery mode %s: %s",
@@ -1639,7 +1638,7 @@ class VenusPilotEngine:
             return False
 
         if not verified_ok:
-            if self.modbus.consume_drift_circuit_alert():
+            if self.battery.consume_drift_circuit_alert():
                 logger.critical(
                     "Battery read-back failed 3x in a row for %s; "
                     "drift circuit breaker OPEN (60m pause to protect flash/EEPROM).",
@@ -1687,7 +1686,7 @@ class VenusPilotEngine:
         now_utc = datetime.now(timezone.utc)
         local_yesterday = (now_utc.astimezone(self.tz).date() - timedelta(days=1)).strftime("%Y-%m-%d")
         day_str = target_day or local_yesterday
-        uptime_pct = self.modbus.uptime_pct
+        uptime_pct = self.battery.uptime_pct
         balanced_local_day = self._balanced_local_day
         counter_snapshot, counter_ts = self._snapshot_daily_counters(now_utc)
         day_counters = dict(
@@ -1742,7 +1741,7 @@ class VenusPilotEngine:
             return summary, pruned
 
         summary, pruned = await asyncio.to_thread(_do_db_work)
-        self.modbus.reset_daily_uptime()
+        self.battery.reset_daily_uptime()
         if self._balanced_local_day == day_str:
             self._balanced_local_day = None
         logger.info(
@@ -1782,7 +1781,7 @@ class VenusPilotEngine:
 
     def alarms_dict(self) -> dict[str, bool]:
         battery_unreachable = self._alarm_battery_unreachable
-        circuit_breaker_open = bool(self.modbus.drift_circuit_open)
+        circuit_breaker_open = bool(self.battery.drift_circuit_open)
         meter_stale = bool(self._p1_stale_alerted)
         epex_fallback = self._alarm_epex_fallback
         planner_error = self._alarm_planner_error
@@ -1997,8 +1996,8 @@ class VenusPilotEngine:
             "total_discharge_kwh": tel.total_discharge_kwh if tel else None,
             "last_poll_utc": tel.timestamp.isoformat() if tel else None,
             "age_s": batt_age_s,
-            "modbus_uptime_pct": self.modbus.uptime_pct,
-            "circuit_breaker_open": self.modbus.drift_circuit_open,
+            "modbus_uptime_pct": self.battery.uptime_pct,
+            "circuit_breaker_open": self.battery.drift_circuit_open,
         }
 
     async def live_dict(self) -> dict[str, Any]:
@@ -2055,7 +2054,7 @@ class VenusPilotEngine:
                 if active_ov
                 else None
             ),
-            "circuit_breaker_open": self.modbus.drift_circuit_open,
+            "circuit_breaker_open": self.battery.drift_circuit_open,
             "alarms": self.alarms_dict(),
             "p1": p1,
             "simulated_grid_w": simulated_grid_w,
@@ -2094,7 +2093,7 @@ class VenusPilotEngine:
                 if active_ov
                 else None
             ),
-            "circuit_breaker_open": self.modbus.drift_circuit_open,
+            "circuit_breaker_open": self.battery.drift_circuit_open,
             "days_since_balance": days_since_bal,
             "alarms": self.alarms_dict(),
             "battery": self._battery_status_dict(now_utc=now_utc),
@@ -2152,7 +2151,7 @@ class VenusPilotEngine:
                 if active_ov
                 else None
             ),
-            "circuit_breaker_open": self.modbus.drift_circuit_open,
+            "circuit_breaker_open": self.battery.drift_circuit_open,
             "load_profile_w": cal.load_profile_w,
             "days_since_balance": days_since_bal,
             "battery": {
@@ -2233,7 +2232,7 @@ class VenusPilotEngine:
             "last_plan_attempt_age_s": plan_age_s,
             "last_plan_success_utc": self.last_plan_at.isoformat() if self.last_plan_at else None,
             "in_startup_grace": in_grace,
-            "modbus_drift_circuit_open": self.modbus.drift_circuit_open,
+            "modbus_drift_circuit_open": self.battery.drift_circuit_open,
         }
 
     def check_watchdog_stall(self, *, now_mono: float | None = None) -> bool:

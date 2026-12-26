@@ -6,10 +6,10 @@ import logging
 
 import uvicorn
 
-from venuspilot.api import create_app
-from venuspilot.config import load_settings
-from venuspilot.logging_utils import configure_logging
-from venuspilot.scheduler import VenusPilotEngine
+from venuspilot.core.api import create_app
+from venuspilot.core.config import load_settings
+from venuspilot.core.logging_utils import configure_logging
+from venuspilot.core.scheduler import VenusPilotEngine
 
 logger = logging.getLogger("venuspilot.main")
 

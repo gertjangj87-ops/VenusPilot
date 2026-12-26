@@ -6,9 +6,9 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from venuspilot.config import BatteryConfig, PlannerConfig, TariffConfig
-from venuspilot.models import BatteryMode, CalibrationSnapshot, PriceSlot, PvForecastSlot
-from venuspilot.planner import build_plan
+from venuspilot.core.config import BatteryConfig, PlannerConfig, TariffConfig
+from venuspilot.core.models import BatteryMode, CalibrationSnapshot, PriceSlot, PvForecastSlot
+from venuspilot.core.planner import build_plan
 
 
 def _make_slots(spots: list[float], start: datetime | None = None) -> list[PriceSlot]:
@@ -310,10 +310,10 @@ def test_negative_epex_without_sell_clamp_incentivizes_pv_absorption() -> None:
     cal = CalibrationSnapshot(base_load_w=400.0, pv_factor=1.0, measured_rte=0.80)
     t0 = datetime(2026, 12, 19, 11, 0, tzinfo=timezone.utc)
 
-    # Spot = -0.10 -> sell = -0.08 (< 0!), buy = +0.0055.
+    # Spot = -0.10 -> sell = -0.10 (< 0!, Zonnebonus inactive when spot + 0.02 <= 0), buy = +0.0055.
     # Later evening spot = +0.02 -> buy = +0.1507 (net discharge value = 0.0907 > storm-day v_end 0.0665).
     slots = _make_slots([-0.10] * 8 + [0.02] * 16, start=t0)
-    assert slots[0].sell_eur_kwh == pytest.approx(-0.08, abs=1e-9)
+    assert slots[0].sell_eur_kwh == pytest.approx(-0.10, abs=1e-9)
     assert slots[0].buy_eur_kwh == pytest.approx(tariff.buy_price(-0.10), abs=1e-9)
 
     pv = {
@@ -865,7 +865,7 @@ def test_planner_per_slot_load_profile_charges_more_for_evening_peak_and_afterno
 
 def test_pass25_hysteresis_immune_to_empty_battery_and_pv_unmasked_cutoff_inversion() -> None:
     """SIL-4 #1: Empty-battery 0.48 HOLD & PV-unmasked 0.23 DISCHARGE must NOT poison Pass 2.5 cutoff."""
-    from venuspilot.config import CalibrationConfig
+    from venuspilot.core.config import CalibrationConfig
 
     batt = BatteryConfig()
     ccfg = CalibrationConfig()
@@ -903,7 +903,7 @@ def test_pass25_hysteresis_immune_to_empty_battery_and_pv_unmasked_cutoff_invers
 
 def test_v_end_storm_day_stays_positive_and_uses_cached_full_day_fallback() -> None:
     """SIL-4 #2: Storm day (avg=0.05) stays > 0 via fixed_buy_floor; incomplete day uses cached full-day prices."""
-    from venuspilot.planner import _compute_terminal_value
+    from venuspilot.core.planner import _compute_terminal_value
 
     t0 = datetime(2027, 1, 10, 0, 0, tzinfo=timezone.utc)
     storm_slots = [
@@ -942,7 +942,7 @@ def test_v_end_storm_day_stays_positive_and_uses_cached_full_day_fallback() -> N
 
 def test_suppressed_charge_spike_never_flipped_to_discharge_by_pass2_or_pass25() -> None:
     """SIL-4 #3: Suppressed 1-quarter CHARGE at t=0 MUST stay HOLD (never flipped to DISCHARGE)."""
-    from venuspilot.config import CalibrationConfig
+    from venuspilot.core.config import CalibrationConfig
 
     t0 = datetime(2027, 1, 10, 12, 0, tzinfo=timezone.utc)
     ccfg = CalibrationConfig()
@@ -1038,7 +1038,7 @@ def test_planner_1c_export_fail_closed_soft_balance_negative_pv_skewed_ts_and_in
     """Commit 1C: fail-closed export arbitrage, soft-balance sell_price ranking, ±5s snap, ref dedup/NaN, hard-balance peaks."""
     import math
 
-    from venuspilot.planner import (
+    from venuspilot.core.planner import (
         _compute_terminal_value,
         _identify_peak_slots,
         _normalize_contiguous_slots,
@@ -1202,7 +1202,7 @@ def test_soft_balance_does_not_set_42011_to_100pct_on_separate_night_arbitrage_b
 
 def test_commit2_soft_balance_1q_topup_hard_balance_lp_fallback_and_ev_block_reason(monkeypatch) -> None:
     """Commit 2D: 1q soft-balance top-up not suppressed; hard-balance LP failure forces peak-aware CHARGE/HOLD; EV reason."""
-    import venuspilot.planner as planner_mod
+    import venuspilot.core.planner as planner_mod
 
     t0 = datetime(2027, 1, 15, 0, 0, tzinfo=timezone.utc)
     # 1. Battery at 97.5% SoC during balancing_soft needs only 1 quarter (~0.13 kWh) to reach 100%.

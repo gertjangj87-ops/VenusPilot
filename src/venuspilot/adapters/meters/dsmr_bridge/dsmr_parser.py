@@ -7,7 +7,7 @@ import logging
 import re
 import time
 
-from venuspilot.core.models import P1Reading
+from venuspilot.core.models import MeterReading
 
 logger = logging.getLogger("venuspilot.p1_bridge")
 
@@ -82,8 +82,8 @@ def parse_dsmr_telegram(
     validate_crc: bool = True,
     allow_empty_crc: bool = False,
     max_plausible_power_w: float = 30000.0,
-) -> P1Reading | None:
-    """Parse a single raw DSMR telegram into a net total-power P1Reading."""
+) -> MeterReading | None:
+    """Parse a single raw DSMR telegram into a net total-power MeterReading."""
     raw = _to_raw_bytes(telegram)
     if has_non_ascii_bytes(raw):
         logger.warning("Dropping DSMR telegram containing non-ASCII bytes (>= 0x80)")
@@ -126,7 +126,7 @@ def parse_dsmr_telegram(
 
     ts = now or datetime.now(timezone.utc)
     rx_mono = now_mono if now_mono is not None else (None if now is not None else time.monotonic())
-    return P1Reading(
+    return MeterReading(
         power_w=net_power_w,
         import_w=import_w,
         export_w=export_w,

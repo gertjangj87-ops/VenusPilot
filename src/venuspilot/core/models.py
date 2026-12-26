@@ -152,10 +152,6 @@ class BatteryTelemetry:
     force_discharge_power_reg: int = 0
 
 
-# Backwards-compatible alias for code/tests importing `ModbusTelemetry`
-ModbusTelemetry = BatteryTelemetry
-
-
 @dataclass(frozen=True)
 class MeterReading:
     """Standardized smart-meter snapshot returned by any `MeterProvider`.
@@ -176,10 +172,6 @@ class MeterReading:
     received_monotonic: float | None = None
     stale: bool = True
     age_s: float | None = None
-
-
-# Backwards-compatible alias for code/tests importing `P1Reading`
-P1Reading = MeterReading
 
 
 @dataclass

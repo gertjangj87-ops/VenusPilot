@@ -16,7 +16,14 @@ class TariffModel(Protocol):
 
     def buy_price(self, spot_eur_kwh: float) -> float: ...
 
-    def sell_price(self, spot_eur_kwh: float) -> float: ...
+    def sell_price(
+        self,
+        spot_eur_kwh: float,
+        *,
+        slot_start_utc: datetime | None = None,
+        latitude: float = 52.10,
+        longitude: float = 5.10,
+    ) -> float: ...
 
 
 @runtime_checkable

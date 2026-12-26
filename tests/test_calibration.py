@@ -8,15 +8,15 @@ import pytest
 
 from pydantic import ValidationError
 
-from venuspilot.calibration import (
+from venuspilot.core.calibration import (
     build_daily_summary,
     calibrate_base_load_w,
     calibrate_load_profile_w,
     calibrate_measured_rte,
     calibrate_pv_factor_for_day,
 )
-from venuspilot.config import BatteryConfig, CalibrationConfig, LoadProfileBlockConfig
-from venuspilot.storage import Storage
+from venuspilot.core.config import BatteryConfig, CalibrationConfig, LoadProfileBlockConfig
+from venuspilot.core.storage import Storage
 
 
 def test_sqlite_has_four_tables_and_preserves_live_15m_rows(tmp_path) -> None:
@@ -41,13 +41,13 @@ def test_sqlite_has_four_tables_and_preserves_live_15m_rows(tmp_path) -> None:
         assert row["grid_avg_w"] == 312.5
 
         # PV Insights backfill fills NULL pv_actual_w without touching grid_avg_w
-        storage.backfill_insights_pv([(slot, 1450.0)])
+        storage.backfill_pv_15m([(slot, 1450.0)])
         row = storage.get_telemetry_range(slot, slot + timedelta(minutes=15))[0]
         assert row["grid_avg_w"] == 312.5
         assert row["pv_actual_w"] == 1450.0
 
         # Second PV backfill MUST NOT overwrite existing pv_actual_w
-        storage.backfill_insights_pv([(slot, 111.0)])
+        storage.backfill_pv_15m([(slot, 111.0)])
         row = storage.get_telemetry_range(slot, slot + timedelta(minutes=15))[0]
         assert row["pv_actual_w"] == 1450.0
     finally:
@@ -627,7 +627,7 @@ def test_calibration_1b_nan_guards_pv_fail_closed_rte_guards_and_savings_null_gr
     """Commit 1B: NaN/Inf guards, 00:00-05:00 PV-null rule, legacy base_load_w fallback, partial-day PV, RTE & savings."""
     from zoneinfo import ZoneInfo
 
-    from venuspilot.calibration import _clamp, compute_savings_eur
+    from venuspilot.core.calibration import _clamp, compute_savings_eur
 
     # 1. _clamp rejects NaN / Inf explicitly (never silently returns hi!)
     with pytest.raises(ValueError):
@@ -722,8 +722,8 @@ def test_storage_schema_migration_backup_7d_retention_and_cli_report(tmp_path) -
     import sqlite3
 
     from venuspilot.cli import render_report
-    from venuspilot.config import Settings
-    from venuspilot.models import DailySummary
+    from venuspilot.core.config import Settings
+    from venuspilot.core.models import DailySummary
 
     # 1. Create a pre-migration legacy DB WITHOUT modbus_writes / bms_glitches / p1_stale_seconds
     db_file = tmp_path / "legacy.db"
@@ -829,7 +829,7 @@ def test_commit2_storage_load_calibration_nan_clamping_and_corrupt_iso() -> None
     """Commit 2E/2G: load_calibration guards & clamps NaN/out-of-range values; _parse_iso handles corrupt timestamps."""
     import math
 
-    from venuspilot.storage import _parse_iso
+    from venuspilot.core.storage import _parse_iso
 
     st = Storage(":memory:")
     cfg = CalibrationConfig()
@@ -872,7 +872,7 @@ def test_load_profile_recency_weighted_p25_p50_p75_and_export_savings() -> None:
     """Recency-weighted P25/P50/P75 prioritizes recent days, resists 1 outlier, and splits export savings."""
     from zoneinfo import ZoneInfo
 
-    from venuspilot.calibration import compute_savings_eur
+    from venuspilot.core.calibration import compute_savings_eur
 
     st = Storage(":memory:")
     cfg = CalibrationConfig(load_profile_window_days=7, load_profile_recency_half_life_days=5.0)

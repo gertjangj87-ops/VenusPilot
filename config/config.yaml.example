@@ -61,17 +61,21 @@ battery:
     balance_timeout_minutes: 120
 
 # 2. Electricity Prices & Tariff Formula (`adapters/prices/`)
-# Default formula: Dutch 2027 dynamic tariff (no net metering)
+# Default formula: Dutch 2027 Zonneplan dynamic tariff (no net metering)
 #   Buy    = (1 + vat_rate) * spot + buy_markup_eur_kwh + energy_tax_eur_kwh
-#   Export = spot + sell_bonus_eur_kwh (unclamped — negative prices stay negative)
+#   Export = (spot + sell_bonus_eur_kwh) * sell_bonus_multiplier during daylight when > 0
+#            (Zonnebonus 2027); bare `spot` outside daylight or when `spot + bonus <= 0`.
 prices:
   type: "energyzero_nl"          # Built-in: "energyzero_nl"
   tariff:
     type: "nl_dynamic_2027"      # "nl_dynamic_2027" | "fixed" | "passthrough"
     vat_rate: 0.21
     buy_markup_eur_kwh: 0.0200   # Purchasing fee incl. VAT
-    energy_tax_eur_kwh: 0.1065   # Energy tax incl. VAT (verify your local 2027 rate)
-    sell_bonus_eur_kwh: 0.0200   # Export bonus on top of bare spot
+    energy_tax_eur_kwh: 0.1065   # Energy tax incl. VAT (Belastingplan 2027)
+    sell_bonus_eur_kwh: 0.0200   # Zonnebonus base addition (check 0.01653 if excl. VAT on invoice)
+    sell_bonus_multiplier: 1.10  # Zonnebonus +10% daylight multiplier
+    sell_bonus_daylight_only: true   # Only between astronomical sunrise & sunset
+    sell_bonus_positive_only: true   # Disabled when `spot + sell_bonus_eur_kwh <= 0`
 
 # 3. Solar Forecast Provider (`adapters/solar/`)
 # Azimuth convention (Open-Meteo): 0 = South, -90 = East, +90 = West, ±180 = North.

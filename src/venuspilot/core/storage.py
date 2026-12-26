@@ -286,9 +286,6 @@ class Storage:
             )
             return max(cur1.rowcount, 0) + max(cur2.rowcount, 0)
 
-    # Backwards-compatible alias for existing tests
-    backfill_insights_pv = backfill_pv_15m
-
     def has_any_modbus_telemetry(self) -> bool:
         """Return True once at least one telemetry row contains live Modbus battery power."""
         with self._lock:

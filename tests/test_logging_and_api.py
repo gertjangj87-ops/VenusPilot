@@ -12,9 +12,9 @@ from fastapi.testclient import TestClient
 import pytest
 
 from venuspilot import __version__
-from venuspilot.api import create_app
-from venuspilot.config import P1BridgeConfig, Settings
-from venuspilot.logging_utils import (
+from venuspilot.core.api import create_app
+from venuspilot.core.config import P1BridgeConfig, Settings
+from venuspilot.core.logging_utils import (
     MAX_TRACEBACK_LINES,
     RING_BUFFER_MAXLEN,
     RingBufferLogHandler,
@@ -24,9 +24,9 @@ from venuspilot.logging_utils import (
     sanitize_secrets,
 )
 from venuspilot.p1_bridge import create_p1_bridge_app
-from venuspilot.regret import run_regret_analysis
-from venuspilot.scheduler import VenusPilotEngine
-from venuspilot.storage import Storage
+from venuspilot.core.regret import run_regret_analysis
+from venuspilot.core.scheduler import VenusPilotEngine
+from venuspilot.core.storage import Storage
 
 
 def test_ring_buffer_deduplication_milestone_filter_and_eviction() -> None:

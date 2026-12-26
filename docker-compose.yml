@@ -56,7 +56,7 @@ services:
       - CONFIG_PATH=/app/config/config.yaml
       - P1_LISTEN_HOST=0.0.0.0
       - P1_LISTEN_PORT=8081
-      - P1_DONGLE_WS_URL=${P1_DONGLE_WS_URL:-${HOMEY_DONGLE_WS_URL:-}}
+      - P1_DONGLE_WS_URL=${P1_DONGLE_WS_URL:-}
       - P1_STALE_HTTP_MODE=${P1_STALE_HTTP_MODE:-503}
     volumes:
       - ./config:/app/config:ro

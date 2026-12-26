@@ -40,6 +40,9 @@ def _floor_to_quarter(dt: datetime) -> datetime:
 def _expand_to_quarters(
     raw_slots: list[tuple[datetime, datetime, float]],
     tariff: TariffConfig,
+    *,
+    latitude: float = 52.10,
+    longitude: float = 5.10,
 ) -> list[PriceSlot]:
     """Normalize raw (start_utc, end_utc, spot_eur) entries into 15-min PriceSlots."""
     result: dict[datetime, PriceSlot] = {}
@@ -48,9 +51,9 @@ def _expand_to_quarters(
     for start_utc, end_utc, spot in raw_slots:
         duration_min = int(round((end_utc - start_utc).total_seconds() / 60.0))
         buy = tariff.buy_price(spot)
-        sell = tariff.sell_price(spot)
 
         if duration_min == 15:
+            sell = tariff.sell_price(spot, slot_start_utc=start_utc, latitude=latitude, longitude=longitude)
             result[start_utc] = PriceSlot(
                 start_utc=start_utc,
                 end_utc=end_utc,
@@ -63,12 +66,13 @@ def _expand_to_quarters(
             for q in range(4):
                 q_start = start_utc + timedelta(minutes=15 * q)
                 q_end = q_start + timedelta(minutes=15)
+                q_sell = tariff.sell_price(spot, slot_start_utc=q_start, latitude=latitude, longitude=longitude)
                 result[q_start] = PriceSlot(
                     start_utc=q_start,
                     end_utc=q_end,
                     spot_eur_kwh=spot,
                     buy_eur_kwh=buy,
-                    sell_eur_kwh=sell,
+                    sell_eur_kwh=q_sell,
                 )
         else:
             logger.warning(
@@ -90,6 +94,9 @@ def _expand_to_quarters(
 def parse_energyzero_public_response(
     payload: dict[str, Any],
     tariff: TariffConfig,
+    *,
+    latitude: float = 52.10,
+    longitude: float = 5.10,
 ) -> list[PriceSlot]:
     """Parse EnergyZero public v1 (`INTERVAL_QUARTER`) payload into 15-min PriceSlots."""
     interval_label = payload.get("interval", "")
@@ -123,12 +130,15 @@ def parse_energyzero_public_response(
     if not raw_slots:
         raise ValueError("EnergyZero public payload contained zero valid finite price entries")
 
-    return _expand_to_quarters(raw_slots, tariff)
+    return _expand_to_quarters(raw_slots, tariff, latitude=latitude, longitude=longitude)
 
 
 def parse_energyzero_legacy_response(
     payload: dict[str, Any],
     tariff: TariffConfig,
+    *,
+    latitude: float = 52.10,
+    longitude: float = 5.10,
 ) -> list[PriceSlot]:
     """Fallback parser for legacy `api.energyzero.nl/v1/energyprices` (hourly)."""
     entries = payload.get("Prices")
@@ -155,7 +165,7 @@ def parse_energyzero_legacy_response(
     if not raw_slots:
         raise ValueError("EnergyZero legacy payload contained zero valid finite price entries")
 
-    return _expand_to_quarters(raw_slots, tariff)
+    return _expand_to_quarters(raw_slots, tariff, latitude=latitude, longitude=longitude)
 
 
 def validate_daily_quarter_counts(slots: list[PriceSlot], tz_name: str = "Europe/Amsterdam") -> dict[str, int]:
@@ -182,6 +192,8 @@ async def fetch_epex_prices(
     *,
     now_utc: datetime | None = None,
     tz_name: str = "Europe/Amsterdam",
+    latitude: float = 52.10,
+    longitude: float = 5.10,
     include_past_today: bool = False,
     client: httpx.AsyncClient | None = None,
 ) -> tuple[list[PriceSlot], bool]:
@@ -203,7 +215,9 @@ async def fetch_epex_prices(
             }
             resp = await http.get(ENERGYZERO_PUBLIC_URL, params=params)
             resp.raise_for_status()
-            slots = parse_energyzero_public_response(resp.json(), tariff)
+            slots = parse_energyzero_public_response(
+                resp.json(), tariff, latitude=latitude, longitude=longitude
+            )
             tomorrow_key = local_tomorrow.strftime("%Y-%m-%d")
             has_tomorrow = (
                 sum(1 for s in slots if s.start_utc.astimezone(tz).strftime("%Y-%m-%d") == tomorrow_key) >= 92
@@ -219,7 +233,9 @@ async def fetch_epex_prices(
                         },
                     )
                     tmrw_resp.raise_for_status()
-                    tmrw_slots = parse_energyzero_public_response(tmrw_resp.json(), tariff)
+                    tmrw_slots = parse_energyzero_public_response(
+                        tmrw_resp.json(), tariff, latitude=latitude, longitude=longitude
+                    )
                     merged = {s.start_utc.astimezone(timezone.utc): s for s in slots}
                     for s in tmrw_slots:
                         merged[s.start_utc.astimezone(timezone.utc)] = s
@@ -250,7 +266,9 @@ async def fetch_epex_prices(
                 },
             )
             resp.raise_for_status()
-            slots = parse_energyzero_legacy_response(resp.json(), tariff)
+            slots = parse_energyzero_legacy_response(
+                resp.json(), tariff, latitude=latitude, longitude=longitude
+            )
 
         counts = validate_daily_quarter_counts(slots, tz_name=tz_name)
         tomorrow_key = local_tomorrow.strftime("%Y-%m-%d")
@@ -280,9 +298,18 @@ async def fetch_epex_prices(
 class EnergyZeroNlPriceProvider:
     """`PriceProvider` adapter for EnergyZero Netherlands 15-minute EPEX SPOT prices."""
 
-    def __init__(self, tariff: TariffConfig, *, tz_name: str = "Europe/Amsterdam") -> None:
+    def __init__(
+        self,
+        tariff: TariffConfig,
+        *,
+        tz_name: str = "Europe/Amsterdam",
+        latitude: float = 52.10,
+        longitude: float = 5.10,
+    ) -> None:
         self.tariff = tariff
         self.tz_name = tz_name
+        self.latitude = latitude
+        self.longitude = longitude
 
     async def fetch_prices(
         self,
@@ -295,6 +322,8 @@ class EnergyZeroNlPriceProvider:
             self.tariff,
             now_utc=now_utc,
             tz_name=self.tz_name,
+            latitude=self.latitude,
+            longitude=self.longitude,
             include_past_today=include_past_today,
             client=client,
         )
@@ -307,6 +336,8 @@ class EnergyZeroNlPriceProvider:
 )
 def _build_energyzero_nl(settings: Settings) -> EnergyZeroNlPriceProvider:
     return EnergyZeroNlPriceProvider(
-        settings.tariff,
+        settings.prices.tariff,
         tz_name=settings.location.timezone,
+        latitude=settings.location.latitude,
+        longitude=settings.location.longitude,
     )

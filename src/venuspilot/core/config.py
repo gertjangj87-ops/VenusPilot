@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import logging
 import os
 from pathlib import Path
@@ -102,11 +103,13 @@ class BatteryConfig(BaseModel):
 class TariffConfig(BaseModel):
     """Electricity tariff formula translating wholesale spot to retail buy/export rates.
 
-    Default (`nl_dynamic_2027` — Dutch 2027 dynamic tariff without net metering):
+    Default (`nl_dynamic_2027` — Dutch 2027 Zonneplan dynamic tariff without net metering):
     - Buy (all-in):  (1 + vat_rate) * epex_bare + buy_markup_eur_kwh + energy_tax_eur_kwh
                      Default = 1.21 * epex_bare + 0.1265
-    - Sell (export): epex_bare + sell_bonus_eur_kwh  (no VAT, no energy tax, allows negative)
-                     Default = epex_bare + 0.0200
+    - Sell (export): During daylight (sunrise..sunset) when `epex_bare + sell_bonus_eur_kwh > 0`:
+                     (epex_bare + sell_bonus_eur_kwh) * sell_bonus_multiplier
+                     Default = (epex_bare + 0.0200) * 1.10 (Zonnebonus 2027).
+                     Outside daylight or when `epex_bare + sell_bonus_eur_kwh <= 0`: bare `epex_bare`.
     """
 
     type: Literal["nl_dynamic_2027", "fixed", "passthrough"] = "nl_dynamic_2027"
@@ -114,6 +117,9 @@ class TariffConfig(BaseModel):
     buy_markup_eur_kwh: float = Field(default=0.0200)
     energy_tax_eur_kwh: float = Field(default=0.1065)
     sell_bonus_eur_kwh: float = Field(default=0.0200)
+    sell_bonus_multiplier: float = Field(default=1.10, ge=1.0, le=2.0)
+    sell_bonus_daylight_only: bool = True
+    sell_bonus_positive_only: bool = True
     fixed_buy_eur_kwh: float | None = None
     fixed_sell_eur_kwh: float | None = None
 
@@ -131,10 +137,24 @@ class TariffConfig(BaseModel):
 
         return float(build_tariff_model(self).buy_price(epex_bare))
 
-    def sell_price(self, epex_bare: float) -> float:
+    def sell_price(
+        self,
+        epex_bare: float,
+        *,
+        slot_start_utc: datetime | None = None,
+        latitude: float = 52.10,
+        longitude: float = 5.10,
+    ) -> float:
         from venuspilot.adapters.prices.tariffs import build_tariff_model
 
-        return float(build_tariff_model(self).sell_price(epex_bare))
+        return float(
+            build_tariff_model(self).sell_price(
+                epex_bare,
+                slot_start_utc=slot_start_utc,
+                latitude=latitude,
+                longitude=longitude,
+            )
+        )
 
 
 class PricesConfig(BaseModel):
@@ -223,13 +243,6 @@ class CalibrationConfig(BaseModel):
     load_profile_min_day_coverage: float = Field(default=0.60, gt=0.0, le=1.0)
     load_profile_min_days: int = Field(default=3, ge=1)
     load_profile_blocks: list[LoadProfileBlockConfig] = Field(default_factory=default_load_profile_blocks)
-
-    # Legacy alias fields kept for backwards compatibility (mirror `night` block when untouched)
-    base_load_default_w: float = Field(default=400.0, gt=0.0)
-    base_load_min_w: float = Field(default=200.0, gt=0.0)
-    base_load_max_w: float = Field(default=700.0, gt=0.0)
-    base_load_window_days: int = Field(default=7, ge=1)
-    base_load_min_samples: int = Field(default=48, ge=1)
 
     pv_factor_default: float = Field(default=0.85, gt=0.0)
     pv_factor_alpha: float = Field(default=0.10, gt=0.0, le=1.0)
@@ -533,7 +546,7 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         settings.modbus.port = int(v)
     if v := os.getenv("MARSTEK_UNIT_ID"):
         settings.modbus.unit_id = int(v)
-    if v := (os.getenv("P1_DONGLE_WS_URL") or os.getenv("HOMEY_DONGLE_WS_URL")):
+    if v := os.getenv("P1_DONGLE_WS_URL"):
         settings.p1_bridge.dongle_ws_url = v
     if v := os.getenv("P1_BRIDGE_URL"):
         settings.p1_bridge.venuspilot_p1_url = v
