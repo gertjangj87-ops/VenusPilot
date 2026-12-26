@@ -118,6 +118,7 @@ def test_api_endpoints_auth_and_schedule_widget() -> None:
     settings.modbus.dry_run = True
     settings.api.webhook_secret = "supersecret"
     settings.planner.ev_release_debounce_s = 45
+    settings.planner.ev_allow_peak_discharge = False
 
     engine = _seed_engine(settings)
     app = create_app(engine, manage_lifecycle=False)
@@ -421,6 +422,7 @@ async def test_override_warns_during_ev_and_persisted_ev_debounce_survives_resta
     settings.storage.db_path = str(db_file)
     settings.modbus.dry_run = True
     settings.planner.ev_release_debounce_s = 45
+    settings.planner.ev_allow_peak_discharge = False
 
     engine = VenusPilotEngine(settings)
     now_q = datetime.now(timezone.utc).replace(second=0, microsecond=0)
@@ -1165,6 +1167,7 @@ async def test_pr4_strict_bool_empty_marstek_host_and_ev_override_interlocks(tmp
     settings.modbus.dry_run = True
     settings.api.webhook_secret = "sec"
     settings.planner.ev_release_debounce_s = 0
+    settings.planner.ev_allow_peak_discharge = False
     engine = _seed_engine(settings)
     app = create_app(engine, manage_lifecycle=False)
     client = TestClient(app)

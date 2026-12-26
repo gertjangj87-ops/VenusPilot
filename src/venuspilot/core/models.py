@@ -199,6 +199,7 @@ class CalibrationSnapshot:
     measured_rte: float
     load_profile_w: dict[str, float] = field(default_factory=dict)
     load_profile_quantiles: dict[str, dict[str, float]] = field(default_factory=dict)
+    pv_multiplane: dict[str, Any] | None = None
     last_full_balance_at: datetime | None = None
     rte_anchor_ts: datetime | None = None
     rte_anchor_soc: float | None = None

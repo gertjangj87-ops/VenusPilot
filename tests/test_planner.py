@@ -1332,7 +1332,7 @@ def test_export_arbitrage_only_triggers_when_profitable_respects_ev_and_p75_unma
         current_soc_pct=90.0,
         calibration=cal,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=True),
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=True, ev_allow_peak_discharge=False),
         ev_charging=True,
         now_utc=t0,
     )

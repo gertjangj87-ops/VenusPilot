@@ -999,3 +999,90 @@ def test_measured_rte_reanchors_after_rte_max_days_without_updating() -> None:
         assert st.load_calibration(cfg).rte_anchor_ts == t_late
     finally:
         st.close()
+
+
+def test_pv_multiplane_nnls_growth_model_fallback_active_and_winter_persistence() -> None:
+    """1: 4-plane NNLS growth model stays in fallback on diffuse-only winter, recovers East-West roof on sunny days, and survives gray weeks."""
+    from venuspilot.adapters.solar.open_meteo.provider import compute_virtual_plane_irradiances
+    from venuspilot.core.calibration import calibrate_pv_multiplane, predict_pv_multiplane_w
+    from venuspilot.core.config import PvPlaneConfig
+
+    st = Storage(":memory:")
+    cfg = CalibrationConfig(
+        pv_multiplane_enabled=True,
+        pv_multiplane_min_samples=48,
+        pv_multiplane_min_direct_samples=24,
+        pv_multiplane_min_morning_samples=8,
+        pv_multiplane_min_afternoon_samples=8,
+        pv_multiplane_blend_full_samples=96,
+        pv_multiplane_ridge_alpha=0.01,
+    )
+    planes = [PvPlaneConfig(kwp=4.0, tilt=35.0, azimuth=0.0)]  # User misconfigured as 4 kWp South!
+    try:
+        # 1. Diffuse-only overcast winter (DNI = 0): MUST stay strictly in `fallback` (no collinearity blow-up!)
+        t_winter = datetime(2027, 1, 10, 9, 0, tzinfo=timezone.utc)
+        for q in range(60):
+            ts = t_winter + timedelta(minutes=15 * q)
+            st.upsert_telemetry_15m(ts, pv_actual_w=200.0, pv_forecast_raw_w=250.0, dni_w_m2=0.0, dhi_w_m2=100.0)
+        st_win = calibrate_pv_multiplane(
+            st, cfg, pv_planes=planes, now_utc=t_winter + timedelta(days=2)
+        )
+        assert st_win["status"] == "fallback"
+        assert st_win["blend_weight"] == 0.0
+        assert st_win["direct_samples"] == 0
+
+        # 2. Seed 4 sunny June days of true East-West roof (2.0 kWp East + 2.0 kWp West, 0 South, 0 Flat)
+        st2 = Storage(":memory:")
+        try:
+            for d_off in range(4):
+                day_base = datetime(2027, 6, 10 + d_off, 5, 0, tzinfo=timezone.utc)
+                for q in range(48):  # 05:00..17:00 UTC (07:00..19:00 CEST)
+                    ts = day_base + timedelta(minutes=15 * q)
+                    dni = 650.0 if (q % 5 != 0) else 80.0
+                    dhi = 110.0 if (q % 5 != 0) else 220.0
+                    g_e, g_s, g_w, g_f = compute_virtual_plane_irradiances(ts, dni, dhi)
+                    true_pv_w = 2.0 * g_e + 2.0 * g_w
+                    st2.upsert_telemetry_15m(
+                        ts,
+                        pv_actual_w=round(true_pv_w, 1),
+                        pv_forecast_raw_w=round(4.0 * g_s, 1),  # misconfigured South forecast
+                        dni_w_m2=dni,
+                        dhi_w_m2=dhi,
+                    )
+
+            now_june = datetime(2027, 6, 15, 2, 15, tzinfo=timezone.utc)
+            st_sun = calibrate_pv_multiplane(st2, cfg, pv_planes=planes, now_utc=now_june)
+            assert st_sun["status"] == "active"
+            assert st_sun["blend_weight"] == 1.0
+            assert st_sun["condition_number"] is not None and st_sun["condition_number"] < 250.0
+            # Recovers East (~2.0 kWp) and West (~2.0 kWp) and drops misconfigured South near 0!
+            assert st_sun["weights_kwp"]["east"] == pytest.approx(2.0, abs=0.25)
+            assert st_sun["weights_kwp"]["west"] == pytest.approx(2.0, abs=0.25)
+            assert st_sun["weights_kwp"]["south"] < 0.35
+            assert st_sun["shadow_mae_w"] < st_sun["single_factor_mae_w"]
+
+            # Predict using learned multi-plane model matches true morning East-West generation!
+            ts_morn = datetime(2027, 6, 15, 6, 30, tzinfo=timezone.utc)
+            g_e, g_s, g_w, _ = compute_virtual_plane_irradiances(ts_morn, 700.0, 100.0)
+            pred_w = predict_pv_multiplane_w(
+                4.0 * g_s,
+                ts_utc=ts_morn,
+                dni_w_m2=700.0,
+                dhi_w_m2=100.0,
+                pv_factor=0.85,
+                mp_state=st_sun,
+                enabled=True,
+            )
+            assert pred_w == pytest.approx(2.0 * g_e + 2.0 * g_w, rel=0.10)
+
+            # 3. Survives 90-day retention / gray winter window without losing persisted active weights
+            st_later = calibrate_pv_multiplane(
+                st2, cfg, pv_planes=planes, now_utc=datetime(2027, 12, 15, 2, 15, tzinfo=timezone.utc)
+            )
+            assert st_later["status"] == "active"
+            assert st_later["blend_weight"] == 1.0
+            assert st_later["weights_kwp"]["east"] == pytest.approx(st_sun["weights_kwp"]["east"], abs=1e-3)
+        finally:
+            st2.close()
+    finally:
+        st.close()

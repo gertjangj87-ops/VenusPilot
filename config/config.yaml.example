@@ -113,6 +113,7 @@ planner:
   min_charge_block_quarters: 2   # Avoids isolated 15m grid-charge spikes
   ev_release_debounce_s: 45
   ev_max_pause_hours: 12.0
+  ev_lookahead_quarters: 8       # Block discharge for 2h (8 quarters) in LP while EV is charging (0 = slot 0 only)
   # Set to `true` on a single-phase connection or shared circuit without dynamic EV load-balancing
   ev_block_grid_charging: false
   # Enable active Force Discharge grid export (EXPORT) on genuinely profitable spreads

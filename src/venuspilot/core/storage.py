@@ -542,6 +542,24 @@ class Storage:
                 logger.warning("Corrupt load_profile_quantiles JSON in calibration_state; using fallback")
         return result
 
+    def load_pv_multiplane_state(self) -> dict[str, Any] | None:
+        raw = self.get_state_text("pv_multiplane_state_json")
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def save_pv_multiplane_state(
+        self,
+        state: dict[str, Any],
+        *,
+        now_utc: datetime | None = None,
+    ) -> None:
+        self.set_state("pv_multiplane_state_json", value_text=json.dumps(state), now_utc=now_utc)
+
     def load_calibration(self, cfg: CalibrationConfig) -> CalibrationSnapshot:
         profile = self.load_load_profile(cfg)
         quantiles = self.load_load_profile_quantiles(cfg, profile)
@@ -597,6 +615,7 @@ class Storage:
             measured_rte=measured_rte,
             load_profile_w=profile,
             load_profile_quantiles=quantiles,
+            pv_multiplane=self.load_pv_multiplane_state(),
             last_full_balance_at=_parse_iso(self.get_state_text("last_full_balance_at")),
             rte_anchor_ts=_parse_iso(self.get_state_text("rte_anchor_ts")),
             rte_anchor_soc=float(anchor_soc_row["value_num"])

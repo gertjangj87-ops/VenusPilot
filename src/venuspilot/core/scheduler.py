@@ -42,6 +42,7 @@ from venuspilot.core.calibration import (
     calibrate_load_profile_w,
     calibrate_measured_rte,
     calibrate_pv_factor_for_day,
+    calibrate_pv_multiplane,
     compute_savings_eur,
 )
 from venuspilot.core.config import Settings
@@ -1598,6 +1599,8 @@ class VenusPilotEngine:
                         battery_caps.supports_pv_block_in_hold if battery_caps is not None else True
                     ),
                     tz_name=self.settings.location.timezone,
+                    latitude=self.settings.location.latitude,
+                    longitude=self.settings.location.longitude,
                     now_utc=now_utc,
                 )
             except (RuntimeError, ValueError) as exc:
@@ -1809,6 +1812,15 @@ class VenusPilotEngine:
                 self.settings.calibration,
                 day_str,
                 tz_name=self.settings.location.timezone,
+                now_utc=now_utc,
+            )
+            calibrate_pv_multiplane(
+                self.storage,
+                self.settings.calibration,
+                latitude=self.settings.location.latitude,
+                longitude=self.settings.location.longitude,
+                tz_name=self.settings.location.timezone,
+                pv_planes=self.settings.solar.planes,
                 now_utc=now_utc,
             )
             cal_after = self.storage.load_calibration(self.settings.calibration)
@@ -2340,6 +2352,7 @@ class VenusPilotEngine:
                     "last_7d": self._compute_load_accuracy(cal.load_profile_w, hours=168),
                 },
                 "pv_factor": cal.pv_factor,
+                "pv_multiplane": cal.pv_multiplane,
                 "measured_rte": cal.measured_rte,
                 "measured_rte_pct": round(cal.measured_rte * 100.0, 1),
                 "last_full_balance_at": cal.last_full_balance_at.isoformat()

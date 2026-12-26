@@ -536,6 +536,8 @@ def build_plan(
     absorbs_pv_in_hold: bool = True,
     supports_pv_block_in_hold: bool = True,
     tz_name: str = "Europe/Amsterdam",
+    latitude: float = 52.10,
+    longitude: float = 5.10,
     now_utc: datetime | None = None,
 ) -> PlanResult:
     """Compute the optimal strategic schedule (`CHARGE`, `HOLD`, `DISCHARGE`, `EV_PAUSE`) over available quarters.
@@ -612,11 +614,33 @@ def build_plan(
         if not math.isfinite(slot_load_w) or slot_load_w < 0.0:
             raise ValueError(f"slot_load_w must be finite and >= 0 (got {slot_load_w!r})")
         slot_load_kwh = (slot_load_w / 1000.0) * _QUARTER_HOURS
-        raw_pv = pv_forecast[s.start_utc].raw_w if s.start_utc in pv_forecast else 0.0
+        fc_entry = pv_forecast.get(s.start_utc)
+        raw_pv = fc_entry.raw_w if fc_entry is not None else 0.0
         if not math.isfinite(raw_pv):
             logger.warning("Coercing non-finite raw_pv=%r at %s to 0.0", raw_pv, s.start_utc.isoformat())
             raw_pv = 0.0
-        pv_w = max(0.0, raw_pv * calibration.pv_factor)
+        if (
+            cal_cfg.pv_multiplane_enabled
+            and calibration.pv_multiplane is not None
+            and fc_entry is not None
+            and fc_entry.dni_w_m2 is not None
+            and fc_entry.dhi_w_m2 is not None
+        ):
+            from venuspilot.core.calibration import predict_pv_multiplane_w
+
+            pv_w = predict_pv_multiplane_w(
+                raw_pv,
+                ts_utc=s.start_utc,
+                dni_w_m2=fc_entry.dni_w_m2,
+                dhi_w_m2=fc_entry.dhi_w_m2,
+                pv_factor=calibration.pv_factor,
+                mp_state=calibration.pv_multiplane,
+                enabled=True,
+                latitude=latitude,
+                longitude=longitude,
+            )
+        else:
+            pv_w = max(0.0, raw_pv * calibration.pv_factor)
         pv_kwh = (pv_w / 1000.0) * _QUARTER_HOURS
         slot_load_w_list.append(slot_load_w)
         slot_load_p75_w_list.append(slot_load_p75_w)
