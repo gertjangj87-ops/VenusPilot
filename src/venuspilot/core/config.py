@@ -192,6 +192,7 @@ class PlannerConfig(BaseModel):
     single_quarter_charge_min_spread_eur: float = Field(default=0.05, ge=0.0, le=0.50)
     allow_pv_passthrough_hold: bool = True
     pv_passthrough_min_spread_eur: float = Field(default=0.02, ge=0.0, le=0.20)
+    pv_passthrough_min_surplus_ratio: float = Field(default=1.5, ge=1.0, le=5.0)
     ev_release_debounce_s: int = Field(default=45, ge=0, le=300)
     ev_max_pause_hours: float = Field(default=12.0, gt=0.0, le=48.0)
     ev_block_grid_charging: bool = False

@@ -52,6 +52,7 @@ def _solve_lp(
     soft_balance_penalty: float = 10.0,
     blocked_grid_charge_slots: set[int] | None = None,
     blocked_discharge_slots: set[int] | None = None,
+    blocked_export_slots: set[int] | None = None,
     allow_export: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Solve the quarter-hourly battery dispatch LP via SciPy HiGHS.
@@ -73,6 +74,7 @@ def _solve_lp(
     bounds: list[tuple[float, float]] = []
     blocked_chg = blocked_grid_charge_slots or set()
     blocked_dis = blocked_discharge_slots or set()
+    blocked_exp = blocked_export_slots or set()
 
     for t in range(n):
         idx = 5 * t
@@ -112,6 +114,7 @@ def _solve_lp(
             if (
                 allow_export
                 and t not in blocked_dis
+                and t not in blocked_exp
                 and sell_prices[t] > 0.0
                 and not sim_export_profitable
             )
@@ -636,6 +639,8 @@ def build_plan(
 
     ev_blocked_chg: set[int] = {0} if (ev_charging and planner_cfg.ev_block_grid_charging) else set()
     ev_blocked_dis: set[int] = {0} if (ev_charging and not ev_peak_discharge_allowed) else set()
+    base_blocked_chg: set[int] = ev_blocked_chg | gap_filled_indices
+    blocked_exp: set[int] | None = gap_filled_indices or None
     allow_export = bool(planner_cfg.allow_grid_export_arbitrage)
 
     # Solve unconstrained base LP first
@@ -653,8 +658,9 @@ def build_plan(
         min_arbitrage_margin=planner_cfg.min_arbitrage_margin_eur,
         tie_breaker=planner_cfg.tie_breaker_eur_per_kwh,
         terminal_value=terminal_value,
-        blocked_grid_charge_slots=ev_blocked_chg or None,
+        blocked_grid_charge_slots=base_blocked_chg or None,
         blocked_discharge_slots=ev_blocked_dis or None,
+        blocked_export_slots=blocked_exp,
         allow_export=allow_export,
     )
 
@@ -707,6 +713,7 @@ def build_plan(
                     force_full_at_slot=hard_balance_end_idx,
                     blocked_grid_charge_slots=hard_blocked_chg,
                     blocked_discharge_slots=blocked_dis,
+                    blocked_export_slots=blocked_exp,
                     allow_export=allow_export,
                 )
             except RuntimeError as exc:
@@ -744,9 +751,9 @@ def build_plan(
             needed_ac = max(0.0, e_max - e_init)
             short_horizon = (max_chg_kwh * rte > 0.0) and (math.ceil(needed_ac / (max_chg_kwh * rte)) > n)
             soft_blocked_chg = (
-                (soft_peaks | ev_blocked_chg)
+                (soft_peaks | base_blocked_chg)
                 if short_horizon
-                else (ev_blocked_chg or None)
+                else (base_blocked_chg or None)
             )
             bal_slot = _pick_soft_balance_slot(
                 buy_prices,
@@ -778,6 +785,7 @@ def build_plan(
                         soft_balance_penalty=10.0,
                         blocked_grid_charge_slots=soft_blocked_chg,
                         blocked_discharge_slots=ev_blocked_dis or None,
+                        blocked_export_slots=blocked_exp,
                         allow_export=allow_export,
                     )
                     balancing_active = True
@@ -919,10 +927,68 @@ def build_plan(
                     suppressed_charge_slots.add(k)
             t = end_t + 1
 
+    # Helper: forward physical simulation over `raw_modes` so `expected_socs` and per-slot flows
+    # stay 100% consistent after each post-processing pass (Pass 1.5, Pass 1.75, Pass 2, Pass 2.5).
+    def _run_forward_sim() -> tuple[list[float], list[float], list[float], list[float], list[float]]:
+        f_c_grid: list[float] = []
+        f_c_pv: list[float] = []
+        f_d_house: list[float] = []
+        f_d_export: list[float] = []
+        f_socs: list[float] = []
+        e_cur_sim = e_init
+        for idx_t in range(n):
+            m_t = raw_modes[idx_t]
+            max_ac_in_t = max(0.0, (e_max - e_cur_sim) / rte) if rte > 0.0 else 0.0
+            if m_t == BatteryMode.CHARGE:
+                cap_in_t = min(max_chg_kwh, max_ac_in_t)
+                cpv_t = min(pv_surpluses_kwh[idx_t], cap_in_t)
+                lp_cg_t = float(c_grid[idx_t])
+                if lp_cg_t > 0.0:
+                    cg_t = min(lp_cg_t, max(0.0, cap_in_t - cpv_t))
+                else:
+                    setpoint_kwh_t = (raw_charge_w[idx_t] / 1000.0) * _QUARTER_HOURS
+                    cg_t = min(max(0.0, setpoint_kwh_t - cpv_t), max(0.0, cap_in_t - cpv_t))
+                dh_t = 0.0
+                de_t = 0.0
+            elif m_t == BatteryMode.EXPORT:
+                cpv_t = 0.0
+                cg_t = 0.0
+                cap_out_t = min(max_dis_kwh, e_cur_sim)
+                dh_t = min(net_loads_kwh[idx_t], cap_out_t)
+                lp_exp_t = float(d_exp[idx_t])
+                want_exp_t = (
+                    lp_exp_t
+                    if lp_exp_t > 0.0
+                    else max(0.0, (raw_discharge_w[idx_t] / 1000.0) * _QUARTER_HOURS - dh_t)
+                )
+                de_t = min(want_exp_t, max(0.0, cap_out_t - dh_t))
+            elif m_t == BatteryMode.DISCHARGE:
+                cg_t = 0.0
+                de_t = 0.0
+                cpv_t = min(pv_surpluses_kwh[idx_t], max_chg_kwh, max_ac_in_t)
+                dh_t = min(net_loads_kwh[idx_t], max_dis_kwh, e_cur_sim)
+            else:
+                # HOLD or EV_PAUSE
+                cg_t = 0.0
+                dh_t = 0.0
+                de_t = 0.0
+                allow_pv_t = absorbs_pv_in_hold and (idx_t not in block_pv_charge_slots)
+                cpv_t = min(pv_surpluses_kwh[idx_t], max_chg_kwh, max_ac_in_t) if allow_pv_t else 0.0
+
+            e_cur_sim = max(0.0, min(e_max, e_cur_sim + rte * (cg_t + cpv_t) - dh_t - de_t))
+            f_c_grid.append(cg_t)
+            f_c_pv.append(cpv_t)
+            f_d_house.append(dh_t)
+            f_d_export.append(de_t)
+            f_socs.append(battery_cfg.usable_kwh_to_soc(e_cur_sim))
+        return f_c_grid, f_c_pv, f_d_house, f_d_export, f_socs
+
     # Pass 1.75: LP-guided PV passthrough (`block_pv_charge` in HOLD via RAM Standby).
     # When the LP explicitly rejected forecasted PV surplus (`c_pv[t] < 0.005`) while headroom exists,
     # block passive PV absorption ONLY when waiting saves >= `pv_passthrough_min_spread_eur` (e.g.
     # morning +€0.12 export before negative midday EPEX, or RTE loss > future buy benefit).
+    # For `will_fill_cheaper`, also require a cloud-uncertainty safety buffer (`>= 1.5x` needed AC-in)
+    # of cheaper same-day PV surplus so borderline cloudy days keep certain morning solar.
     block_pv_charge_slots: set[int] = set()
     if (
         planner_cfg.allow_pv_passthrough_hold
@@ -931,24 +997,41 @@ def build_plan(
         and not balancing_soft
     ):
         min_pv_spread = planner_cfg.pv_passthrough_min_spread_eur
+        min_surplus_ratio = planner_cfg.pv_passthrough_min_surplus_ratio
+        local_days = [s.start_utc.astimezone(tz).date() for s in slots]
         for t in range(n):
             if raw_modes[t] != BatteryMode.HOLD or t in suppressed_charge_slots:
                 continue
             if pv_surpluses_kwh[t] < thresh or float(c_pv[t]) >= 0.005:
                 continue
             e_before_t = e_init if t == 0 else float(e_next[t - 1])
-            if (e_max - e_before_t) < 0.10:
+            headroom_kwh = e_max - e_before_t
+            if headroom_kwh < 0.10:
                 continue
             future_max_buy_t = max(buy_prices[t:], default=buy_prices[t])
             rte_unprofitable = (sell_prices[t] / rte + deg) >= (future_max_buy_t + min_pv_spread)
-            future_pv_sells = [sell_prices[k] for k in range(t + 1, n) if pv_surpluses_kwh[k] >= thresh]
-            min_future_pv_sell = min(future_pv_sells) if future_pv_sells else sell_prices[t]
+            needed_ac_in = headroom_kwh / rte
+            # Use raw (uncapped) forecasted PV surplus for the cloud-uncertainty buffer:
+            # e.g. 3 kW midday sun on an 800 W inverter has >3x cloud margin, while the LP's
+            # `max(expected_socs[t:]) >= max_soc_pct - 3.0` already enforces the inverter cap.
+            cheaper_pv_surplus_kwh = sum(
+                pv_surpluses_kwh[k]
+                for k in range(t + 1, n)
+                if local_days[k] == local_days[t]
+                and pv_surpluses_kwh[k] >= thresh
+                and sell_prices[k] <= (sell_prices[t] - min_pv_spread)
+            )
             will_fill_cheaper = (
                 max(expected_socs[t:], default=0.0) >= battery_cfg.max_soc_pct - 3.0
-                and (sell_prices[t] - min_future_pv_sell) >= min_pv_spread
+                and cheaper_pv_surplus_kwh >= (min_surplus_ratio * needed_ac_in)
             )
             if rte_unprofitable or will_fill_cheaper:
                 block_pv_charge_slots.add(t)
+
+    # Refresh `expected_socs` via forward simulation BEFORE Pass 2 & Pass 2.5 so both passes
+    # evaluate the exact SoC curve after Pass 1.5 (suppressed 1q CHARGE) and Pass 1.75 (PV block).
+    if suppressed_charge_slots or block_pv_charge_slots:
+        _, _, _, _, expected_socs = _run_forward_sim()
 
     # Second pass: unmask PV-masked HOLD quarters (`net_load < mode_threshold_kwh` and `pv_pred > 0`,
     # or upper-quartile P75 load exceeding PV on a busy day). Never flips suppressed CHARGE spikes,
@@ -1047,56 +1130,9 @@ def build_plan(
                 pv_unmasked_slots.discard(0)
                 hysteresis_held_t0 = True
 
-    # Forward physical simulation pass AFTER all post-processing filters (Pass 1.5, Pass 2, Pass 2.5, EV_PAUSE)
+    # Final forward physical simulation pass AFTER all post-processing filters (Pass 1.5, 1.75, 2, 2.5, EV_PAUSE)
     # so `expected_socs` and per-slot energy flows are 100% consistent with `raw_modes` (no phantom SoC jumps!).
-    sim_c_grid: list[float] = []
-    sim_c_pv: list[float] = []
-    sim_d_house: list[float] = []
-    sim_d_export: list[float] = []
-    sim_expected_socs: list[float] = []
-    e_cur = e_init
-    for t in range(n):
-        mode = raw_modes[t]
-        max_ac_in = max(0.0, (e_max - e_cur) / rte) if rte > 0.0 else 0.0
-        if mode == BatteryMode.CHARGE:
-            cap_in = min(max_chg_kwh, max_ac_in)
-            cpv_t = min(pv_surpluses_kwh[t], cap_in)
-            lp_cg = float(c_grid[t])
-            if lp_cg > 0.0:
-                cg_t = min(lp_cg, max(0.0, cap_in - cpv_t))
-            else:
-                setpoint_kwh = (raw_charge_w[t] / 1000.0) * _QUARTER_HOURS
-                cg_t = min(max(0.0, setpoint_kwh - cpv_t), max(0.0, cap_in - cpv_t))
-            dh_t = 0.0
-            de_t = 0.0
-        elif mode == BatteryMode.EXPORT:
-            cpv_t = 0.0
-            cg_t = 0.0
-            cap_out = min(max_dis_kwh, e_cur)
-            dh_t = min(net_loads_kwh[t], cap_out)
-            lp_exp = float(d_exp[t])
-            want_exp = lp_exp if lp_exp > 0.0 else max(0.0, (raw_discharge_w[t] / 1000.0) * _QUARTER_HOURS - dh_t)
-            de_t = min(want_exp, max(0.0, cap_out - dh_t))
-        elif mode == BatteryMode.DISCHARGE:
-            cg_t = 0.0
-            de_t = 0.0
-            cpv_t = min(pv_surpluses_kwh[t], max_chg_kwh, max_ac_in)
-            dh_t = min(net_loads_kwh[t], max_dis_kwh, e_cur)
-        else:
-            # HOLD or EV_PAUSE
-            cg_t = 0.0
-            dh_t = 0.0
-            de_t = 0.0
-            allow_pv_t = absorbs_pv_in_hold and (t not in block_pv_charge_slots)
-            cpv_t = min(pv_surpluses_kwh[t], max_chg_kwh, max_ac_in) if allow_pv_t else 0.0
-
-        e_cur = max(0.0, min(e_max, e_cur + rte * (cg_t + cpv_t) - dh_t - de_t))
-        sim_c_grid.append(cg_t)
-        sim_c_pv.append(cpv_t)
-        sim_d_house.append(dh_t)
-        sim_d_export.append(de_t)
-        sim_expected_socs.append(battery_cfg.usable_kwh_to_soc(e_cur))
-
+    sim_c_grid, sim_c_pv, sim_d_house, sim_d_export, sim_expected_socs = _run_forward_sim()
     expected_socs = sim_expected_socs
 
     # Third pass: compute end-of-contiguous-CHARGE-block target_soc_pct (for Modbus 42011)
