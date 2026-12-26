@@ -232,6 +232,8 @@ class HealthResponse(BaseModel):
     dry_run: bool = Field(..., description="True when running in Shadow Mode (`DRY_RUN=true`).")
     active_mode: str = Field(..., description="Current effective battery mode.")
     block_pv_charge: bool = Field(default=False, description="True when HOLD is blocking PV absorption (RAM Standby) to export solar at a better price.")
+    pv_charging: bool = Field(default=False, description="True when the battery is currently charging from solar PV surplus (> 25 W).")
+    pv_charge_w: float = Field(default=0.0, description="Estimated battery charging power coming from solar PV surplus (W).")
     has_plan: bool = Field(..., description="True once at least one strategic plan has been computed.")
     has_telemetry: bool = Field(..., description="True once at least one Modbus telemetry poll has succeeded.")
     tasks_ok: bool = Field(..., description="True when all background scheduler loops are alive.")
@@ -288,6 +290,8 @@ class LiveResponse(BaseModel):
     webhook_secret_configured: bool = Field(..., description="True when WEBHOOK_SECRET is set (required before DRY_RUN=false).")
     active_mode: str = Field(..., description="Current effective battery mode.")
     block_pv_charge: bool = Field(default=False, description="True when HOLD is blocking PV absorption (RAM Standby) to export solar at a better price.")
+    pv_charging: bool = Field(default=False, description="True when the battery is currently charging from solar PV surplus (> 25 W).")
+    pv_charge_w: float = Field(default=0.0, description="Estimated battery charging power coming from solar PV surplus (W).")
     ev_charging: bool = Field(..., description="True while EV_PAUSE is active.")
     ev_power_w: float = Field(..., description="Last reported EV charging power (W).")
     override_active: bool = Field(..., description="True while a non-expired manual override is active.")
@@ -312,6 +316,15 @@ class AlarmsStatusModel(BaseModel):
     planner_error: bool = Field(..., description="True when the last LP optimization raised an error and fell back safely.")
 
 
+class TodaySummaryModel(BaseModel):
+    charged_kwh: float = Field(..., description="Battery AC energy charged today (kWh).")
+    discharged_kwh: float = Field(..., description="Battery AC energy discharged today (kWh).")
+    pv_kwh: float = Field(..., description="Measured solar PV generation today (kWh).")
+    grid_import_kwh: float = Field(..., description="Net grid import today (kWh).")
+    grid_export_kwh: float = Field(..., description="Net grid export today (kWh).")
+    savings_eur: float = Field(..., description="Estimated gross bill savings today (€).")
+
+
 class StatusResponse(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -329,6 +342,7 @@ class StatusResponse(BaseModel):
     battery: BatteryStatusModel = Field(..., description="Latest Marstek Venus E 3.0 Modbus telemetry.")
     p1: dict[str, Any] | None = Field(..., description="Latest P1-Bridge smart-meter snapshot.")
     pv: dict[str, Any] | None = Field(default=None, description="Solar PV summary (live power, forecast, today/tomorrow kWh totals).")
+    today: TodaySummaryModel = Field(..., description="Cumulative energy & savings totals for today (local 00:00–24:00).")
     calibration: CalibrationStatusModel = Field(..., description="Active self-calibration snapshot.")
     savings_today_eur: float = Field(..., description="Estimated gross bill savings today (€).")
     tomorrow_prices_available: bool = Field(..., description="True once tomorrow's 96 EPEX quarters are loaded.")
@@ -372,6 +386,8 @@ class ScheduleResponse(BaseModel):
     webhook_secret_configured: bool = Field(..., description="True when WEBHOOK_SECRET is set (required before DRY_RUN=false).")
     active_mode: str = Field(..., description="Current effective battery mode.")
     block_pv_charge: bool = Field(default=False, description="True when HOLD is blocking PV absorption (RAM Standby) to export solar at a better price.")
+    pv_charging: bool = Field(default=False, description="True when the battery is currently charging from solar PV surplus (> 25 W).")
+    pv_charge_w: float = Field(default=0.0, description="Estimated battery charging power coming from solar PV surplus (W).")
     timezone: str = Field(..., description="Configured local timezone.")
     ev_charging: bool = Field(..., description="True while EV charging is active.")
     override_active: bool = Field(..., description="True while a manual override is active.")
