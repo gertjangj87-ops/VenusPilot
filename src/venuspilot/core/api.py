@@ -90,6 +90,28 @@ class EvWebhookPayload(BaseModel):
     )
 
 
+class HomeStatePayload(BaseModel):
+    state: Literal["home", "away"] = Field(
+        ...,
+        description="Occupancy state: `home` (normal 5-block load profile) or `away` (uses `night` standby load for all hours).",
+        examples=["away"],
+    )
+    ttl_hours: float | None = Field(
+        default=None,
+        gt=0.0,
+        le=720.0,
+        description="Optional auto-expiry duration in hours for `away` (prevents getting stuck if a `home` webhook is missed).",
+        examples=[48.0],
+    )
+
+
+class HomeStateResponse(BaseModel):
+    home_state: str = Field(..., description="Active occupancy state (`home` or `away`).")
+    home_state_until_utc: str | None = Field(
+        default=None, description="ISO-8601 UTC timestamp when `away` auto-expires, or null if indefinite."
+    )
+
+
 class EvWebhookResponse(BaseModel):
     ev_charging: bool = Field(..., description="Whether EV_PAUSE is currently active.")
     debounce_pending: bool = Field(..., description="True while the 45-second EV stop release debounce is counting down.")
@@ -234,6 +256,8 @@ class HealthResponse(BaseModel):
     block_pv_charge: bool = Field(default=False, description="True when HOLD is blocking PV absorption (RAM Standby) to export solar at a better price.")
     pv_charging: bool = Field(default=False, description="True when the battery is currently charging from solar PV surplus (> 25 W).")
     pv_charge_w: float = Field(default=0.0, description="Estimated battery charging power coming from solar PV surplus (W).")
+    marginal_energy_value_eur_kwh: float | None = Field(default=None, description="LP shadow price (lambda_0) of 1 kWh AC-out stored in the battery right now (€/kWh).")
+    curtail_pv_recommended: bool = Field(default=False, description="True when export price is negative and battery is full or grid export exceeds 100 W.")
     has_plan: bool = Field(..., description="True once at least one strategic plan has been computed.")
     has_telemetry: bool = Field(..., description="True once at least one Modbus telemetry poll has succeeded.")
     tasks_ok: bool = Field(..., description="True when all background scheduler loops are alive.")
@@ -296,8 +320,12 @@ class LiveResponse(BaseModel):
     block_pv_charge: bool = Field(default=False, description="True when HOLD is blocking PV absorption (RAM Standby) to export solar at a better price.")
     pv_charging: bool = Field(default=False, description="True when the battery is currently charging from solar PV surplus (> 25 W).")
     pv_charge_w: float = Field(default=0.0, description="Estimated battery charging power coming from solar PV surplus (W).")
+    marginal_energy_value_eur_kwh: float | None = Field(default=None, description="LP shadow price (lambda_0) of 1 kWh AC-out stored in the battery right now (€/kWh).")
+    curtail_pv_recommended: bool = Field(default=False, description="True when export price is negative and battery is full or grid export exceeds 100 W.")
     ev_charging: bool = Field(..., description="True while EV_PAUSE is active.")
     ev_power_w: float = Field(..., description="Last reported EV charging power (W).")
+    home_state: str = Field(default="home", description="Active occupancy state (`home` or `away`).")
+    home_state_until_utc: str | None = Field(default=None, description="ISO-8601 UTC expiry of `away` state, or null.")
     override_active: bool = Field(..., description="True while a non-expired manual override is active.")
     override: OverrideSummary | None = Field(..., description="Active manual override details, or null.")
     circuit_breaker_open: bool = Field(..., description="True when battery drift circuit breaker is OPEN.")
@@ -338,6 +366,8 @@ class StatusResponse(BaseModel):
     block_pv_charge: bool = Field(default=False, description="True when HOLD is blocking PV absorption (RAM Standby) to export solar at a better price.")
     ev_charging: bool = Field(..., description="True while EV charging / EV_PAUSE is active.")
     ev_power_w: float = Field(..., description="Last reported EV charging power (W).")
+    home_state: str = Field(default="home", description="Active occupancy state (`home` or `away`).")
+    home_state_until_utc: str | None = Field(default=None, description="ISO-8601 UTC expiry of `away` state, or null.")
     override_active: bool = Field(..., description="True while a non-expired manual override is active.")
     override: OverrideSummary | None = Field(..., description="Active manual override details, or null.")
     circuit_breaker_open: bool = Field(..., description="True when Modbus drift circuit breaker is OPEN.")
@@ -347,6 +377,9 @@ class StatusResponse(BaseModel):
     p1: dict[str, Any] | None = Field(..., description="Latest P1-Bridge smart-meter snapshot.")
     pv: dict[str, Any] | None = Field(default=None, description="Solar PV summary (live power, forecast, today/tomorrow kWh totals).")
     today: TodaySummaryModel = Field(..., description="Cumulative energy & savings totals for today (local 00:00–24:00).")
+    marginal_energy_value_eur_kwh: float | None = Field(default=None, description="LP shadow price (lambda_0) of 1 kWh AC-out stored in the battery right now (€/kWh).")
+    expected_solar_spill_today_kwh: float = Field(default=0.0, description="Remaining predicted PV surplus today that will not fit in the battery (kWh).")
+    curtail_pv_recommended: bool = Field(default=False, description="True when export price is negative and battery is full or grid export exceeds 100 W.")
     calibration: CalibrationStatusModel = Field(..., description="Active self-calibration snapshot.")
     savings_today_eur: float = Field(..., description="Estimated gross bill savings today (€).")
     tomorrow_prices_available: bool = Field(..., description="True once tomorrow's 96 EPEX quarters are loaded.")
@@ -373,6 +406,7 @@ class PlannedSlotModel(BaseModel):
     discharge_kwh: float = Field(..., description="Planned AC energy discharged to cover house load (kWh).")
     export_kwh: float = Field(default=0.0, description="Planned AC energy force-discharged to grid for trading (kWh).")
     block_pv_charge: bool = Field(default=False, description="True when HOLD blocks PV absorption via RAM Standby to export solar now and save headroom.")
+    marginal_energy_value_eur_kwh: float | None = Field(default=None, description="LP shadow price (lambda_t) of 1 kWh AC-out stored in the battery at this quarter (€/kWh).")
     reason: str = Field(..., description="Human-readable explanation shown in the `/schedule` dashboard.")
 
 
@@ -384,6 +418,8 @@ class ScheduleResponse(BaseModel):
     horizon_quarters: int | None = Field(default=None, description="Number of 15-minute quarters planned (up to 144).")
     tomorrow_available: bool | None = Field(default=None, description="True if tomorrow's EPEX prices were included.")
     terminal_value_eur_kwh: float | None = Field(default=None, description="Conservative terminal energy value `v_end` (€/kWh).")
+    marginal_energy_value_eur_kwh: float | None = Field(default=None, description="LP shadow price (lambda_0) of 1 kWh AC-out stored in the battery right now (€/kWh).")
+    expected_solar_spill_today_kwh: float | None = Field(default=None, description="Remaining predicted PV surplus today that will not fit in the battery (kWh).")
     balancing_active: bool | None = Field(default=None, description="True when 7–14 day 100% LFP balancing is active.")
     slots: list[PlannedSlotModel] = Field(default_factory=list, description="Chronological list of planned 15-minute slots.")
     dry_run: bool = Field(..., description="True when running in Shadow Mode.")
@@ -392,6 +428,8 @@ class ScheduleResponse(BaseModel):
     block_pv_charge: bool = Field(default=False, description="True when HOLD is blocking PV absorption (RAM Standby) to export solar at a better price.")
     pv_charging: bool = Field(default=False, description="True when the battery is currently charging from solar PV surplus (> 25 W).")
     pv_charge_w: float = Field(default=0.0, description="Estimated battery charging power coming from solar PV surplus (W).")
+    marginal_energy_value_eur_kwh: float | None = Field(default=None, description="LP shadow price (lambda_0) of 1 kWh AC-out stored in the battery right now (€/kWh).")
+    curtail_pv_recommended: bool = Field(default=False, description="True when export price is negative and battery is full or grid export exceeds 100 W.")
     timezone: str = Field(..., description="Configured local timezone.")
     ev_charging: bool = Field(..., description="True while EV charging is active.")
     override_active: bool = Field(..., description="True while a manual override is active.")
@@ -681,6 +719,29 @@ def create_app(
         return await engine.handle_ev_event(
             charging=payload.charging,
             power_w=payload.power_w,
+        )
+
+    @app.post(
+        "/api/state",
+        tags=["Control"],
+        summary="Set home/away occupancy state (vacation mode)",
+        description=(
+            "Sets the occupancy state to `home` or `away`. While `away`, the planner uses the `night` "
+            "standby load across all hours and excludes `away` quarters from normal load-profile calibration. "
+            "Pass optional `ttl_hours` so `away` automatically expires back to `home` if a return webhook is missed."
+        ),
+        response_model=HomeStateResponse,
+        dependencies=[Depends(verify_secret)],
+        responses={
+            401: {"description": "Missing or invalid X-API-Key header", "model": ErrorDetailResponse},
+            422: {"description": "Invalid state or ttl_hours", "model": ErrorDetailResponse},
+            503: {"description": "WEBHOOK_SECRET is empty in live mode (fail-closed)", "model": ErrorDetailResponse},
+        },
+    )
+    async def api_state(payload: HomeStatePayload) -> dict[str, Any]:
+        return await engine.handle_home_state(
+            state=payload.state,
+            ttl_hours=payload.ttl_hours,
         )
 
     @app.post(

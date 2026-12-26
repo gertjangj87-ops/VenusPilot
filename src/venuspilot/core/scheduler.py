@@ -42,6 +42,7 @@ from venuspilot.core.calibration import (
     calibrate_load_profile_w,
     calibrate_measured_rte,
     calibrate_pv_factor_for_day,
+    calibrate_pv_multiplane,
     compute_savings_eur,
 )
 from venuspilot.core.config import Settings
@@ -163,6 +164,7 @@ class QuarterAccumulator:
     chg_kwh_counter: float | None = None
     dis_kwh_counter: float | None = None
     ev_seen: bool = False
+    away_seen: bool = False
 
     def add(
         self,
@@ -174,6 +176,7 @@ class QuarterAccumulator:
         chg_kwh: float | None,
         dis_kwh: float | None,
         ev_charging: bool,
+        home_state: str = "home",
         net_meter_kwh: float | None = None,
         sample_ts: datetime | None = None,
         sample_mono: float | None = None,
@@ -203,6 +206,8 @@ class QuarterAccumulator:
             self.dis_kwh_counter = dis_kwh
         if ev_charging:
             self.ev_seen = True
+        if home_state == "away":
+            self.away_seen = True
 
     @staticmethod
     def _avg(vals: list[float]) -> float | None:
@@ -284,6 +289,7 @@ class QuarterAccumulator:
             chg_kwh_counter=self.chg_kwh_counter,
             dis_kwh_counter=self.dis_kwh_counter,
             ev_charging=self.ev_seen,
+            home_state="away" if self.away_seen else "home",
         )
 
 
@@ -381,6 +387,17 @@ class VenusPilotEngine:
         self._persisted_balance_elapsed_s: float = persisted_bal_s
         self._persisted_active_mode_label: str | None = self.storage.get_state_text("active_mode")
         self._last_actual_mode_quarter: datetime | None = None
+
+        # Restore persisted home/away state (with optional TTL expiry)
+        raw_home_state = self.storage.get_state_text("home_state")
+        self.home_state: str = "away" if raw_home_state == "away" else "home"
+        self.home_state_until_utc: datetime | None = _parse_iso(
+            self.storage.get_state_text("home_state_until_utc")
+        )
+        if self.home_state == "away" and self.home_state_until_utc is not None:
+            if datetime.now(timezone.utc) >= self.home_state_until_utc:
+                self.home_state = "home"
+                self.home_state_until_utc = None
 
         # External data caches (keeps full calendar day slots for drift-free v_end & peaks)
         self._price_slots: list[PriceSlot] = []
@@ -756,6 +773,71 @@ class VenusPilotEngine:
             "latest_pv_w": self.latest_pv_w,
             "updated_at": self.latest_pv_updated_at.isoformat() if self.latest_pv_updated_at else None,
             "slots_filled": slots_filled,
+        }
+
+    # ------------------------------------------------------------------
+    # Home / Away state handler (POST /api/state)
+    # ------------------------------------------------------------------
+    async def _check_home_state_expiry(self, *, now_utc: datetime | None = None) -> bool:
+        """Auto-expire `away` back to `home` when `home_state_until_utc` has passed."""
+        if self.home_state != "away" or self.home_state_until_utc is None:
+            return False
+        ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        if ts_now < self.home_state_until_utc:
+            return False
+        self.home_state = "home"
+        self.home_state_until_utc = None
+        await asyncio.to_thread(
+            self.storage.set_states_atomic,
+            [("home_state", None, "home"), ("home_state_until_utc", None, None)],
+            now_utc=ts_now,
+        )
+        logger.info("Home state TTL expired — restored to 'home'", extra={"event": "home_state"})
+        return True
+
+    async def handle_home_state(
+        self,
+        *,
+        state: str,
+        ttl_hours: float | None = None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Set `home` or `away` occupancy state (persisted in SQLite, optional TTL auto-expiry)."""
+        ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        norm_state = "away" if state == "away" else "home"
+        until_utc = (
+            ts_now + timedelta(hours=float(ttl_hours))
+            if (norm_state == "away" and ttl_hours is not None)
+            else None
+        )
+        async with self._plan_lock:
+            self.home_state = norm_state
+            self.home_state_until_utc = until_utc
+            await asyncio.to_thread(
+                self.storage.set_states_atomic,
+                [
+                    ("home_state", None, norm_state),
+                    (
+                        "home_state_until_utc",
+                        None,
+                        until_utc.strftime("%Y-%m-%dT%H:%M:%SZ") if until_utc else None,
+                    ),
+                ],
+                now_utc=ts_now,
+            )
+            logger.info(
+                "Home state updated to %s (until=%s)",
+                norm_state,
+                until_utc.isoformat() if until_utc else "indefinite",
+                extra={"event": "home_state"},
+            )
+        if self._price_slots:
+            await self.run_plan_and_apply(now_utc=ts_now)
+        return {
+            "home_state": self.home_state,
+            "home_state_until_utc": (
+                self.home_state_until_utc.isoformat() if self.home_state_until_utc else None
+            ),
         }
 
     # ------------------------------------------------------------------
@@ -1288,11 +1370,12 @@ class VenusPilotEngine:
                     else:
                         logger.error("Balance/RTE update error: %s", exc)
 
-            # 3. Check EV_PAUSE persisted release / max-pause timeout
+            # 3. Check EV_PAUSE persisted release / max-pause timeout & home_state TTL expiry
             try:
                 await self.check_ev_pause_safety(now_utc=now_utc, now_mono=now_mono)
+                await self._check_home_state_expiry(now_utc=now_utc)
             except Exception as exc:
-                logger.warning("EV pause safety check failed: %s", exc)
+                logger.warning("EV pause / home_state safety check failed: %s", exc)
 
             # 4. Use latest live PV power pushed via POST /api/pv (if fresh within 120s)
             pv_live_w = self._fresh_pv_w(now_mono=now_mono)
@@ -1306,6 +1389,7 @@ class VenusPilotEngine:
                 chg_kwh=telemetry.total_charge_kwh if telemetry else None,
                 dis_kwh=telemetry.total_discharge_kwh if telemetry else None,
                 ev_charging=self.ev_charging,
+                home_state=self.home_state,
                 net_meter_kwh=None if is_sim else net_meter_kwh,
                 sample_ts=now_utc,
                 sample_mono=now_mono,
@@ -1412,6 +1496,21 @@ class VenusPilotEngine:
                             await asyncio.to_thread(
                                 self.storage.save_cached_pv_forecast, fresh_pv, now_utc=now_utc
                             )
+                            # Write-once freeze of tomorrow's day-ahead PV forecast (+ DNI/DHI) in telemetry_15m
+                            loc_tmrw = now_utc.astimezone(self.tz).date() + timedelta(days=1)
+                            tmrw_start = datetime(
+                                loc_tmrw.year, loc_tmrw.month, loc_tmrw.day, 0, 0, tzinfo=self.tz
+                            ).astimezone(timezone.utc)
+                            tmrw_end = (
+                                datetime(loc_tmrw.year, loc_tmrw.month, loc_tmrw.day, 0, 0, tzinfo=self.tz)
+                                + timedelta(days=1)
+                            ).astimezone(timezone.utc)
+                            await asyncio.to_thread(
+                                self.storage.freeze_day_ahead_pv_forecast,
+                                fresh_pv,
+                                start_utc=tmrw_start,
+                                end_utc=tmrw_end,
+                            )
                         except sqlite3.Error as db_exc:
                             logger.error("SQLite error caching PV forecast: %s", db_exc)
                         logger.info("Fetched %d Open-Meteo 15m GTI slots", len(self._pv_forecast))
@@ -1454,6 +1553,7 @@ class VenusPilotEngine:
                 self._last_plan_at_mono = time.monotonic()
                 return None, True
 
+            await self._check_home_state_expiry(now_utc=now_utc)
             cal = await asyncio.to_thread(self.storage.load_calibration, self.settings.calibration)
             current_soc = (
                 self.latest_telemetry.soc_filtered_pct
@@ -1488,6 +1588,7 @@ class VenusPilotEngine:
                     cached_full_day_prices=cached_full_day,
                     prev_mode=self.active_mode,
                     ev_charging=self.ev_charging,
+                    home_state=self.home_state,
                     balancing_soft=soft_bal,
                     balancing_hard=hard_bal,
                     tomorrow_available=self._tomorrow_available,
@@ -1498,6 +1599,8 @@ class VenusPilotEngine:
                         battery_caps.supports_pv_block_in_hold if battery_caps is not None else True
                     ),
                     tz_name=self.settings.location.timezone,
+                    latitude=self.settings.location.latitude,
+                    longitude=self.settings.location.longitude,
                     now_utc=now_utc,
                 )
             except (RuntimeError, ValueError) as exc:
@@ -1540,16 +1643,18 @@ class VenusPilotEngine:
             # Record current quarter forecast + prices in telemetry_15m (keep NULL if PV forecast missing!)
             cur = plan.current_slot
             if cur is not None:
-                raw_pv: float | None = (
-                    self._pv_forecast[cur.start_utc].raw_w
-                    if cur.start_utc in self._pv_forecast
-                    else None
-                )
+                fc_slot = self._pv_forecast.get(cur.start_utc)
+                raw_pv: float | None = fc_slot.raw_w if fc_slot is not None else None
+                dni_val: float | None = fc_slot.dni_w_m2 if fc_slot is not None else None
+                dhi_val: float | None = fc_slot.dhi_w_m2 if fc_slot is not None else None
                 try:
                     await asyncio.to_thread(
                         self.storage.upsert_telemetry_15m,
                         cur.start_utc,
                         pv_forecast_raw_w=raw_pv,
+                        pv_forecast_da_w=raw_pv,
+                        dni_w_m2=dni_val,
+                        dhi_w_m2=dhi_val,
                         price_buy_eur=cur.price_buy_eur,
                         price_sell_eur=cur.price_sell_eur,
                         planned_mode=cur.mode.value,
@@ -1709,6 +1814,15 @@ class VenusPilotEngine:
                 tz_name=self.settings.location.timezone,
                 now_utc=now_utc,
             )
+            calibrate_pv_multiplane(
+                self.storage,
+                self.settings.calibration,
+                latitude=self.settings.location.latitude,
+                longitude=self.settings.location.longitude,
+                tz_name=self.settings.location.timezone,
+                pv_planes=self.settings.solar.planes,
+                now_utc=now_utc,
+            )
             cal_after = self.storage.load_calibration(self.settings.calibration)
             last_bal_local_day = (
                 cal_after.last_full_balance_at.astimezone(self.tz).strftime("%Y-%m-%d")
@@ -1827,6 +1941,8 @@ class VenusPilotEngine:
         actuals: list[float] = []
         for r in rows:
             if r.get("ev_charging"):
+                continue
+            if (r.get("home_state") or "home") == "away":
                 continue
             grid_w = r.get("grid_avg_w")
             if grid_w is None or not math.isfinite(float(grid_w)):
@@ -2007,6 +2123,26 @@ class VenusPilotEngine:
             "savings_eur": round(savings, 2),
         }
 
+    def _curtail_pv_recommended(
+        self,
+        *,
+        grid_w: float | None,
+        is_sim: bool,
+        batt_ac_w: float,
+        soc_pct: float | None,
+    ) -> bool:
+        """Return True when exporting PV overflow at a negative export price (full battery or >100 W grid export)."""
+        if self.active_mode == BatteryMode.EXPORT:
+            return False
+        if self.latest_plan is None or self.latest_plan.current_slot is None:
+            return False
+        if self.latest_plan.current_slot.price_sell_eur >= 0.0:
+            return False
+        eff_grid_w = (grid_w + batt_ac_w) if (is_sim and grid_w is not None) else grid_w
+        full_battery = soc_pct is not None and soc_pct >= (self.settings.battery.max_soc_pct - 2.0)
+        exporting_overflow = eff_grid_w is not None and eff_grid_w < -100.0
+        return bool(full_battery or exporting_overflow)
+
     def _battery_status_dict(self, *, now_utc: datetime | None = None) -> dict[str, Any]:
         """Unified battery telemetry snapshot shared by `/api/live` and `/api/status`."""
         ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -2095,8 +2231,23 @@ class VenusPilotEngine:
             ),
             "pv_charging": pv_charging,
             "pv_charge_w": pv_charge_w,
+            "marginal_energy_value_eur_kwh": (
+                self.latest_plan.marginal_energy_value_eur_kwh
+                if self.latest_plan is not None
+                else None
+            ),
+            "curtail_pv_recommended": self._curtail_pv_recommended(
+                grid_w=grid_w,
+                is_sim=is_sim,
+                batt_ac_w=batt_ac_w,
+                soc_pct=tel.soc_filtered_pct if tel is not None else None,
+            ),
             "ev_charging": self.ev_charging,
             "ev_power_w": self.ev_power_w,
+            "home_state": self.home_state,
+            "home_state_until_utc": (
+                self.home_state_until_utc.isoformat() if self.home_state_until_utc else None
+            ),
             "override_active": active_ov is not None,
             "override": (
                 {
@@ -2144,6 +2295,10 @@ class VenusPilotEngine:
             ),
             "ev_charging": self.ev_charging,
             "ev_power_w": self.ev_power_w,
+            "home_state": self.home_state,
+            "home_state_until_utc": (
+                self.home_state_until_utc.isoformat() if self.home_state_until_utc else None
+            ),
             "override_active": active_ov is not None,
             "override": (
                 {
@@ -2160,6 +2315,30 @@ class VenusPilotEngine:
             "p1": self.latest_p1,
             "pv": self._pv_summary_dict(now_utc=now_utc, cal=cal, today_rows=today_rows),
             "today": today_summary,
+            "marginal_energy_value_eur_kwh": (
+                self.latest_plan.marginal_energy_value_eur_kwh
+                if self.latest_plan is not None
+                else None
+            ),
+            "expected_solar_spill_today_kwh": (
+                self.latest_plan.expected_solar_spill_today_kwh
+                if self.latest_plan is not None
+                else 0.0
+            ),
+            "curtail_pv_recommended": self._curtail_pv_recommended(
+                grid_w=(
+                    float(self.latest_p1["power_w"])
+                    if (
+                        isinstance(self.latest_p1, dict)
+                        and self.latest_p1.get("power_w") is not None
+                        and math.isfinite(float(self.latest_p1["power_w"]))
+                    )
+                    else None
+                ),
+                is_sim=bool(getattr(self.battery.capabilities, "is_simulated", False)),
+                batt_ac_w=float(self.latest_telemetry.ac_power_w) if self.latest_telemetry is not None else 0.0,
+                soc_pct=self.latest_telemetry.soc_filtered_pct if self.latest_telemetry is not None else None,
+            ),
             "calibration": {
                 "base_load_w": cal.base_load_w,
                 "load_profile_w": cal.load_profile_w,
@@ -2173,6 +2352,7 @@ class VenusPilotEngine:
                     "last_7d": self._compute_load_accuracy(cal.load_profile_w, hours=168),
                 },
                 "pv_factor": cal.pv_factor,
+                "pv_multiplane": cal.pv_multiplane,
                 "measured_rte": cal.measured_rte,
                 "measured_rte_pct": round(cal.measured_rte * 100.0, 1),
                 "last_full_balance_at": cal.last_full_balance_at.isoformat()
@@ -2203,6 +2383,10 @@ class VenusPilotEngine:
             "active_mode": self.active_mode.value,
             "timezone": self.settings.location.timezone,
             "ev_charging": self.ev_charging,
+            "home_state": self.home_state,
+            "home_state_until_utc": (
+                self.home_state_until_utc.isoformat() if self.home_state_until_utc else None
+            ),
             "override_active": active_ov is not None,
             "override": (
                 {

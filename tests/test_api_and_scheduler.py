@@ -118,6 +118,7 @@ def test_api_endpoints_auth_and_schedule_widget() -> None:
     settings.modbus.dry_run = True
     settings.api.webhook_secret = "supersecret"
     settings.planner.ev_release_debounce_s = 45
+    settings.planner.ev_allow_peak_discharge = False
 
     engine = _seed_engine(settings)
     app = create_app(engine, manage_lifecycle=False)
@@ -421,6 +422,7 @@ async def test_override_warns_during_ev_and_persisted_ev_debounce_survives_resta
     settings.storage.db_path = str(db_file)
     settings.modbus.dry_run = True
     settings.planner.ev_release_debounce_s = 45
+    settings.planner.ev_allow_peak_discharge = False
 
     engine = VenusPilotEngine(settings)
     now_q = datetime.now(timezone.utc).replace(second=0, microsecond=0)
@@ -1165,6 +1167,7 @@ async def test_pr4_strict_bool_empty_marstek_host_and_ev_override_interlocks(tmp
     settings.modbus.dry_run = True
     settings.api.webhook_secret = "sec"
     settings.planner.ev_release_debounce_s = 0
+    settings.planner.ev_allow_peak_discharge = False
     engine = _seed_engine(settings)
     app = create_app(engine, manage_lifecycle=False)
     client = TestClient(app)
@@ -1422,5 +1425,207 @@ async def test_api_status_today_summary_and_live_pv_charging(tmp_path) -> None:
         live4 = client.get("/api/live").json()
         assert live4["pv_charging"] is False
         assert live4["pv_charge_w"] == 0.0
+    finally:
+        await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_solar_spill_today_and_curtail_pv_recommended_signals(tmp_path) -> None:
+    """5.2 + 4.5c: expected_solar_spill_today_kwh and curtail_pv_recommended (full battery OR 800W overflow at neg sell)."""
+    from venuspilot.core.models import BatteryTelemetry, MeterReading, PlannedSlot, PlanResult
+
+    settings = Settings()
+    settings.storage.db_path = str(tmp_path / "spill.db")
+    settings.modbus.dry_run = True
+
+    meter_w = {"w": -600.0}  # 600 W overflow spilling onto grid while battery charges at 800 W
+
+    class _Meter:
+        async def read(self, *, client=None):
+            _ = client
+            w = meter_w["w"]
+            return MeterReading(
+                power_w=w, import_w=max(0.0, w), export_w=max(0.0, -w),
+                updated_at=datetime.now(timezone.utc), stale=False, age_s=0.1,
+            )
+
+    engine = VenusPilotEngine(settings, meter=_Meter())
+    app = create_app(engine, manage_lifecycle=False)
+    client = TestClient(app)
+
+    try:
+        now_utc = datetime.now(timezone.utc)
+        neg_slot = PlannedSlot(
+            start_utc=now_utc,
+            end_utc=now_utc + timedelta(minutes=15),
+            mode=BatteryMode.HOLD,
+            target_charge_w=0,
+            target_soc_pct=100.0,
+            expected_soc_pct=60.0,
+            price_spot_eur=-0.08,
+            price_buy_eur=0.03,
+            price_sell_eur=-0.08,
+            pv_pred_w=2000.0,
+            base_load_w=400.0,
+            charge_grid_kwh=0.0,
+            charge_pv_kwh=0.20,
+            discharge_kwh=0.0,
+            reason="Hold — absorbing free PV surplus",
+        )
+        engine.active_mode = BatteryMode.HOLD
+        engine.latest_plan = PlanResult(
+            generated_at=now_utc,
+            current_soc_pct=55.0,
+            horizon_quarters=1,
+            tomorrow_available=False,
+            terminal_value_eur_kwh=0.15,
+            balancing_active=False,
+            ev_charging=False,
+            slots=[neg_slot],
+            expected_solar_spill_today_kwh=3.45,
+        )
+        engine.latest_telemetry = BatteryTelemetry(
+            timestamp=now_utc,
+            battery_voltage_v=52.0,
+            battery_current_a=15.0,
+            battery_power_dc_w=800,
+            soc_raw_pct=55.0,
+            soc_filtered_pct=55.0,
+            ac_voltage_v=230.0,
+            ac_power_w=800,
+            total_charge_kwh=1.0,
+            total_discharge_kwh=0.5,
+        )
+        # 1. Battery at 55% charging at 800 W, STILL exporting 600 W at -€0.08 -> curtail recommended!
+        live1 = client.get("/api/live").json()
+        assert live1["curtail_pv_recommended"] is True
+        st1 = client.get("/api/status").json()
+        assert st1["expected_solar_spill_today_kwh"] == 3.45
+        assert st1["curtail_pv_recommended"] is True
+        sched1 = client.get("/api/schedule").json()
+        assert sched1["expected_solar_spill_today_kwh"] == 3.45
+
+        # 2. If grid export stops (importing +50 W) and battery is not full -> curtail False
+        meter_w["w"] = 50.0
+        assert client.get("/api/live").json()["curtail_pv_recommended"] is False
+
+        # 3. Battery full (99% SoC) at negative export price -> curtail True even at 0 W grid
+        engine.latest_telemetry = BatteryTelemetry(
+            timestamp=now_utc,
+            battery_voltage_v=53.5,
+            battery_current_a=0.0,
+            battery_power_dc_w=0,
+            soc_raw_pct=99.0,
+            soc_filtered_pct=99.0,
+            ac_voltage_v=230.0,
+            ac_power_w=0,
+            total_charge_kwh=1.0,
+            total_discharge_kwh=0.5,
+        )
+        assert client.get("/api/live").json()["curtail_pv_recommended"] is True
+
+        # 4. In EXPORT mode -> never recommends curtailing PV
+        engine.active_mode = BatteryMode.EXPORT
+        assert client.get("/api/live").json()["curtail_pv_recommended"] is False
+    finally:
+        await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_ev_lookahead_and_post_api_state_away_ttl_and_calibration_exclusion(tmp_path) -> None:
+    """2a + 2b: EV lookahead blocks discharge for 2h (8q); POST /api/state persists away/TTL, uses night load, excludes away from calibration."""
+    from venuspilot.core.calibration import calibrate_load_profile_w
+    from venuspilot.core.config import CalibrationConfig
+    from venuspilot.core.planner import build_plan
+
+    settings = Settings()
+    settings.storage.db_path = str(tmp_path / "state.db")
+    settings.modbus.dry_run = True
+    settings.api.webhook_secret = "state-sec"
+
+    engine = VenusPilotEngine(settings)
+    app = create_app(engine, manage_lifecycle=False)
+    client = TestClient(app)
+
+    try:
+        # 1. Auth guard on POST /api/state
+        assert client.post("/api/state", json={"state": "away"}).status_code == 401
+
+        # 2. Set away with 24h TTL -> persisted in SQLite & exposed in /api/status + /api/live
+        r_away = client.post(
+            "/api/state",
+            headers={"X-API-Key": "state-sec"},
+            json={"state": "away", "ttl_hours": 24.0},
+        )
+        assert r_away.status_code == 200
+        assert r_away.json()["home_state"] == "away"
+        assert r_away.json()["home_state_until_utc"] is not None
+        assert engine.storage.get_state_text("home_state") == "away"
+        assert client.get("/api/status").json()["home_state"] == "away"
+        assert client.get("/api/live").json()["home_state"] == "away"
+
+        # 3. Planner in `away` mode uses `night` load (400 W) even during evening_peak (18:00 CET = 17:00 UTC)
+        t_eve = datetime(2027, 1, 15, 17, 0, tzinfo=timezone.utc)
+        cal = engine.storage.load_calibration(settings.calibration)
+        slots = [
+            PriceSlot(
+                start_utc=t_eve + timedelta(minutes=15 * i),
+                end_utc=t_eve + timedelta(minutes=15 * (i + 1)),
+                spot_eur_kwh=0.15,
+                buy_eur_kwh=settings.prices.tariff.buy_price(0.15),
+                sell_eur_kwh=settings.prices.tariff.sell_price(0.15),
+            )
+            for i in range(16)
+        ]
+        plan_away = build_plan(
+            price_slots=slots,
+            pv_forecast={},
+            current_soc_pct=60.0,
+            calibration=cal,
+            battery_cfg=settings.battery,
+            planner_cfg=settings.planner,
+            home_state="away",
+            now_utc=t_eve,
+        )
+        assert plan_away.slots[0].base_load_w == pytest.approx(400.0, abs=0.1)
+
+        # 4. EV lookahead (8q = 2h): blocks DISCHARGE for slots 0..7 when ev_charging=True (without blocking CHARGE)
+        plan_ev = build_plan(
+            price_slots=slots,
+            pv_forecast={},
+            current_soc_pct=80.0,
+            calibration=cal,
+            battery_cfg=settings.battery,
+            planner_cfg=settings.planner.model_copy(
+                update={"ev_lookahead_quarters": 8, "ev_allow_peak_discharge": False}
+            ),
+            ev_charging=True,
+            now_utc=t_eve,
+        )
+        assert all(plan_ev.slots[q].mode == BatteryMode.EV_PAUSE for q in range(8))
+
+        # 5. TTL auto-expiry restores `home`
+        expired_now = datetime.now(timezone.utc) + timedelta(hours=25)
+        expired = await engine._check_home_state_expiry(now_utc=expired_now)
+        assert expired is True
+        assert engine.home_state == "home"
+        assert engine.storage.get_state_text("home_state") == "home"
+
+        # 6. `away` quarters in telemetry_15m are excluded from load_profile_w calibration
+        cal_cfg = CalibrationConfig(load_profile_min_days=1, load_profile_min_day_coverage=0.5)
+        day_start = datetime(2027, 1, 10, 23, 0, tzinfo=timezone.utc)  # 2027-01-11 00:00 CET
+        for q in range(28):  # night 00:00-07:00 CET
+            engine.storage.upsert_telemetry_15m(
+                day_start + timedelta(minutes=15 * q),
+                grid_avg_w=220.0,  # super low vacation load
+                pv_actual_w=0.0,
+                batt_ac_avg_w=0.0,
+                home_state="away",
+            )
+        profile = calibrate_load_profile_w(
+            engine.storage, cal_cfg, now_utc=datetime(2027, 1, 12, 2, 15, tzinfo=timezone.utc)
+        )
+        # Because all rows were `away`, night block stays at default 400 W (not dragged down to 220 W!)
+        assert profile["night"] == pytest.approx(400.0, abs=0.1)
     finally:
         await engine.stop()

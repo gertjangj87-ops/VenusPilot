@@ -408,7 +408,7 @@ def run_regret_analysis(
         seg_ev_dis = {idx for idx, p in enumerate(seg) if p.ev_charging}
         seg_ev_chg = seg_ev_dis if settings.planner.ev_block_grid_charging else None
         seg_e_init = batt.soc_to_usable_kwh(seg_start_soc)
-        c_grid, c_pv, dis_house, dis_export, e_next = _solve_lp(
+        c_grid, c_pv, dis_house, dis_export, e_next, _ = _solve_lp(
             buy_prices=seg_buy,
             sell_prices=seg_sell,
             net_loads_kwh=seg_net,

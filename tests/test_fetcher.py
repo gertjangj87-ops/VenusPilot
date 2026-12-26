@@ -337,3 +337,69 @@ async def test_energyzero_after_1300_tomorrow_404_keeps_today_without_legacy_fal
     assert legacy_route.call_count == 0
     assert tomorrow_ok is False
     assert len(slots) == 96
+
+
+@pytest.mark.asyncio
+async def test_open_meteo_dni_dhi_virtual_planes_and_write_once_da_forecast(tmp_path) -> None:
+    """4: Open-Meteo captures DNI/DHI, virtual 4-plane geometry is physically sound, and pv_forecast_da_w is write-once."""
+    from venuspilot.adapters.solar.open_meteo.provider import compute_virtual_plane_irradiances
+    from venuspilot.core.storage import Storage
+
+    # 1. Virtual 4-plane irradiance geometry (June 21, NL 52.1N 5.1E)
+    g_e_morn, g_s_morn, g_w_morn, g_f_morn = compute_virtual_plane_irradiances(
+        datetime(2027, 6, 21, 6, 30, tzinfo=timezone.utc), dni_w_m2=700.0, dhi_w_m2=100.0
+    )
+    assert g_e_morn > g_w_morn  # Morning sun hits East much stronger than West
+
+    g_e_noon, g_s_noon, g_w_noon, g_f_noon = compute_virtual_plane_irradiances(
+        datetime(2027, 6, 21, 11, 30, tzinfo=timezone.utc), dni_w_m2=800.0, dhi_w_m2=120.0
+    )
+    assert g_s_noon > g_e_noon and g_s_noon > g_w_noon  # Solar noon hits South strongest
+
+    g_e_aft, g_s_aft, g_w_aft, g_f_aft = compute_virtual_plane_irradiances(
+        datetime(2027, 6, 21, 16, 30, tzinfo=timezone.utc), dni_w_m2=700.0, dhi_w_m2=100.0
+    )
+    assert g_w_aft > g_e_aft  # Afternoon sun hits West much stronger than East
+
+    # 2. Open-Meteo fetch parses DNI/DHI alongside GTI
+    payload = {
+        "minutely_15": {
+            "time": ["2027-06-21T11:15", "2027-06-21T11:30"],
+            "global_tilted_irradiance": [600.0, 650.0],
+            "direct_normal_irradiance": [720.0, 760.0],
+            "diffuse_radiation": [110.0, 105.0],
+        }
+    }
+    with respx.mock as mock:
+        mock.get(OPEN_METEO_URL).mock(return_value=httpx.Response(200, json=payload))
+        fc = await fetch_pv_forecast(LocationConfig(), [PvPlaneConfig(kwp=4.0)])
+
+    ts0 = datetime(2027, 6, 21, 11, 0, tzinfo=timezone.utc)
+    assert fc[ts0].raw_w == pytest.approx(2400.0, abs=0.1)
+    assert fc[ts0].dni_w_m2 == pytest.approx(720.0, abs=0.1)
+    assert fc[ts0].dhi_w_m2 == pytest.approx(110.0, abs=0.1)
+
+    # 3. Write-once `pv_forecast_da_w` in SQLite (later intra-day updates must NOT overwrite it!)
+    storage = Storage(tmp_path / "da.db")
+    try:
+        storage.freeze_day_ahead_pv_forecast(
+            fc,
+            start_utc=datetime(2027, 6, 21, 0, 0, tzinfo=timezone.utc),
+            end_utc=datetime(2027, 6, 22, 0, 0, tzinfo=timezone.utc),
+        )
+        # Intra-day update with changed forecast (1800 W) updates pv_forecast_raw_w, keeps pv_forecast_da_w frozen at 2400 W!
+        storage.upsert_telemetry_15m(ts0, pv_forecast_raw_w=1800.0, pv_forecast_da_w=1800.0, dni_w_m2=500.0, dhi_w_m2=150.0)
+        rows = storage.get_telemetry_range(ts0, ts0 + timedelta(minutes=15))
+        assert len(rows) == 1
+        assert rows[0]["pv_forecast_da_w"] == pytest.approx(2400.0, abs=0.1)
+        assert rows[0]["pv_forecast_raw_w"] == pytest.approx(1800.0, abs=0.1)
+        assert rows[0]["dni_w_m2"] == pytest.approx(500.0, abs=0.1)
+        assert rows[0]["dhi_w_m2"] == pytest.approx(150.0, abs=0.1)
+
+        # Cached PV forecast round-trip preserves DNI/DHI
+        storage.save_cached_pv_forecast(fc)
+        loaded = storage.load_cached_pv_forecast()
+        assert loaded[ts0].dni_w_m2 == pytest.approx(720.0, abs=0.1)
+        assert loaded[ts0].dhi_w_m2 == pytest.approx(110.0, abs=0.1)
+    finally:
+        storage.close()

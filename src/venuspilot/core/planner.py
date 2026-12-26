@@ -54,7 +54,7 @@ def _solve_lp(
     blocked_discharge_slots: set[int] | None = None,
     blocked_export_slots: set[int] | None = None,
     allow_export: bool = False,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Solve the quarter-hourly battery dispatch LP via SciPy HiGHS.
 
     Variables per slot t in 0..N-1 (5*N total, plus optional slack s >= 0 at index 5*N):
@@ -215,7 +215,16 @@ def _solve_lp(
     d_house = x[2::5]
     d_export = x[3::5]
     e_next = x[4::5]
-    return c_grid, c_pv, d_house, d_export, e_next
+    # Dual values (shadow prices) on the energy balance equality constraints:
+    #   row t: e_{t+1} - e_t - rte*(c_grid + c_pv) + d_house + d_export = b_eq[t]
+    # Perturbing b_eq[t] by +dE gives +dE free AC-out kWh at slot t, reducing minimized cost J
+    # by lambda_t * dE, so res.eqlin.marginals[t] = dJ/db_eq[t] = -lambda_t <= 0.
+    raw_marginals = getattr(getattr(res, "eqlin", None), "marginals", None)
+    if raw_marginals is not None and len(raw_marginals) == n:
+        shadow_values = -np.asarray(raw_marginals, dtype=float)
+    else:
+        shadow_values = np.full(n, np.nan, dtype=float)
+    return c_grid, c_pv, d_house, d_export, e_next, shadow_values
 
 
 def _pick_soft_balance_slot(
@@ -520,12 +529,15 @@ def build_plan(
     cached_full_day_prices: list[float] | None = None,
     prev_mode: BatteryMode | None = None,
     ev_charging: bool = False,
+    home_state: str = "home",
     balancing_soft: bool = False,
     balancing_hard: bool = False,
     tomorrow_available: bool = True,
     absorbs_pv_in_hold: bool = True,
     supports_pv_block_in_hold: bool = True,
     tz_name: str = "Europe/Amsterdam",
+    latitude: float = 52.10,
+    longitude: float = 5.10,
     now_utc: datetime | None = None,
 ) -> PlanResult:
     """Compute the optimal strategic schedule (`CHARGE`, `HOLD`, `DISCHARGE`, `EV_PAUSE`) over available quarters.
@@ -578,9 +590,11 @@ def build_plan(
     net_loads_kwh: list[float] = []
     pv_surpluses_kwh: list[float] = []
 
+    away_mode = home_state == "away"
+    night_blk = cal_cfg.night_block
     for s in slots:
         if use_profile:
-            blk = cal_cfg.block_for_hour(s.start_utc.astimezone(tz).hour)
+            blk = night_blk if away_mode else cal_cfg.block_for_hour(s.start_utc.astimezone(tz).hour)
             q_entry = quantiles_map.get(blk.name)
             if (
                 isinstance(q_entry, dict)
@@ -600,11 +614,33 @@ def build_plan(
         if not math.isfinite(slot_load_w) or slot_load_w < 0.0:
             raise ValueError(f"slot_load_w must be finite and >= 0 (got {slot_load_w!r})")
         slot_load_kwh = (slot_load_w / 1000.0) * _QUARTER_HOURS
-        raw_pv = pv_forecast[s.start_utc].raw_w if s.start_utc in pv_forecast else 0.0
+        fc_entry = pv_forecast.get(s.start_utc)
+        raw_pv = fc_entry.raw_w if fc_entry is not None else 0.0
         if not math.isfinite(raw_pv):
             logger.warning("Coercing non-finite raw_pv=%r at %s to 0.0", raw_pv, s.start_utc.isoformat())
             raw_pv = 0.0
-        pv_w = max(0.0, raw_pv * calibration.pv_factor)
+        if (
+            cal_cfg.pv_multiplane_enabled
+            and calibration.pv_multiplane is not None
+            and fc_entry is not None
+            and fc_entry.dni_w_m2 is not None
+            and fc_entry.dhi_w_m2 is not None
+        ):
+            from venuspilot.core.calibration import predict_pv_multiplane_w
+
+            pv_w = predict_pv_multiplane_w(
+                raw_pv,
+                ts_utc=s.start_utc,
+                dni_w_m2=fc_entry.dni_w_m2,
+                dhi_w_m2=fc_entry.dhi_w_m2,
+                pv_factor=calibration.pv_factor,
+                mp_state=calibration.pv_multiplane,
+                enabled=True,
+                latitude=latitude,
+                longitude=longitude,
+            )
+        else:
+            pv_w = max(0.0, raw_pv * calibration.pv_factor)
         pv_kwh = (pv_w / 1000.0) * _QUARTER_HOURS
         slot_load_w_list.append(slot_load_w)
         slot_load_p75_w_list.append(slot_load_p75_w)
@@ -652,14 +688,23 @@ def build_plan(
             ):
                 ev_peak_discharge_allowed = True
 
-    ev_blocked_chg: set[int] = {0} if (ev_charging and planner_cfg.ev_block_grid_charging) else set()
-    ev_blocked_dis: set[int] = {0} if (ev_charging and not ev_peak_discharge_allowed) else set()
+    ev_horizon_len = (
+        0
+        if not ev_charging
+        else (1 if planner_cfg.ev_lookahead_quarters == 0 else min(n, planner_cfg.ev_lookahead_quarters))
+    )
+    ev_blocked_chg: set[int] = (
+        set(range(ev_horizon_len)) if (ev_charging and planner_cfg.ev_block_grid_charging) else set()
+    )
+    ev_blocked_dis: set[int] = {
+        t for t in range(ev_horizon_len) if not (t == 0 and ev_peak_discharge_allowed)
+    }
     base_blocked_chg: set[int] = ev_blocked_chg | gap_filled_indices
-    blocked_exp: set[int] | None = gap_filled_indices or None
+    blocked_exp: set[int] | None = (gap_filled_indices | set(range(ev_horizon_len))) or None
     allow_export = bool(planner_cfg.allow_grid_export_arbitrage)
 
     # Solve unconstrained base LP first
-    c_grid, c_pv, d, d_exp, e_next = _solve_lp(
+    c_grid, c_pv, d, d_exp, e_next, shadow_values = _solve_lp(
         buy_prices=buy_prices,
         sell_prices=sell_prices,
         net_loads_kwh=net_loads_kwh,
@@ -712,7 +757,7 @@ def build_plan(
             # Block discharging up through balance completion; peaks after completion remain free
             blocked_dis = set(range(hard_balance_end_idx + 1))
             try:
-                c_grid, c_pv, d, d_exp, e_next = _solve_lp(
+                c_grid, c_pv, d, d_exp, e_next, shadow_values = _solve_lp(
                     buy_prices=buy_prices,
                     sell_prices=sell_prices,
                     net_loads_kwh=net_loads_kwh,
@@ -739,7 +784,7 @@ def build_plan(
             # Horizon shorter than needed to finish 100% (or max_charge_w == 0): charge on all non-peak slots, hold on peaks
             hard_balance_end_idx = n - 1
             try:
-                c_grid, c_pv, d, d_exp, e_next = _solve_lp(
+                c_grid, c_pv, d, d_exp, e_next, shadow_values = _solve_lp(
                     buy_prices=buy_prices,
                     sell_prices=sell_prices,
                     net_loads_kwh=net_loads_kwh,
@@ -785,7 +830,7 @@ def build_plan(
             )
             if bal_slot is not None:
                 try:
-                    c_grid, c_pv, d, d_exp, e_next = _solve_lp(
+                    c_grid, c_pv, d, d_exp, e_next, shadow_values = _solve_lp(
                         buy_prices=buy_prices,
                         sell_prices=sell_prices,
                         net_loads_kwh=net_loads_kwh,
@@ -876,19 +921,20 @@ def build_plan(
             mode = BatteryMode.HOLD
             chg_w = 0
 
-        # EV_PAUSE overrides current non-CHARGE slot (including EXPORT, and DISCHARGE unless peak-discharge
-        # is explicitly profitable & enabled, plus CHARGE when `ev_block_grid_charging=True`).
-        if ev_charging and t == 0:
+        # EV_PAUSE overrides current & lookahead non-CHARGE slots (including EXPORT, and DISCHARGE unless
+        # slot-0 peak-discharge is explicitly profitable & enabled, plus CHARGE when `ev_block_grid_charging=True`).
+        if ev_charging and t < ev_horizon_len:
             if mode == BatteryMode.CHARGE and planner_cfg.ev_block_grid_charging:
-                ev_blocked_charge_t0 = True
+                if t == 0:
+                    ev_blocked_charge_t0 = True
                 mode = BatteryMode.EV_PAUSE
                 chg_w = 0
                 dis_w = 0
-            elif mode == BatteryMode.DISCHARGE and not ev_peak_discharge_allowed:
+            elif mode == BatteryMode.DISCHARGE and t in ev_blocked_dis:
                 mode = BatteryMode.EV_PAUSE
                 chg_w = 0
                 dis_w = 0
-            elif mode in {BatteryMode.EXPORT, BatteryMode.HOLD}:
+            elif mode == BatteryMode.EXPORT or (mode == BatteryMode.HOLD and t in ev_blocked_dis):
                 mode = BatteryMode.EV_PAUSE
                 chg_w = 0
                 dis_w = 0
@@ -1070,7 +1116,7 @@ def build_plan(
             continue
         if balancing_hard and t <= hard_balance_end_idx:
             continue
-        if ev_charging and t == 0:
+        if t in ev_blocked_dis:
             continue
 
         soc_start_t = current_soc_pct if t == 0 else expected_socs[t - 1]
@@ -1154,6 +1200,19 @@ def build_plan(
     sim_c_grid, sim_c_pv, sim_d_house, sim_d_export, sim_expected_socs = _run_forward_sim()
     expected_socs = sim_expected_socs
 
+    # Sanitize LP shadow prices (`lambda_t`, EUR/kWh AC-out stored in battery at slot t).
+    # Clamps artificial soft-balance slack penalties (e.g. €10/kWh) and binding-bound artifacts
+    # cleanly to `[0.0, max_buy + 0.50]` so API/UI always receive an intuitive economic value.
+    shadow_cap = max(max(buy_prices, default=0.5), terminal_value) + 0.50
+    marginal_values: list[float | None] = []
+    for t in range(n):
+        raw_v = float(shadow_values[t]) if (not hard_balance_lp_failed and t < len(shadow_values)) else float("nan")
+        if math.isfinite(raw_v):
+            clamped_v = max(0.0, min(shadow_cap, raw_v))
+            marginal_values.append(round(clamped_v, 4))
+        else:
+            marginal_values.append(None)
+
     # Third pass: compute end-of-contiguous-CHARGE-block target_soc_pct (for Modbus 42011)
     # and generate clear English reason strings for the /schedule widget.
     planned_slots: list[PlannedSlot] = []
@@ -1225,7 +1284,16 @@ def build_plan(
             elif soc_start_t <= battery_cfg.min_soc_pct + 0.5:
                 reason = "Hold — minimum SoC reached"
             else:
-                reason = f"Hold — saving battery for pricier hours (€ {future_peak_buy:.2f})"
+                lam_t = marginal_values[t]
+                if lam_t is not None:
+                    chg_th = max(0.0, rte * lam_t - planner_cfg.min_arbitrage_margin_eur)
+                    dis_th = lam_t + deg
+                    reason = (
+                        f"Hold — value € {lam_t:.2f}/kWh "
+                        f"(charge < € {chg_th:.2f}, dis > € {dis_th:.2f})"
+                    )
+                else:
+                    reason = f"Hold — saving battery for pricier hours (€ {future_peak_buy:.2f})"
 
         planned_slots.append(
             PlannedSlot(
@@ -1246,9 +1314,17 @@ def build_plan(
                 discharge_kwh=sim_d_house[t],
                 export_kwh=sim_d_export[t],
                 block_pv_charge=(t in block_pv_charge_slots),
+                marginal_energy_value_eur_kwh=marginal_values[t],
                 reason=reason,
             )
         )
+
+    today_local = slots[0].start_utc.astimezone(tz).date()
+    expected_solar_spill_today_kwh = sum(
+        max(0.0, pv_surpluses_kwh[t] - sim_c_pv[t])
+        for t in range(n)
+        if slots[t].start_utc.astimezone(tz).date() == today_local
+    )
 
     return PlanResult(
         generated_at=ts_now,
@@ -1259,4 +1335,6 @@ def build_plan(
         balancing_active=balancing_active,
         ev_charging=ev_charging,
         slots=planned_slots,
+        marginal_energy_value_eur_kwh=marginal_values[0] if marginal_values else None,
+        expected_solar_spill_today_kwh=round(expected_solar_spill_today_kwh, 2),
     )

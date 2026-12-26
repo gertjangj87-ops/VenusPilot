@@ -38,10 +38,12 @@ class PriceSlot:
 
 @dataclass(frozen=True)
 class PvForecastSlot:
-    """Single 15-minute raw PV power forecast (before `pv_factor` scaling)."""
+    """Single 15-minute raw PV power forecast (before `pv_factor` scaling) + optional DNI/DHI (W/m²)."""
 
     start_utc: datetime
     raw_w: float
+    dni_w_m2: float | None = None
+    dhi_w_m2: float | None = None
 
 
 @dataclass(frozen=True)
@@ -66,6 +68,7 @@ class PlannedSlot:
     export_kwh: float = 0.0
     target_discharge_w: int = 0
     block_pv_charge: bool = False
+    marginal_energy_value_eur_kwh: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -86,6 +89,11 @@ class PlannedSlot:
             "discharge_kwh": round(self.discharge_kwh, 4),
             "export_kwh": round(self.export_kwh, 4),
             "block_pv_charge": bool(self.block_pv_charge),
+            "marginal_energy_value_eur_kwh": (
+                round(self.marginal_energy_value_eur_kwh, 4)
+                if self.marginal_energy_value_eur_kwh is not None
+                else None
+            ),
             "reason": self.reason,
         }
 
@@ -102,6 +110,8 @@ class PlanResult:
     balancing_active: bool
     ev_charging: bool
     slots: list[PlannedSlot] = field(default_factory=list)
+    marginal_energy_value_eur_kwh: float | None = None
+    expected_solar_spill_today_kwh: float = 0.0
 
     @property
     def current_slot(self) -> PlannedSlot | None:
@@ -114,6 +124,12 @@ class PlanResult:
             "horizon_quarters": self.horizon_quarters,
             "tomorrow_available": self.tomorrow_available,
             "terminal_value_eur_kwh": round(self.terminal_value_eur_kwh, 5),
+            "marginal_energy_value_eur_kwh": (
+                round(self.marginal_energy_value_eur_kwh, 4)
+                if self.marginal_energy_value_eur_kwh is not None
+                else None
+            ),
+            "expected_solar_spill_today_kwh": round(self.expected_solar_spill_today_kwh, 2),
             "balancing_active": self.balancing_active,
             "ev_charging": self.ev_charging,
             "slots": [slot.to_dict() for slot in self.slots],
@@ -183,6 +199,7 @@ class CalibrationSnapshot:
     measured_rte: float
     load_profile_w: dict[str, float] = field(default_factory=dict)
     load_profile_quantiles: dict[str, dict[str, float]] = field(default_factory=dict)
+    pv_multiplane: dict[str, Any] | None = None
     last_full_balance_at: datetime | None = None
     rte_anchor_ts: datetime | None = None
     rte_anchor_soc: float | None = None

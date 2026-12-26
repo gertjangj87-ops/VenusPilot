@@ -195,6 +195,7 @@ class PlannerConfig(BaseModel):
     pv_passthrough_min_surplus_ratio: float = Field(default=1.5, ge=1.0, le=5.0)
     ev_release_debounce_s: int = Field(default=45, ge=0, le=300)
     ev_max_pause_hours: float = Field(default=12.0, gt=0.0, le=48.0)
+    ev_lookahead_quarters: int = Field(default=8, ge=0, le=24)
     ev_block_grid_charging: bool = False
     ev_allow_peak_discharge: bool = True
     ev_peak_discharge_min_spread_eur: float = Field(default=0.04, ge=0.0, le=0.50)
@@ -251,6 +252,17 @@ class CalibrationConfig(BaseModel):
     pv_factor_max: float = Field(default=1.30, gt=0.0)
     pv_factor_min_pred_kwh: float = Field(default=1.0, ge=0.0)
     pv_factor_min_coverage: float = Field(default=0.80, gt=0.0, le=1.0)
+
+    # Opt-in 4-plane NNLS PV growth model (East 35°, South 35°, West 35°, Flat 0° from DNI+DHI)
+    pv_multiplane_enabled: bool = False
+    pv_multiplane_min_samples: int = Field(default=96, ge=24)
+    pv_multiplane_min_direct_samples: int = Field(default=32, ge=8)
+    pv_multiplane_min_morning_samples: int = Field(default=12, ge=4)
+    pv_multiplane_min_afternoon_samples: int = Field(default=12, ge=4)
+    pv_multiplane_max_cond: float = Field(default=250.0, ge=10.0)
+    pv_multiplane_ridge_alpha: float = Field(default=0.05, ge=0.0)
+    pv_multiplane_ema_alpha: float = Field(default=0.15, gt=0.0, le=1.0)
+    pv_multiplane_blend_full_samples: int = Field(default=240, ge=48)
 
     rte_default: float = Field(default=0.80, gt=0.0, le=1.0)
     rte_alpha: float = Field(default=0.05, gt=0.0, le=1.0)

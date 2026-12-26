@@ -171,6 +171,8 @@ def calibrate_load_profile_w(
     for row in rows:
         if row.get("ev_charging"):
             continue
+        if (row.get("home_state") or "home") == "away":
+            continue
         grid_w = _finite_float(row.get("grid_avg_w"))
         if grid_w is None:
             continue
@@ -685,3 +687,239 @@ def build_daily_summary(
     )
     storage.upsert_daily_summary(summary)
     return summary
+
+
+# ---------------------------------------------------------------------------
+# 4-Plane NNLS PV Growth Model (East 35°, South 35°, West 35°, Flat 0°)
+# ---------------------------------------------------------------------------
+_PV_PLANE_NAMES = ("east", "south", "west", "flat")
+
+
+def _seed_prior_weights_kwp(
+    pv_planes: list[Any] | None,
+    pv_factor: float,
+) -> tuple[float, float, float, float]:
+    """Project configured `solar.planes` onto the 4 canonical orientations as a ridge prior (kWp)."""
+    w_e = w_s = w_w = w_f = 0.0
+    for plane in pv_planes or ():
+        kwp = max(0.0, float(getattr(plane, "kwp", 0.0))) * max(0.1, pv_factor)
+        tilt = float(getattr(plane, "tilt", 35.0))
+        az = float(getattr(plane, "azimuth", 0.0))  # Open-Meteo: 0=South, -90=East, +90=West
+        if kwp <= 0.0:
+            continue
+        if tilt <= 10.0:
+            w_f += kwp
+        elif az <= -45.0:
+            w_e += kwp
+        elif az >= 45.0:
+            w_w += kwp
+        else:
+            w_s += kwp
+    return (round(w_e, 4), round(w_s, 4), round(w_w, 4), round(w_f, 4))
+
+
+def predict_pv_multiplane_w(
+    raw_w: float,
+    *,
+    ts_utc: datetime,
+    dni_w_m2: float | None,
+    dhi_w_m2: float | None,
+    pv_factor: float,
+    mp_state: dict[str, Any] | None,
+    enabled: bool = False,
+    latitude: float = 52.10,
+    longitude: float = 5.10,
+) -> float:
+    """Predict PV generation (W) blending single-factor `raw_w * pv_factor` with the 4-plane NNLS model.
+
+    Always falls back cleanly to `max(0.0, raw_w * pv_factor)` when disabled, in `fallback` mode,
+    or when `dni_w_m2`/`dhi_w_m2` are absent.
+    """
+    base_w = max(0.0, float(raw_w) * float(pv_factor)) if math.isfinite(raw_w) else 0.0
+    if not enabled or not isinstance(mp_state, dict):
+        return base_w
+    blend = _finite_float(mp_state.get("blend_weight"))
+    weights = mp_state.get("weights_kwp")
+    if blend is None or blend <= 0.0 or not isinstance(weights, dict):
+        return base_w
+    if dni_w_m2 is None or dhi_w_m2 is None:
+        return base_w
+
+    from venuspilot.adapters.solar.open_meteo.provider import compute_virtual_plane_irradiances
+
+    g_e, g_s, g_w, g_f = compute_virtual_plane_irradiances(
+        ts_utc, dni_w_m2, dhi_w_m2, latitude=latitude, longitude=longitude
+    )
+    mp_w = (
+        max(0.0, float(weights.get("east", 0.0))) * g_e
+        + max(0.0, float(weights.get("south", 0.0))) * g_s
+        + max(0.0, float(weights.get("west", 0.0))) * g_w
+        + max(0.0, float(weights.get("flat", 0.0))) * g_f
+    )
+    b = _clamp(blend, 0.0, 1.0)
+    return max(0.0, (1.0 - b) * base_w + b * mp_w)
+
+
+def calibrate_pv_multiplane(
+    storage: Storage,
+    cfg: CalibrationConfig,
+    *,
+    latitude: float = 52.10,
+    longitude: float = 5.10,
+    tz_name: str = "Europe/Amsterdam",
+    pv_planes: list[Any] | None = None,
+    window_days: int = 90,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Fit 4-plane NNLS PV weights (East/South/West 35°, Flat 0°) with winter collinearity guards & EMA damping.
+
+    Always persists status (`fallback` | `blending` | `active`), sample counts, condition number,
+    and shadow MAE vs. single `pv_factor` so users can inspect convergence safely in Shadow Mode.
+    """
+    import numpy as np
+    from scipy.optimize import nnls
+
+    from venuspilot.adapters.solar.open_meteo.provider import compute_virtual_plane_irradiances
+
+    ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    tz = ZoneInfo(tz_name)
+    rows = storage.get_telemetry_range(ts_now - timedelta(days=max(7, window_days)), ts_now)
+    prev_state = storage.load_pv_multiplane_state() or {}
+    pv_factor = storage.get_state_num("pv_factor", cfg.pv_factor_default)
+
+    x_rows: list[tuple[float, float, float, float]] = []
+    y_kw: list[float] = []
+    base_pred_w: list[float] = []
+    direct_indices: list[int] = []
+    morning_direct = 0
+    afternoon_direct = 0
+
+    for row in rows:
+        pv_act = _finite_float(row.get("pv_actual_w"))
+        dni = _finite_float(row.get("dni_w_m2"))
+        dhi = _finite_float(row.get("dhi_w_m2"))
+        if pv_act is None or dni is None or dhi is None:
+            continue
+        if pv_act < 0.0 or (dni + dhi) < 25.0:
+            continue
+        dt_utc = _parse_iso(row.get("slot_start"))
+        if dt_utc is None:
+            continue
+        g_e, g_s, g_w, g_f = compute_virtual_plane_irradiances(
+            dt_utc, dni, dhi, latitude=latitude, longitude=longitude
+        )
+        idx = len(y_kw)
+        x_rows.append((g_e / 1000.0, g_s / 1000.0, g_w / 1000.0, g_f / 1000.0))
+        y_kw.append(pv_act / 1000.0)
+        pv_raw = _finite_float(row.get("pv_forecast_raw_w"))
+        base_pred_w.append(max(0.0, pv_raw * pv_factor) if pv_raw is not None else 0.0)
+        if dni >= 150.0:
+            direct_indices.append(idx)
+            if dt_utc.astimezone(tz).hour < 12:
+                morning_direct += 1
+            else:
+                afternoon_direct += 1
+
+    n_samples = len(y_kw)
+    n_direct = len(direct_indices)
+
+    # Prior weights: previous persisted EMA weights if active/blending, else seeded from solar.planes
+    prev_w_dict = prev_state.get("weights_kwp") if isinstance(prev_state.get("weights_kwp"), dict) else None
+    if prev_w_dict and prev_state.get("status") in {"blending", "active"}:
+        prior_vec = np.array(
+            [max(0.0, float(prev_w_dict.get(k, 0.0))) for k in _PV_PLANE_NAMES], dtype=float
+        )
+    else:
+        prior_vec = np.array(_seed_prior_weights_kwp(pv_planes, pv_factor), dtype=float)
+
+    cond_num: float | None = None
+    fit_vec = prior_vec.copy()
+    shadow_mae_w: float | None = None
+    single_mae_w: float | None = None
+
+    if n_samples >= 4:
+        x_mat = np.asarray(x_rows, dtype=float)
+        y_vec = np.asarray(y_kw, dtype=float)
+        if n_direct >= 4:
+            x_dir = x_mat[direct_indices]
+            try:
+                c_val = float(np.linalg.cond(x_dir))
+                cond_num = round(c_val, 2) if math.isfinite(c_val) else None
+            except np.linalg.LinAlgError:
+                cond_num = None
+
+        ridge_sqrt = math.sqrt(max(0.0, float(cfg.pv_multiplane_ridge_alpha)))
+        if ridge_sqrt > 0.0:
+            x_aug = np.vstack([x_mat, ridge_sqrt * np.eye(4, dtype=float)])
+            y_aug = np.concatenate([y_vec, ridge_sqrt * prior_vec])
+        else:
+            x_aug = x_mat
+            y_aug = y_vec
+
+        w_raw, _ = nnls(x_aug, y_aug)
+        fit_vec = np.clip(w_raw, 0.0, 50.0)
+        pred_mp_w = (x_mat @ fit_vec) * 1000.0
+        act_w = y_vec * 1000.0
+        shadow_mae_w = round(float(np.mean(np.abs(act_w - pred_mp_w))), 1)
+        single_mae_w = round(float(np.mean(np.abs(act_w - np.asarray(base_pred_w, dtype=float)))), 1)
+
+    gate_ok = (
+        n_samples >= cfg.pv_multiplane_min_samples
+        and n_direct >= cfg.pv_multiplane_min_direct_samples
+        and morning_direct >= cfg.pv_multiplane_min_morning_samples
+        and afternoon_direct >= cfg.pv_multiplane_min_afternoon_samples
+        and cond_num is not None
+        and cond_num <= cfg.pv_multiplane_max_cond
+    )
+
+    if gate_ok:
+        if prev_w_dict and prev_state.get("status") in {"blending", "active"}:
+            ema = cfg.pv_multiplane_ema_alpha
+            final_vec = (1.0 - ema) * prior_vec + ema * fit_vec
+        else:
+            final_vec = fit_vec
+        span = max(1, cfg.pv_multiplane_blend_full_samples - cfg.pv_multiplane_min_samples)
+        frac = (n_samples - cfg.pv_multiplane_min_samples) / span
+        blend_weight = round(_clamp(0.10 + 0.90 * frac, 0.10, 1.0), 3)
+        status = "active" if blend_weight >= 1.0 else "blending"
+    elif prev_w_dict and prev_state.get("status") in {"blending", "active"}:
+        # Preserve persisted weights across gray winter weeks & 90-day telemetry retention
+        final_vec = prior_vec
+        blend_weight = float(prev_state.get("blend_weight", 0.0))
+        status = str(prev_state.get("status", "fallback"))
+    else:
+        final_vec = fit_vec
+        blend_weight = 0.0
+        status = "fallback"
+
+    state: dict[str, Any] = {
+        "enabled": bool(cfg.pv_multiplane_enabled),
+        "status": status,
+        "blend_weight": round(blend_weight, 3),
+        "weights_kwp": {name: round(float(final_vec[i]), 3) for i, name in enumerate(_PV_PLANE_NAMES)},
+        "samples": n_samples,
+        "direct_samples": n_direct,
+        "morning_direct_samples": morning_direct,
+        "afternoon_direct_samples": afternoon_direct,
+        "condition_number": cond_num,
+        "shadow_mae_w": shadow_mae_w,
+        "single_factor_mae_w": single_mae_w,
+        "updated_at": ts_now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    storage.save_pv_multiplane_state(state, now_utc=ts_now)
+    logger.info(
+        "PV multi-plane calibration: status=%s blend=%.2f samples=%d (direct=%d, am=%d, pm=%d, cond=%s) "
+        "weights=%s shadow_mae=%sW vs single=%sW",
+        status,
+        blend_weight,
+        n_samples,
+        n_direct,
+        morning_direct,
+        afternoon_direct,
+        cond_num,
+        state["weights_kwp"],
+        shadow_mae_w,
+        single_mae_w,
+        extra={"event": "calibration"},
+    )
+    return state
