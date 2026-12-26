@@ -15,7 +15,7 @@ from venuspilot.adapters.registry import (
     list_adapters,
 )
 from venuspilot.core.config import Settings, load_settings
-from venuspilot.modbus import (
+from venuspilot.adapters.batteries.marstek_venus_e3.driver import (
     FORCE_MODE_CHARGE,
     FORCE_MODE_STOP,
     REG_BATT_SOC,

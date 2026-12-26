@@ -9,16 +9,16 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from venuspilot.api import create_app
-from venuspilot.config import Settings
-from venuspilot.modbus import MarstekModbusDriver
-from venuspilot.models import BatteryMode, PriceSlot
-from venuspilot.scheduler import (
+from venuspilot.core.api import create_app
+from venuspilot.core.config import Settings
+from venuspilot.adapters.batteries.marstek_venus_e3.driver import MarstekModbusDriver
+from venuspilot.core.models import BatteryMode, PriceSlot
+from venuspilot.core.scheduler import (
     VenusPilotEngine,
     compute_grid_avg_w_from_counters,
     extract_net_meter_kwh,
 )
-from venuspilot.storage import Storage
+from venuspilot.core.storage import Storage
 
 
 def _seed_engine(settings: Settings) -> VenusPilotEngine:
@@ -478,7 +478,7 @@ async def test_background_task_crash_triggers_sigterm_callback(monkeypatch) -> N
     import signal
 
     signals_sent: list[int] = []
-    monkeypatch.setattr("venuspilot.scheduler.os.kill", lambda _pid, sig: signals_sent.append(sig))
+    monkeypatch.setattr("venuspilot.core.scheduler.os.kill", lambda _pid, sig: signals_sent.append(sig))
 
     settings = Settings()
     settings.modbus.dry_run = True
@@ -500,7 +500,7 @@ async def test_background_task_crash_triggers_sigterm_callback(monkeypatch) -> N
 
 def test_quarter_accumulator_rejects_post_outage_meter_and_uses_monotonic_elapsed() -> None:
     """SIL-4 #8 & #9: Rejects closing meter >90s past quarter end or >960s elapsed; monotonic immune to NTP jump."""
-    from venuspilot.scheduler import QuarterAccumulator
+    from venuspilot.core.scheduler import QuarterAccumulator
 
     st = Storage(":memory:")
     t0 = datetime(2027, 1, 10, 12, 0, tzinfo=timezone.utc)
@@ -545,7 +545,7 @@ async def test_watchdog_sigterm_on_stall_ignores_offline_marstek_and_minimizes_s
     import signal
 
     signals_sent: list[int] = []
-    monkeypatch.setattr("venuspilot.scheduler.os.kill", lambda _pid, sig: signals_sent.append(sig))
+    monkeypatch.setattr("venuspilot.core.scheduler.os.kill", lambda _pid, sig: signals_sent.append(sig))
 
     settings = Settings()
     settings.modbus.dry_run = True
@@ -554,7 +554,7 @@ async def test_watchdog_sigterm_on_stall_ignores_offline_marstek_and_minimizes_s
     async def _offline_poll(*, now_utc=None, now_mono=None):
         raise ConnectionError("Marstek powered off")
 
-    monkeypatch.setattr(engine.modbus, "poll", _offline_poll)
+    monkeypatch.setattr(engine.battery, "poll", _offline_poll)
     try:
         # 1. Poll fails (Marstek offline) -> last_poll_attempt_at STILL updates, 0 mid-quarter telemetry rows written!
         await engine.poll_once()
@@ -645,7 +645,7 @@ def test_api_security_hardening_x_api_key_only_nan_409_conflict_zero_w_and_no_xs
     assert resp_409.status_code == 409
 
     # 7. With explicit force=True and charge_power_w=400 -> 200 AND writes 400 W to reg 42020; None -> 800 W!
-    from venuspilot.modbus import REG_FORCE_CHARGE_W
+    from venuspilot.adapters.batteries.marstek_venus_e3.driver import REG_FORCE_CHARGE_W
 
     resp_force = client.post(
         "/api/override",
@@ -655,7 +655,7 @@ def test_api_security_hardening_x_api_key_only_nan_409_conflict_zero_w_and_no_xs
     assert resp_force.status_code == 200
     assert engine.override is not None
     assert engine.override.charge_power_w == 400
-    assert engine.modbus._last_verified_registers[REG_FORCE_CHARGE_W] == 400
+    assert engine.battery._last_verified_registers[REG_FORCE_CHARGE_W] == 400
 
     resp_default_w = client.post(
         "/api/override",
@@ -664,7 +664,7 @@ def test_api_security_hardening_x_api_key_only_nan_409_conflict_zero_w_and_no_xs
     )
     assert resp_default_w.status_code == 200
     assert engine.override.charge_power_w == 800
-    assert engine.modbus._last_verified_registers[REG_FORCE_CHARGE_W] == 800
+    assert engine.battery._last_verified_registers[REG_FORCE_CHARGE_W] == 800
 
     # 8. /schedule widget MUST NOT contain any innerHTML DOM-XSS sinks!
     widget_html = client.get("/schedule").text
@@ -710,7 +710,7 @@ async def test_engine_restores_active_mode_daily_markers_and_handles_linprog_fai
         raise RuntimeError("HiGHS numerical failure")
 
     monkeypatch.setattr(engine, "_refresh_external_forecasts", _noop_refresh)
-    monkeypatch.setattr("venuspilot.scheduler.build_plan", _boom_plan)
+    monkeypatch.setattr("venuspilot.core.scheduler.build_plan", _boom_plan)
 
     try:
         res = await engine.replan_and_apply()
@@ -789,7 +789,7 @@ async def test_epex_pv_sqlite_cache_boot_restore_corrupt_json_and_operational_co
     """Commit 3A & 3B: Boot restores >144 EPEX + PV cache (survives API outage), handles corrupt JSON, tracks counters."""
     from zoneinfo import ZoneInfo
 
-    from venuspilot.models import PvForecastSlot
+    from venuspilot.core.models import PvForecastSlot
 
     db_file = tmp_path / "cache_test.db"
     tz = ZoneInfo("Europe/Amsterdam")
@@ -851,9 +851,9 @@ async def test_epex_pv_sqlite_cache_boot_restore_corrupt_json_and_operational_co
     monkeypatch.setattr(engine.solar, "fetch_forecast", _fail_pv)
 
     # Also exercise operational counters (Modbus write count, BMS glitch count, P1 stale seconds)
-    engine.modbus._write_register_calls += 7
-    engine.modbus.soc_filter.filter(50.0)
-    engine.modbus.soc_filter.filter(0.0)  # Suppressed 0% BMS glitch (#1)
+    engine.battery._write_register_calls += 7
+    engine.battery.soc_filter.filter(50.0)
+    engine.battery.soc_filter.filter(0.0)  # Suppressed 0% BMS glitch (#1)
     await engine._track_p1_stale(100.0, now_utc=now_utc)
     await engine._track_p1_stale(130.0, now_utc=now_utc)  # +30s stale
 
@@ -895,7 +895,7 @@ def test_schedule_api_single_request_fields_status_and_xss_free_widget(tmp_path)
         "last_full_balance_at",
         value_text=(datetime.now(timezone.utc) - timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
     )
-    engine.modbus._drift_circuit_open = True
+    engine.battery._drift_circuit_open = True
     engine.ev_charging = True
 
     app = create_app(engine, manage_lifecycle=False)
@@ -1007,9 +1007,9 @@ async def test_boot_epex_cache_ignores_old_morning_gap_and_missing_pv_persists_n
 @pytest.mark.asyncio
 async def test_commit2_api_non_ascii_key_invalid_utf8_and_expired_override_cleanup(tmp_path, monkeypatch) -> None:
     """Commit 2C/2F: non-ASCII X-API-Key -> 401; invalid UTF-8 -> 422; expired override cleared in poll_once; skip AVD push pre-telemetry."""
-    from venuspilot.config import ApiConfig, ModbusConfig, StorageConfig
-    from venuspilot.models import PlannedSlot, PlanResult
-    from venuspilot.scheduler import ManualOverride, extract_net_meter_kwh
+    from venuspilot.core.config import ApiConfig, ModbusConfig, StorageConfig
+    from venuspilot.core.models import PlannedSlot, PlanResult
+    from venuspilot.core.scheduler import ManualOverride, extract_net_meter_kwh
 
     settings = Settings(
         storage=StorageConfig(db_path=str(tmp_path / "commit2.db")),
@@ -1084,7 +1084,7 @@ async def test_commit2_api_non_ascii_key_invalid_utf8_and_expired_override_clean
         async def _fake_poll(**_kwargs):
             raise RuntimeError("offline modbus ok for override test")
 
-        monkeypatch.setattr(engine.modbus, "poll", _fake_poll)
+        monkeypatch.setattr(engine.battery, "poll", _fake_poll)
         await engine.poll_once()
         assert engine.override is None
         assert engine.active_mode == BatteryMode.DISCHARGE
@@ -1136,7 +1136,7 @@ async def test_api_override_export_and_quantiles_in_status(tmp_path) -> None:
 async def test_pr4_strict_bool_empty_marstek_host_and_ev_override_interlocks(tmp_path, monkeypatch) -> None:
     """PR 4: Strict DRY_RUN bool, empty MARSTEK_HOST= standby, EV_PAUSE fallback, and 409 override interlocks."""
     from pydantic import ValidationError
-    from venuspilot.config import LocationConfig, ModbusConfig, TariffConfig, load_settings
+    from venuspilot.core.config import LocationConfig, ModbusConfig, TariffConfig, load_settings
 
     # 1. Strict boolean parsing rejects typos like DRY_RUN=tru
     cfg_file = tmp_path / "cfg.yaml"

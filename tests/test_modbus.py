@@ -7,8 +7,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from venuspilot.config import BatteryConfig, ModbusConfig
-from venuspilot.modbus import (
+from venuspilot.core.config import BatteryConfig, ModbusConfig
+from venuspilot.adapters.batteries.marstek_venus_e3.driver import (
     FORCE_MODE_CHARGE,
     FORCE_MODE_DISCHARGE,
     FORCE_MODE_STOP,
@@ -38,7 +38,7 @@ from venuspilot.modbus import (
     ModeCommand,
     SocGlitchFilter,
 )
-from venuspilot.models import BatteryMode, NeutralStrategy
+from venuspilot.core.models import BatteryMode, NeutralStrategy
 
 
 @dataclass

@@ -25,7 +25,7 @@ from pymodbus.client import AsyncModbusTcpClient
 from venuspilot.adapters.batteries.base import BatteryCapabilities
 from venuspilot.adapters.registry import register_battery
 from venuspilot.core.config import BatteryConfig, ModbusConfig, Settings
-from venuspilot.core.models import BatteryMode, ModbusTelemetry, NeutralStrategy
+from venuspilot.core.models import BatteryMode, BatteryTelemetry, NeutralStrategy
 from venuspilot.core.safety import BalanceMonitor, ModeCommand, SocGlitchFilter
 
 logger = logging.getLogger("venuspilot.modbus")
@@ -275,7 +275,7 @@ class MarstekModbusDriver:
         *,
         now_utc: datetime | None = None,
         now_mono: float | None = None,
-    ) -> ModbusTelemetry:
+    ) -> BatteryTelemetry:
         """Read all live metrics and control registers under the single connection lock.
 
         Seeds `_last_verified_registers` on cold start (avoiding unnecessary cold-start
@@ -389,7 +389,7 @@ class MarstekModbusDriver:
             and soc_filtered >= 98.0
         )
 
-        return ModbusTelemetry(
+        return BatteryTelemetry(
             timestamp=ts_now,
             battery_voltage_v=batt_v,
             battery_current_a=batt_a,

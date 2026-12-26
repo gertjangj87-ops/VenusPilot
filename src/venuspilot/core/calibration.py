@@ -344,7 +344,6 @@ def calibrate_base_load_w(
     *,
     tz_name: str = "Europe/Amsterdam",
     now_utc: datetime | None = None,
-    min_samples: int | None = None,  # noqa: ARG001 - kept for backwards signature compatibility
 ) -> float:
     """Calibrate 5-block `load_profile_w` and return the `night` block value (`base_load_w`)."""
     profile = calibrate_load_profile_w(storage, cfg, tz_name=tz_name, now_utc=now_utc)

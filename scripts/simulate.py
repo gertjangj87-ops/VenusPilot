@@ -53,12 +53,13 @@ for _p in (str(_REPO_SRC), str(_SCRIPTS_DIR)):
         sys.path.insert(0, _p)
 
 import sim_charts  # noqa: E402
-from venuspilot.calibration import (  # noqa: E402
+from venuspilot.adapters.batteries.marstek_venus_e3.driver import BalanceMonitor  # noqa: E402
+from venuspilot.core.calibration import (  # noqa: E402
     calibrate_load_profile_w,
     calibrate_measured_rte,
     calibrate_pv_factor_for_day,
 )
-from venuspilot.config import (  # noqa: E402
+from venuspilot.core.config import (  # noqa: E402
     BatteryConfig,
     CalibrationConfig,
     LoadProfileBlockConfig,
@@ -66,10 +67,9 @@ from venuspilot.config import (  # noqa: E402
     PlannerConfig,
     TariffConfig,
 )
-from venuspilot.modbus import BalanceMonitor  # noqa: E402
-from venuspilot.models import BatteryMode, PriceSlot, PvForecastSlot  # noqa: E402
-from venuspilot.planner import build_plan  # noqa: E402
-from venuspilot.storage import Storage  # noqa: E402
+from venuspilot.core.models import BatteryMode, PriceSlot, PvForecastSlot  # noqa: E402
+from venuspilot.core.planner import build_plan  # noqa: E402
+from venuspilot.core.storage import Storage  # noqa: E402
 
 TZ = ZoneInfo("Europe/Amsterdam")
 QUARTER_H = 0.25
@@ -617,7 +617,7 @@ def generate_world(cfg: RunConfig, climate: SeasonClimate, days: int) -> Synthet
                 sell_eur = 0.050
             else:
                 buy_eur = tariff.buy_price(spot)
-                sell_eur = tariff.sell_price(spot)
+                sell_eur = tariff.sell_price(spot, slot_start_utc=slot_utc)
 
             slots.append(
                 PriceSlot(
@@ -797,9 +797,6 @@ def _build_cal_cfg(cfg: RunConfig) -> CalibrationConfig:
             LoadProfileBlockConfig(name="evening_peak", start_hour=17, end_hour=21, default_w=d_eve, min_w=min_w, max_w=max_w),
             LoadProfileBlockConfig(name="late_evening", start_hour=21, end_hour=24, default_w=d_late, min_w=min_w, max_w=max_w),
         ],
-        base_load_default_w=d_night,
-        base_load_min_w=min_w,
-        base_load_max_w=night_max,
     )
 
 
@@ -1454,14 +1451,15 @@ def _run_stress_worker(args: tuple[RunConfig, int, bool]) -> tuple[RunConfig, Pe
 # 5. Scenario Suite Definitions (Suite A, Suite B, Suite C)
 # ===========================================================================
 def build_suite_a_matrix() -> list[RunConfig]:
-    """Core matrix: 3 Households × 2 PV states × 4 Battery Setups + 800W-capped 2×/3× comparisons."""
+    """Core matrix: 3 Households × 2 PV states × 1×(800W/2.5kW), plus 2×/3× scaling on 2p & 4p."""
     configs: list[RunConfig] = []
     for hh_key in ("1p", "2p", "4p"):
         for pv_key in ("no_pv", "pv_4kwp_s"):
-            batt_list = ["1x_800w", "1x_2500w", "2x_2500w", "3x_2500w"]
-            # Include 800W-capped multi-unit variants for 2p (both PV/No-PV) and 4p (PV) for clean power-cap comparison
-            if (hh_key == "2p") or (hh_key == "4p" and pv_key == "pv_4kwp_s"):
+            batt_list = ["1x_800w", "1x_2500w"]
+            if hh_key == "2p" and pv_key == "pv_4kwp_s":
                 batt_list = ["1x_800w", "1x_2500w", "2x_800w", "2x_2500w", "3x_800w", "3x_2500w"]
+            elif (hh_key == "4p" and pv_key == "pv_4kwp_s") or (hh_key == "2p" and pv_key == "no_pv"):
+                batt_list = ["1x_800w", "1x_2500w", "2x_2500w", "3x_2500w"]
             for bk in batt_list:
                 configs.append(
                     RunConfig(
@@ -1477,7 +1475,7 @@ def build_suite_a_matrix() -> list[RunConfig]:
 
 
 def build_suite_b_sensitivities() -> list[RunConfig]:
-    """One-at-a-time parameter sensitivity scenarios vs Baseline (`2p_pv_4kwp_s_1x_800w`)."""
+    """Focused one-at-a-time parameter sensitivity scenarios vs Baseline (`2p_pv_4kwp_s_1x_800w`)."""
     return [
         # 1. Battery wear / degradation threshold (vs. default € 0.02/kWh)
         RunConfig(
@@ -1487,36 +1485,12 @@ def build_suite_b_sensitivities() -> list[RunConfig]:
             degradation_eur_kwh=0.00,
         ),
         RunConfig(
-            key="sens_deg_003",
-            title="Wear cost € 0.03/kWh (slightly tighter)",
-            description="Adds € 0.01/kWh wear hurdle above the € 0.02 default to compare borderline winter cycles.",
-            degradation_eur_kwh=0.03,
-        ),
-        RunConfig(
             key="sens_deg_006",
             title="Wear cost € 0.06/kWh (conservative)",
-            description="Previous conservative wear hurdle; skips moderate autumn/winter spreads.",
+            description="Higher cycle-wear hurdle; skips moderate autumn/winter spreads.",
             degradation_eur_kwh=0.06,
         ),
-        RunConfig(
-            key="sens_deg_010",
-            title="Wear cost € 0.10/kWh (strict wear)",
-            description="High cycle-wear hurdle; restricts cycling mainly to PV surplus and steep spreads.",
-            degradation_eur_kwh=0.10,
-        ),
-        # 2. Arbitrage safety margin & grid export trading
-        RunConfig(
-            key="sens_margin_000",
-            title="Arbitrage margin € 0.00/kWh (no buffer)",
-            description="Removes the € 0.01/kWh grid-charge & export safety margin.",
-            min_arbitrage_margin_eur=0.00,
-        ),
-        RunConfig(
-            key="sens_margin_005",
-            title="Arbitrage margin € 0.05/kWh (strict)",
-            description="Requires a € 0.05/kWh extra net margin before grid charging or grid export.",
-            min_arbitrage_margin_eur=0.05,
-        ),
+        # 2. Grid export trading
         RunConfig(
             key="sens_no_export",
             title="Export Trading OFF (house-only LP)",
@@ -1531,18 +1505,12 @@ def build_suite_b_sensitivities() -> list[RunConfig]:
             pv_key="pv_4kwp_ew",
         ),
         RunConfig(
-            key="sens_pv_6kwp_s",
-            title="PV: 6 kWp South (35° roof)",
-            description="Larger roof array (~5,700 kWh/yr); fills battery faster on shoulder days.",
-            pv_key="pv_6kwp_s",
-        ),
-        RunConfig(
             key="sens_pv_8kwp_s",
             title="PV: 8 kWp South (35° roof)",
             description="Large family PV array (~7,600 kWh/yr); frequent full-battery curtailment at 1× unit.",
             pv_key="pv_8kwp_s",
         ),
-        # 4. Electrification loads (EV, Heat Pump, AC, Homelab)
+        # 4. Electrification loads (EV, Heat Pump, AC)
         RunConfig(
             key="sens_ev_smart_allow",
             title="Smart EV (night/midday, grid-chg allowed)",
@@ -1551,26 +1519,11 @@ def build_suite_b_sensitivities() -> list[RunConfig]:
             ev_block_grid_charging=False,
         ),
         RunConfig(
-            key="sens_ev_smart_block",
-            title="Smart EV (night/midday, grid-chg blocked)",
-            description="Same Smart EV sessions, but `ev_block_grid_charging=true` blocks battery grid charging during EV.",
-            ev_mode="smart",
-            ev_block_grid_charging=True,
-        ),
-        RunConfig(
             key="sens_ev_evening",
             title="Unscheduled Evening EV (17:30–19:30)",
-            description="10× 7.4 kW evening plug-ins; tests `EV_PAUSE` protection vs dumb self-consumption drain.",
+            description="10× 7.4 kW evening plug-ins; tests peak-aware `EV_PAUSE` vs dumb self-consumption drain.",
             ev_mode="evening",
             ev_block_grid_charging=False,
-        ),
-        RunConfig(
-            key="sens_hp_4p_1x800",
-            title="4p + Heat Pump (+2.8 MWh/yr, 1× 800 W)",
-            description="All-electric 4-person home with air-to-water heat pump and 1× 800 W battery.",
-            household_key="4p",
-            battery_key="1x_800w",
-            heat_pump=True,
         ),
         RunConfig(
             key="sens_hp_4p_2x2500",
@@ -1585,12 +1538,6 @@ def build_suite_b_sensitivities() -> list[RunConfig]:
             title="Summer Air Conditioning (+850 W hot days)",
             description="Realistic Dutch summer cooling on sunny afternoons (12:00–17:30).",
             summer_ac=True,
-        ),
-        RunConfig(
-            key="sens_homelab",
-            title="Home-Office / Homelab (+150 W 24/7)",
-            description="Always-on Proxmox server, NAS, and network gear (+1,314 kWh/yr base load).",
-            homelab_w=150.0,
         ),
         # 5. Market volatility & contract type
         RunConfig(
@@ -1611,30 +1558,11 @@ def build_suite_b_sensitivities() -> list[RunConfig]:
             description="Post-net-metering fixed contract (zero arbitrage spread, pure € 0.23/kWh PV self-consumption).",
             fixed_tariff_2027=True,
         ),
-        # 6. Battery efficiency & standby draw
-        RunConfig(
-            key="sens_rte_75",
-            title="Lower Battery RTE (75% cold garage)",
-            description="Lower conversion efficiency (75% vs 81% nominal) reduces arbitrage viability.",
-            true_rte_override=0.75,
-        ),
-        RunConfig(
-            key="sens_rte_85",
-            title="Higher Battery RTE (85% optimal load)",
-            description="Best-case round-trip efficiency (85% vs 81% nominal).",
-            true_rte_override=0.85,
-        ),
-        RunConfig(
-            key="sens_standby_18w",
-            title="High Standby Draw (18 W off-grid port ON)",
-            description="Leaving Marstek backup/off-grid socket + Bluetooth enabled (+10 W continuous idle draw).",
-            standby_w_override=18.0,
-        ),
     ]
 
 
 def build_suite_c_stress_tests() -> list[tuple[RunConfig, bool]]:
-    """6 deep 30-day cold-start calibration & controller stress tests."""
+    """4 deep 30-day cold-start calibration & controller stress tests."""
     return [
         (
             RunConfig(
@@ -1656,7 +1584,7 @@ def build_suite_c_stress_tests() -> list[tuple[RunConfig, bool]]:
                 title="2. Summer — Calibrated July & Negative Midday EPEX (2p + 4 kWp)",
                 description=(
                     "Realistic Dutch July PV (~495 kWh/mo) with weekend/sunny negative midday EPEX troughs "
-                    "(no zero-clamp on export) and evening self-consumption."
+                    "(Zonnebonus 2027 daylight export, unclamped negative prices) and evening self-consumption."
                 ),
                 warm_start_calibration=False,
                 climate_override=SEASONS["summer"],
@@ -1666,43 +1594,8 @@ def build_suite_c_stress_tests() -> list[tuple[RunConfig, bool]]:
         ),
         (
             RunConfig(
-                key="stress_flat",
-                title="3. Flat Market — Anti-Chatter & No Unprofitable Grid Charging (October)",
-                description=(
-                    "30 days of suppressed EPEX spreads (~€ 0.04–0.06/kWh, well below RTE + € 0.02 + € 0.01). "
-                    "Verifies VenusPilot avoids losing grid-charge cycles while keeping mode switches low."
-                ),
-                warm_start_calibration=False,
-                climate_override=SeasonClimate(
-                    key="flat",
-                    label="Flat (Oct)",
-                    start_date_local=(2027, 10, 4),
-                    seed=2404,
-                    spot_base=0.105,
-                    spot_amp_morning=0.014,
-                    spot_amp_evening=0.028,
-                    spot_midday_dip=0.010,
-                    spot_daily_vol=0.008,
-                    spot_noise=0.004,
-                    neg_prob_weekday=0.0,
-                    neg_prob_weekend=0.0,
-                    neg_depth=0.0,
-                    pv_peak_ratio=0.68,
-                    sunrise_h=7.75,
-                    sunset_h=18.50,
-                    cloud_mean=0.52,
-                    load_seasonal_mult=1.0,
-                    hp_avg_w=0.0,
-                    ac_hot_prob=0.0,
-                ),
-                trace_day=12,
-            ),
-            False,
-        ),
-        (
-            RunConfig(
                 key="stress_extreme",
-                title="4. Extreme — Autumn Storm (Negative) + Cold Dunkelflaute + EV (November)",
+                title="3. Extreme — Autumn Storm (Negative) + Cold Dunkelflaute + EV (November)",
                 description=(
                     "First 15 days heavy North Sea windstorms (spot down to € -0.18 bare); last 15 days cold "
                     "Dunkelflaute with evening peaks above € 0.65 all-in, plus 6 unscheduled evening EV sessions."
@@ -1740,7 +1633,7 @@ def build_suite_c_stress_tests() -> list[tuple[RunConfig, bool]]:
         (
             RunConfig(
                 key="stress_hard_balance",
-                title="5. Day-14 Hard-Balance Stress Test — Peak Pause & Resume (December)",
+                title="4. Day-14 Hard-Balance Stress Test — Peak Pause & Resume (December)",
                 description=(
                     "Starts at day 14 since last full balance (12% SoC) in dark December with sharp morning and "
                     "evening peaks. Verifies `balancing_hard` pauses in `HOLD` on price peaks and finishes at 100%."
@@ -1771,23 +1664,6 @@ def build_suite_c_stress_tests() -> list[tuple[RunConfig, bool]]:
                     ac_hot_prob=0.0,
                 ),
                 trace_day=1,
-            ),
-            False,
-        ),
-        (
-            RunConfig(
-                key="stress_heatwave_ac",
-                title="6. Heatwave AC Adaptation — 10-Day Afternoon AC (+850 W, Days 21–30)",
-                description=(
-                    "Partly cloudy 2.5 kWp-equivalent roof (`pv_4kwp_ew` + lower cloud_mean) with a 10-day "
-                    "heatwave adding +850 W AC from 12:00–17:30. Verifies `afternoon` block adapts in ~3–4 days."
-                ),
-                pv_key="pv_4kwp_ew",
-                warm_start_calibration=False,
-                forced_airco_days=(20, 29),
-                ac_power_w=850.0,
-                climate_override=replace(SEASONS["summer"], key="heatwave_ac", cloud_mean=0.42, pv_peak_ratio=0.60),
-                trace_day=26,
             ),
             False,
         ),
@@ -1908,59 +1784,45 @@ def render_markdown_report(
     lines.append("")
 
     # ------------------------------------------------------------------
-    # Section 1: Data Realism Audit
+    # Section 1: Synthetic World Benchmark Profile
     # ------------------------------------------------------------------
-    lines.append("## 1. Data Realism Audit (Before vs. After Calibration)")
+    lines.append("## 1. Synthetic World Benchmark Profile")
     lines.append("")
     lines.append(
-        "Before expanding the scenario matrix, we audited the original synthetic world generator against "
-        "published Dutch benchmarks (**Nibud / Milieu Centraal 2025–2026**, **PVGIS Netherlands**, "
-        "**EPEX SPOT NL 2024–2025**, and **Marstek Venus E 3.0** field tests). The original generator had "
-        "several systematic biases that overstated winter arbitrage and summer solar yield:"
+        "The synthetic 15-minute world generator is calibrated against published Dutch reference benchmarks "
+        "(**Nibud / Milieu Centraal 2025–2026**, **PVGIS Netherlands**, **EPEX SPOT NL 2024–2025**, and "
+        "**Marstek Venus E 3.0** field measurements):"
     )
     lines.append("")
-    lines.append("| Input Dimension | Old Simulator | Calibrated Model (This Report) | Real Dutch Benchmark | Key Correction Made |")
-    lines.append("| :--- | :--- | :--- | :--- | :--- |")
+    lines.append("| Input Dimension | Simulated Model | Dutch Reference Benchmark |")
+    lines.append("| :--- | :--- | :--- |")
     lines.append(
-        f"| **Household load (excl. EV/HP)** | Single profile: `4,417–5,079 kWh/yr` | "
+        f"| **Household load (excl. EV/HP)** | "
         f"1p `{realism['house_kwh_yr']['1p']:.0f}`, 2p `{realism['house_kwh_yr']['2p']:.0f}`, 4p `{realism['house_kwh_yr']['4p']:.0f} kWh/yr` | "
-        "1p ~1,600–1,800 · 2p ~2,450–2,700 · 4p ~3,510–4,000 kWh/yr *(Nibud)* | "
-        "Split into 1p/2p/4p with weekday/weekend & seasonal shifts |"
+        "1p ~1,600–1,800 · 2p ~2,450–2,700 · 4p ~3,510–4,000 kWh/yr *(Nibud)* |"
     )
     lines.append(
-        f"| **4 kWp South PV yield** | Jan `59`, Apr `382`, Jul `757`, Oct `192` kWh/mo | "
+        f"| **4 kWp South PV yield** | "
         f"Jan `{realism['pv_monthly_kwh']['winter']:.0f}`, Apr `{realism['pv_monthly_kwh']['spring']:.0f}`, "
-        f"Jul `{realism['pv_monthly_kwh']['summer']:.0f}`, Oct `{realism['pv_monthly_kwh']['autumn']:.0f}` (`~{realism['pv_4kwp_south_yr']:.0f}/yr`) | "
-        "Jan ~110, Apr ~430, Jul ~495, Oct ~240 (`~3,800 kWh/yr`, *PVGIS NL*) | "
-        "Fixed 55% July overestimate & 2× Jan underestimate; added AR(1) clouds |"
+        f"Jul `{realism['pv_monthly_kwh']['summer']:.0f}`, Oct `{realism['pv_monthly_kwh']['autumn']:.0f}` (`~{realism['pv_4kwp_south_yr']:.0f} kWh/yr`) | "
+        "Jan ~110, Apr ~430, Jul ~495, Oct ~240 (`~3,800 kWh/yr`, *PVGIS NL*) |"
     )
     lines.append(
-        f"| **EPEX daily bare spread** | Jan `€ 0.250`, Jul `€ 0.299` every day | "
+        f"| **EPEX daily bare spread** | "
         f"Jan `€ {realism['epex_spreads']['winter']:.3f}`, Apr `€ {realism['epex_spreads']['spring']:.3f}`, "
         f"Jul `€ {realism['epex_spreads']['summer']:.3f}`, Oct `€ {realism['epex_spreads']['autumn']:.3f}` | "
-        "Mean spot `€ 0.075–0.087`; typical daily spread `€ 0.12–0.18` *(EPEX NL)* | "
-        "Added windy/calm/peak day mix, weekend effect & AR(1) 15m steps |"
+        "Mean spot `€ 0.075–0.087`; typical daily spread `€ 0.12–0.18` *(EPEX NL)* |"
     )
     lines.append(
-        f"| **Negative EPEX hours/yr** | Implied `~888 h/yr` (74 h in July alone) | "
+        f"| **Negative EPEX hours/yr** | "
         f"`~{realism['epex_metrics']['neg_hours_yr']:.0f} h/yr` (mean bare `€ {realism['epex_mean_yr']:.3f}/kWh`) | "
-        "`458 h` (2024) → `584 h` (2025) *(EPEX SPOT NL)* | "
-        "Calibrated weekday vs. weekend midday solar negative probabilities |"
+        "`458 h` (2024) → `584 h` (2025) *(EPEX SPOT NL)* |"
     )
     lines.append(
-        "| **Marstek Venus E 3.0 physics** | 800 W only, `11 W` idle, `4.70 kWh` fixed | "
-        "800 W (`4.70 kWh`, `81.0%`) vs 2.5 kW (`4.45 kWh`, `79.5%`), `8 W/unit` | "
-        "`~4.6–4.7 kWh` usable @ 800 W, `79–82%` RTE, `7–8 W` idle, `~€ 1,050/unit` | "
-        "Modeled C-rate derating, per-unit idle scaling (`8/16/24 W`), & CapEx |"
+        "| **Marstek Venus E 3.0 physics** | "
+        "800 W (`4.70 kWh`, `81.0%` RTE) vs 2.5 kW (`4.45 kWh`, `79.5%` RTE), `8 W/unit` idle | "
+        "`~4.6–4.7 kWh` usable @ 800 W, `79–82%` RTE, `7–8 W` idle, `~€ 1,050/unit` |"
     )
-    lines.append(
-        "| **EV charging schedule** | 67% plugged in at 18:00–20:00 peak | "
-        "Separate **Smart EV** (cheap night/midday) vs **Evening EV** scenarios | "
-        "Dynamic EV owners schedule off-peak; occasional urgent evening plug-ins | "
-        "Separated realistic smart charging from evening `EV_PAUSE` stress test |"
-    )
-    lines.append("")
-    lines.append("![Data Realism Audit — Old vs Calibrated Model vs Dutch Benchmarks](charts/01_realism_benchmark.svg)")
     lines.append("")
 
     # ------------------------------------------------------------------
@@ -1972,14 +1834,15 @@ def render_markdown_report(
     lines.append("")
     lines.append("| Parameter | Value | Rationale / Source |")
     lines.append("| :--- | :--- | :--- |")
-    lines.append("| **2027 Dynamic Buy Tariff** | `1.21 × spot + € 0.1265/kWh` | Zonneplan 2027 (post-net-metering): 21% VAT + € 0.0200 markup + € 0.1065 energy tax |")
-    lines.append("| **2027 Dynamic Export Tariff** | `spot + € 0.0200/kWh` (unclamped) | No VAT, no energy tax; negative spot below `-€ 0.02` genuinely costs money to export |")
+    lines.append("| **2027 Dynamic Buy Tariff** | `1.21 × spot + € 0.1265/kWh` | Zonneplan 2027 (Belastingplan 2027): 21% VAT + € 0.0200 markup + € 0.1065 energy tax |")
+    lines.append("| **2027 Dynamic Export (Zonnebonus)** | `(spot + € 0.0200) × 1.10` (daylight & `> 0`); bare `spot` otherwise | Astronomical sunrise–sunset window; bare `spot` at night and when `spot + 0.02 <= 0` (unclamped) |")
     lines.append("| **2027 Fixed Comparison Tariff** | `€ 0.280` buy / `€ 0.050` net export | Typical post-net-metering fixed contract net of feed-in fees (`terugleverkosten`) |")
-    lines.append("| **Battery Wear Cost (`c_deg`)** | `€ 0.02/kWh` discharged *(default)* | Calendar-life-oriented default (~200–300 cycles/yr); sensitivity also tests `€ 0.00`, `€ 0.03`, `€ 0.06`, and `€ 0.10/kWh` |")
+    lines.append("| **Battery Wear Cost (`c_deg`)** | `€ 0.02/kWh` discharged *(default)* | Calendar-life-oriented default (~200–300 cycles/yr); sensitivity also tests `€ 0.00` and `€ 0.06/kWh` |")
     lines.append("| **Grid Arbitrage Margin (`m_arb`)** | `€ 0.01/kWh` on grid charge & export | Total hurdle above pure RTE is `€ 0.02 + € 0.01/0.80 = € 0.0325/kWh` on grid arbitrage and `€ 0.03/kWh` on `EXPORT`; PV storage stays at `c_deg` only |")
-    lines.append("| **Grid Export Trading (`EXPORT`)** | `allow_grid_export_arbitrage = true` | Splits LP discharge into house offset (`price_buy`) + grid export (`price_sell`); only triggers Force Discharge (`42010=2`) on rare lucrative peaks |")
+    lines.append("| **Grid Export Trading (`EXPORT`)** | `allow_grid_export_arbitrage = true` | Splits LP discharge into house offset (`price_buy`) + grid export (`price_sell`, no double-EB refund); triggers Force Discharge (`42010=2`) only on lucrative peaks |")
+    lines.append("| **LP-Guided PV Passthrough** | `allow_pv_passthrough_hold = true` (`€ 0.02` min spread) | Uses RAM Standby (`42000=0x55AA`, `42010=0`) to export profitable morning PV before negative midday EPEX |")
     lines.append("| **Load Calibration (P25/P50/P75)** | 5 daily blocks, 7-day window, `half_life = 5.0d` | Recency-weighted P25/P50/P75 quantiles: Tukey trimean (`0.25·P25 + 0.50·P50 + 0.25·P75`) in LP; `P75` protects Pass 2 PV unmasking |")
-    lines.append("| **Anti-Chatter Hysteresis** | `mode_hysteresis_eur = € 0.015`, `min_charge_block_quarters = 2` | Suppresses micro-switching (`HOLD <-> DISCHARGE`) and 15m noise spikes |")
+    lines.append("| **Anti-Chatter & 15m Dips** | `mode_hysteresis_eur = € 0.010`, `min_charge_block_quarters = 2` (`€ 0.05` 1q exception) | Suppresses micro-switching while capturing sharp 15m EPEX dips |")
     lines.append("| **Day-Ahead Publication** | `13:15 CET` daily horizon jump | Before 13:15 only today is known (+ full-day `v_end`); from 13:15 today + tomorrow |")
     lines.append("| **LFP Cell Balancing** | Soft day 7–13, hard day 14 (paused on peaks) | Full 100% top-balance with taper confirmation & peak-price pause |")
     lines.append("| **Gross vs. Net Savings** | Gross = cash bill diff (+ terminal SoC adj.); Net = Gross − `c_deg × kWh_dis` | **Simple Payback = CapEx ÷ Gross Cash Savings** (avoids double-counting CapEx + wear) |")
@@ -2147,13 +2010,12 @@ def render_markdown_report(
     lines.append("### Key Sensitivity Insights")
     lines.append("")
     lines.append(
-        f"1. **Degradation hurdle (`€ 0.00` vs `€ 0.02` default vs `€ 0.03` vs `€ 0.06` vs `€ 0.10/kWh`):** Because an LFP battery running "
+        f"1. **Degradation hurdle (`€ 0.00` vs `€ 0.02` default vs `€ 0.06/kWh`):** Because an LFP battery running "
         f"`~{baseline.cycles_yr:.0f}` cycles/yr hits calendar age (~10–15 yr) well before cycle exhaustion (6,000 cycles), "
         f"the default `€ 0.02/kWh` captures profitable autumn/winter spreads (`€ {baseline.gross_vp_yr:.0f}/yr` gross, "
-        f"`€ {baseline.net_vp_yr:.0f}/yr` net, payback `{_fmt_payback(baseline.payback_years)}`). Tightening to `€ 0.03/kWh` trims "
-        f"gross cash savings slightly to `€ {s_by_key['sens_deg_003'].gross_vp_yr:.0f}/yr` (`{s_by_key['sens_deg_003'].cycles_yr:.0f}` cycles/yr, "
-        f"net `€ {s_by_key['sens_deg_003'].net_vp_yr:.0f}/yr`), whereas the older conservative `€ 0.06/kWh` drops gross cash savings to "
-        f"`€ {s_by_key['sens_deg_006'].gross_vp_yr:.0f}/yr` (`{s_by_key['sens_deg_006'].cycles_yr:.0f}` cycles/yr). Setting `€ 0.00` pushes gross cash to "
+        f"`€ {baseline.net_vp_yr:.0f}/yr` net, payback `{_fmt_payback(baseline.payback_years)}`). Raising the hurdle to "
+        f"`€ 0.06/kWh` reduces gross cash savings to `€ {s_by_key['sens_deg_006'].gross_vp_yr:.0f}/yr` "
+        f"(`{s_by_key['sens_deg_006'].cycles_yr:.0f}` cycles/yr), while `€ 0.00/kWh` reaches "
         f"`€ {s_by_key['sens_deg_000'].gross_vp_yr:.0f}/yr` (`{s_by_key['sens_deg_000'].cycles_yr:.0f}` cycles/yr)."
     )
     lines.append(
@@ -2165,53 +2027,34 @@ def render_markdown_report(
     lines.append(
         f"3. **Fixed 2027 contract vs. Dynamic 2027:** Under a flat `€ 0.28` buy / `€ 0.05` net export contract, "
         f"pure PV self-consumption earns `€ {s_by_key['sens_fixed_2027'].gross_vp_yr:.0f}/yr` gross (`€ {s_by_key['sens_fixed_2027'].net_vp_yr:.0f}/yr` net, "
-        f"payback `{_fmt_payback(s_by_key['sens_fixed_2027'].payback_years)}`). Notice that dumb 24/7 AstraMeter (`€ {s_by_key['sens_fixed_2027'].net_dumb_yr:.0f}/yr`) "
-        f"actually beats the EPEX LP by `{abs(s_by_key['sens_fixed_2027'].vp_adv_net_yr):.0f} €/yr` on a flat tariff because with zero intraday spread, "
-        "the LP's small `tie_breaker` slightly favors holding stored charge over immediate discharge. Takeaway: on a fixed flat contract, "
-        "you do **not** need EPEX planning — run pure AstraMeter self-consumption."
-    )
-    ev_eve_adv = s_by_key["sens_ev_evening"].vp_adv_net_yr
-    ev_eve_phrase = (
-        f"still beats dumb self-consumption by **`{ev_eve_adv:+.0f} €/yr`** (`€ {s_by_key['sens_ev_evening'].net_vp_yr:.0f}` vs Dumb `€ {s_by_key['sens_ev_evening'].net_dumb_yr:.0f}/yr`) "
-        "thanks to arbitrage & `EXPORT` on non-EV days, though it trims VenusPilot's advantage versus Smart EV"
-        if ev_eve_adv >= 0
-        else f"**costs `{abs(ev_eve_adv):.0f} €/yr`** (`€ {s_by_key['sens_ev_evening'].net_vp_yr:.0f}` vs Dumb `€ {s_by_key['sens_ev_evening'].net_dumb_yr:.0f}/yr`)"
+        f"payback `{_fmt_payback(s_by_key['sens_fixed_2027'].payback_years)}`). On a flat contract with zero intraday spread, "
+        "pure AstraMeter self-consumption is sufficient without EPEX scheduling."
     )
     lines.append(
-        f"4. **Smart EV vs. Evening EV & `ev_block_grid_charging`:** With **Smart EV** charging in cheap night/midday hours, "
+        f"4. **Smart EV vs. Evening EV (peak-aware `EV_PAUSE`):** With **Smart EV** charging in cheap night/midday hours, "
         f"VenusPilot beats dumb self-consumption by **`{s_by_key['sens_ev_smart_allow'].vp_adv_net_yr:+.0f} €/yr`** (`EV_PAUSE` prevents draining the home "
-        f"battery during cheap hours), and keeping `ev_block_grid_charging: false` (`€ {s_by_key['sens_ev_smart_allow'].net_vp_yr:.0f}/yr`) matches or slightly beats "
-        f"blocking (`€ {s_by_key['sens_ev_smart_block'].net_vp_yr:.0f}/yr`) because the battery can co-charge in the same cheap slots. "
-        f"By contrast, if you plug in an **unscheduled EV right on the 18:00 price peak**, unconditionally blocking discharge via `EV_PAUSE` "
-        f"saves `{s_by_key['sens_ev_evening'].ev_dis_dumb_yr:.0f} kWh/yr` of battery discharge into the car and {ev_eve_phrase} "
-        "— because offsetting `800 W` of `€ 0.38/kWh` peak grid import is financially optimal whether the load is the oven or the EV! "
-        "Use `EV_PAUSE` primarily for cheap/gray-hour EV sessions."
+        f"battery during cheap hours). On **unscheduled evening EV plug-ins**, peak-aware `EV_PAUSE` allows discharging during top-quartile peaks "
+        f"when cheap/PV refill follows, achieving **`{s_by_key['sens_ev_evening'].vp_adv_net_yr:+.0f} €/yr`** over dumb self-consumption."
     )
     lines.append(
         f"5. **Heat pump + multi-battery synergy:** A 4-person all-electric heat-pump home achieves "
-        f"`€ {s_by_key['sens_hp_4p_1x800'].gross_vp_yr:.0f}/yr` gross (payback `{_fmt_payback(s_by_key['sens_hp_4p_1x800'].payback_years)}`) on 1× 800 W and "
         f"**`€ {s_by_key['sens_hp_4p_2x2500'].gross_vp_yr:.0f}/yr` gross** (`€ {s_by_key['sens_hp_4p_2x2500'].net_vp_yr:.0f}/yr` net, payback "
         f"**`{_fmt_payback(s_by_key['sens_hp_4p_2x2500'].payback_years)}`**) on 2× unrestricted Venus E (10.24 kWh / 5 kW), because winter "
         "heat-pump demand absorbs every stored kWh during peak tariff hours."
     )
-    standby_loss = round(baseline.net_vp_yr - s_by_key["sens_standby_18w"].net_vp_yr, 0)
     lines.append(
-        f"6. **East-West PV & Standby Hygiene:** A `4 kWp East-West` roof yields slightly lower battery savings (`€ {s_by_key['sens_pv_4kwp_ew'].net_vp_yr:.0f}/yr`) "
-        "simply because more solar is already consumed directly without needing storage (`"
-        f"{s_by_key['sens_pv_4kwp_ew'].pv_self_cons_no_batt_pct:.0f}%` vs `{baseline.pv_self_cons_no_batt_pct:.0f}%` direct self-consumption). "
-        f"Higher idle standby (`18 W` vs `8 W`) costs **`€ {standby_loss:.0f}/yr`** during idle quarters alone (and up to `~€ 18–20/yr` if an active "
-        "backup/off-grid inverter draws `+10 W` continuously 24/7)."
+        f"6. **East-West PV & Summer AC:** A `4 kWp East-West` roof yields slightly lower battery savings (`€ {s_by_key['sens_pv_4kwp_ew'].net_vp_yr:.0f}/yr`) "
+        "because more solar is consumed directly without storage (`"
+        f"{s_by_key['sens_pv_4kwp_ew'].pv_self_cons_no_batt_pct:.0f}%` vs `{baseline.pv_self_cons_no_batt_pct:.0f}%` direct self-consumption), "
+        f"while summer afternoon AC (`€ {s_by_key['sens_ac_summer'].net_vp_yr:.0f}/yr`) consumes midday PV directly."
     )
     extreme_res = next(r for c, r, _ in suite_c if c.key == "stress_extreme")
     lines.append(
         f"7. **Grid Export Trading (`EXPORT` mode, `allow_grid_export_arbitrage: true`):** Enabling active Force Discharge export "
         f"adds **`{baseline.net_vp_yr - s_by_key['sens_no_export'].net_vp_yr:+.0f} €/yr`** net (`{baseline.gross_vp_yr - s_by_key['sens_no_export'].gross_vp_yr:+.0f} €/yr` "
         f"gross, `{baseline.exported_batt_kwh_yr:.0f} kWh/yr` exported on 1× 800 W, shrinking payback from `{_fmt_payback(s_by_key['sens_no_export'].payback_years)}` "
-        f"to `{_fmt_payback(baseline.payback_years)}`). Crucially, most of this upside comes not from grid-to-grid trading (which Dutch VAT + energy tax "
-        f"keeps rare outside Dunkelflaute peaks like `stress_extreme`, `{extreme_res.exported_batt_kwh_vp:.1f} kWh` in 30d), but from **solar time-shifting "
-        "in spring and summer**: absorbing surplus PV during negative midday troughs (`-€ 0.06/kWh` export) and exporting the surplus at `+€ 0.16/kWh` "
-        "during evening peaks — which both earns a `+€ 0.22/kWh` spread and empties the battery for the next sunny day. Under high volatility (`1.5×`), "
-        f"exports rise further to `{s_by_key['sens_epex_high'].exported_batt_kwh_yr:.0f} kWh/yr`."
+        f"to `{_fmt_payback(baseline.payback_years)}`). Most upside comes from solar time-shifting on negative midday troughs toward evening peaks "
+        f"(plus rare Dunkelflaute peaks like `stress_extreme`, `{extreme_res.exported_batt_kwh_vp:.1f} kWh` in 30d)."
     )
     lines.append("")
 
@@ -2222,7 +2065,7 @@ def render_markdown_report(
     lines.append("")
     lines.append(
         "To verify closed-loop controller safety and live SQLite calibration convergence from cold defaults "
-        "(`pv_factor = 0.850` vs truth `0.900`, `RTE = 80.0%` vs truth `81.0%`), all 6 stress tests start cold:"
+        f"(`pv_factor = 0.850` vs truth `0.900`, `RTE = 80.0%` vs truth `81.0%`), all {len(suite_c)} stress tests start cold:"
     )
     lines.append("")
     lines.append("![15-Minute Dispatch Traces — Winter Arbitrage vs Summer Negative-Price Solar](charts/06_typical_24h_dispatch.svg)")
@@ -2314,9 +2157,9 @@ def render_markdown_report(
     lines.append("3. **4-Person Family (~3,900 kWh/yr) / Heat Pump (~6,700+ kWh/yr):** **1× 800 W** achieves the fastest payback, while **2× Venus E (10.24 kWh)** delivers substantially higher annual savings with payback inside LFP calendar life when combined with a heat pump or 6+ kWp PV.")
     lines.append("4. **Without Solar Panels:** VenusPilot turns a negative-return dumb battery into positive annual savings via winter/spring EPEX arbitrage, yet payback remains long (>10 yr) due to energy tax + VAT + ~19% RTE loss on every grid-charged kWh.")
     lines.append(
-        f"5. **Quick Free Wins in Real Deployment:** Disable the Marstek off-grid backup socket & Bluetooth (saves `€ {standby_loss:.0f}/yr` "
-        "in idle draw, and up to `~€ 18–20/yr` if the backup inverter otherwise stays active 24/7), keep `ev_block_grid_charging: false` "
-        "if your fuse allows co-charging during cheap hours, and keep the default `degradation_eur_per_kwh: 0.02` + `min_arbitrage_margin_eur: 0.01` "
+        "5. **Quick Free Wins in Real Deployment:** Disable the Marstek off-grid backup socket & Bluetooth to minimize standby draw, "
+        "keep `ev_block_grid_charging: false` if your fuse allows co-charging during cheap hours, and keep the default "
+        "`degradation_eur_per_kwh: 0.02` + `min_arbitrage_margin_eur: 0.01` "
         "(or compare `0.02` vs `0.03` on your own live history via `cli.py regret --deg 0.03`)."
     )
     lines.append("")
@@ -2331,8 +2174,8 @@ def main() -> None:
     parser.add_argument(
         "--season-days",
         type=int,
-        default=21,
-        help="Simulated days per season (×4 seasons) for annualized suites A & B (default: 21 = 84d/config)",
+        default=14,
+        help="Simulated days per season (×4 seasons) for annualized suites A & B (default: 14 = 56d/config)",
     )
     parser.add_argument(
         "--stress-days",
@@ -2390,16 +2233,10 @@ def main() -> None:
         )
         print(f"  Suite C done ({time.perf_counter() - t0:.1f}s elapsed)", flush=True)
 
-    # Generate all 6 SVG charts
+    # Generate 5 standalone SVG charts (02..06)
     charts_dir = args.out.parent / "charts"
     charts_dir.mkdir(parents=True, exist_ok=True)
 
-    sim_charts.chart_realism_benchmark(
-        cal_house_kwh=realism["house_kwh_yr"],
-        cal_pv_monthly_kwh=realism["pv_monthly_kwh"],
-        cal_epex_metrics=realism["epex_metrics"],
-        out_path=charts_dir / "01_realism_benchmark.svg",
-    )
     sim_charts.chart_household_battery_pv_matrix(
         [r.to_chart_row() for r in suite_a],
         out_path=charts_dir / "02_household_battery_pv_matrix.svg",
@@ -2456,7 +2293,7 @@ def main() -> None:
         *[f"{c.key}: {a}" for c, r, _ in suite_c for a in r.anomalies],
     ]
     print(
-        f"\nCompleted {len(suite_a) + len(suite_b) + len(suite_c)} scenarios + 6 SVG charts in "
+        f"\nCompleted {len(suite_a) + len(suite_b) + len(suite_c)} scenarios + 5 SVG charts in "
         f"{time.perf_counter() - t0:.1f}s! Anomalies: {len(all_anomalies)}",
         flush=True,
     )

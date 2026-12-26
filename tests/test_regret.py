@@ -7,10 +7,10 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from venuspilot.config import Settings
-from venuspilot.models import BatteryMode
-from venuspilot.regret import render_regret_report, run_regret_analysis
-from venuspilot.storage import Storage
+from venuspilot.core.config import Settings
+from venuspilot.core.models import BatteryMode
+from venuspilot.core.regret import render_regret_report, run_regret_analysis
+from venuspilot.core.storage import Storage
 
 
 def _seed_day_telemetry(

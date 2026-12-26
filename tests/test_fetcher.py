@@ -8,16 +8,19 @@ import httpx
 import pytest
 import respx
 
-from venuspilot.config import LocationConfig, PvPlaneConfig, TariffConfig
-from venuspilot.fetcher import (
+from venuspilot.adapters.prices.energyzero_nl.provider import (
     ENERGYZERO_LEGACY_URL,
     ENERGYZERO_PUBLIC_URL,
-    OPEN_METEO_URL,
     fetch_epex_prices,
-    fetch_pv_forecast,
     parse_energyzero_public_response,
     validate_daily_quarter_counts,
 )
+from venuspilot.adapters.prices.tariffs import is_daylight_utc
+from venuspilot.adapters.solar.open_meteo.provider import (
+    OPEN_METEO_URL,
+    fetch_pv_forecast,
+)
+from venuspilot.core.config import LocationConfig, PvPlaneConfig, TariffConfig
 
 
 def test_zonneplan_2027_tariff_exact_formula() -> None:
@@ -25,10 +28,30 @@ def test_zonneplan_2027_tariff_exact_formula() -> None:
     # Buy = 1.21 * epex_bare + 0.1265 (0.0200 + 0.1065 already incl. VAT)
     assert tariff.buy_price(0.10) == pytest.approx(0.2475, abs=1e-9)
     assert tariff.buy_price(0.00) == pytest.approx(0.1265, abs=1e-9)
-    # Sell = epex_bare + 0.0200 (no VAT, no EB, NO max(0, ...) clamp!)
-    assert tariff.sell_price(0.10) == pytest.approx(0.1200, abs=1e-9)
-    assert tariff.sell_price(-0.15) == pytest.approx(-0.1300, abs=1e-9)
     assert tariff.buy_price(-0.15) == pytest.approx(1.21 * (-0.15) + 0.1265, abs=1e-9)
+    # Free-charging threshold: spot < -0.10455 -> buy_price < 0
+    assert tariff.buy_price(-0.105) < 0.0
+    assert tariff.buy_price(-0.104) > 0.0
+
+    # Sell (Zonnebonus 2027):
+    # 1. Daylight & spot + 0.02 > 0 -> (spot + 0.02) * 1.10
+    noon_utc = datetime(2027, 6, 21, 11, 0, tzinfo=timezone.utc)  # 13:00 CEST (daylight)
+    assert is_daylight_utc(noon_utc, latitude=52.10, longitude=5.10) is True
+    assert tariff.sell_price(0.052, slot_start_utc=noon_utc) == pytest.approx((0.052 + 0.02) * 1.10, abs=1e-9)
+    assert tariff.sell_price(0.00, slot_start_utc=noon_utc) == pytest.approx(0.0220, abs=1e-9)
+    assert tariff.sell_price(0.10, slot_start_utc=noon_utc) == pytest.approx(0.1320, abs=1e-9)
+
+    # 2. Outside daylight (night) -> bare spot (NO +0.02, NO * 1.10)
+    night_utc = datetime(2027, 1, 15, 22, 0, tzinfo=timezone.utc)  # 23:00 CET (night)
+    assert is_daylight_utc(night_utc, latitude=52.10, longitude=5.10) is False
+    assert tariff.sell_price(0.20, slot_start_utc=night_utc) == pytest.approx(0.2000, abs=1e-9)
+    assert tariff.sell_price(0.00, slot_start_utc=night_utc) == pytest.approx(0.0000, abs=1e-9)
+
+    # 3. Negative base (spot + 0.02 <= 0) -> bare spot (unclamped, NO +0.02, NO * 1.10)
+    assert tariff.sell_price(-0.02, slot_start_utc=noon_utc) == pytest.approx(-0.02, abs=1e-9)
+    assert tariff.sell_price(-0.05, slot_start_utc=noon_utc) == pytest.approx(-0.05, abs=1e-9)
+    assert tariff.sell_price(-0.15, slot_start_utc=noon_utc) == pytest.approx(-0.15, abs=1e-9)
+    assert tariff.sell_price(-0.15) == pytest.approx(-0.15, abs=1e-9)
 
 
 def _build_quarter_payload(start_utc: datetime, num_quarters: int) -> dict:
@@ -56,7 +79,10 @@ def test_parse_energyzero_public_96_quarters_per_day() -> None:
     assert len(slots) == 96
     assert (slots[1].start_utc - slots[0].start_utc) == timedelta(minutes=15)
     assert slots[0].buy_eur_kwh == pytest.approx(1.21 * 0.10 + 0.1265, abs=1e-9)
-    assert slots[0].sell_eur_kwh == pytest.approx(0.12, abs=1e-9)
+    # Slot 0 is 00:00 CET (night): Zonnebonus inactive -> bare spot (0.10)
+    assert slots[0].sell_eur_kwh == pytest.approx(0.10, abs=1e-9)
+    # Slot 48 is 12:00 CET (daylight): Zonnebonus active -> (spot + 0.02) * 1.10
+    assert slots[48].sell_eur_kwh == pytest.approx((slots[48].spot_eur_kwh + 0.02) * 1.10, abs=1e-9)
 
 
 @pytest.mark.asyncio
@@ -195,7 +221,7 @@ def test_config_validation_and_env_overrides(tmp_path, monkeypatch) -> None:
     """BatteryConfig.round_power_w, CalibrationConfig bounds, FileNotFoundError, env revalidation, and P1_DONGLE_WS_URL."""
     from pydantic import ValidationError
 
-    from venuspilot.config import (
+    from venuspilot.core.config import (
         BatteryConfig,
         CalibrationConfig,
         load_settings,

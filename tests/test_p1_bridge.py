@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi.testclient import TestClient
 
-from venuspilot.config import P1BridgeConfig
+from venuspilot.core.config import P1BridgeConfig
 from venuspilot.p1_bridge import (
     DsmrStreamBuffer,
     compute_dsmr_crc16,
