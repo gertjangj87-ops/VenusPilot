@@ -565,8 +565,11 @@
           ? `Includes live PV (${fmtAbsW(pvLiveW)})`
           : "Net load excl. direct solar self-consumption";
 
-        document.getElementById("val-mode").textContent = d.active_mode || "—";
+        document.getElementById("val-mode").textContent = (d.active_mode === "HOLD" && d.block_pv_charge)
+          ? "HOLD (PV pass)"
+          : (d.active_mode || "—");
         const modeNotes = [];
+        if (d.active_mode === "HOLD" && d.block_pv_charge) modeNotes.push("Exporting solar (RAM standby)");
         if (d.dry_run) modeNotes.push(battSim ? "Shadow Mode (virtual battery active)" : "Shadow Mode (zero writes)");
         if (d.ev_charging) modeNotes.push(`EV active (${Math.round(d.ev_power_w || 0)} W)`);
         if (d.override_active && d.override) modeNotes.push(`Override: ${d.override.mode}`);

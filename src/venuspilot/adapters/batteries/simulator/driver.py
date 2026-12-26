@@ -207,7 +207,9 @@ class SimulatedBatteryDriver:
                 return max(0, int(round(eff_w))), 0, False
             return 0, 0, False
 
-        # HOLD or EV_PAUSE: block discharging, still absorb PV export surplus
+        # HOLD or EV_PAUSE: block discharging; absorb PV export surplus UNLESS `block_pv_charge=True`
+        if cmd is not None and cmd.mode == BatteryMode.HOLD and cmd.block_pv_charge:
+            return 0, 0, False
         if self._grid_w is not None and self._grid_w < 0.0 and self._soc_pct < cfg.max_soc_pct - 0.01:
             chg_w = min(-self._grid_w, float(cfg.max_charge_w))
             eff_w = self._apply_cv_taper(chg_w, cfg.max_soc_pct)
