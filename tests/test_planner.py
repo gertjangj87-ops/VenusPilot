@@ -95,7 +95,7 @@ def test_planner_handles_extreme_negative_prices_bounded() -> None:
         current_soc_pct=20.0,
         calibration=cal,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
     )
     assert len(plan.slots) == 24
     # Must absorb negative-priced energy and discharge at the +0.20 peak
@@ -141,7 +141,7 @@ def test_planner_ev_pause_blocks_discharge_but_allows_charge() -> None:
         current_soc_pct=80.0,
         calibration=cal,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
         ev_charging=True,
     )
     assert plan_ev.slots[0].mode == BatteryMode.EV_PAUSE
@@ -184,7 +184,7 @@ def test_planner_hard_balance_sets_target_soc_100() -> None:
         current_soc_pct=50.0,
         calibration=cal,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
         balancing_hard=True,
     )
     assert plan.balancing_active is True
@@ -270,7 +270,7 @@ def test_hard_balance_pauses_in_hold_during_peak_and_resumes_charge() -> None:
         current_soc_pct=60.0,
         calibration=cal,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
         balancing_hard=True,
     )
     assert plan1.balancing_active is True
@@ -291,7 +291,7 @@ def test_hard_balance_pauses_in_hold_during_peak_and_resumes_charge() -> None:
         current_soc_pct=50.0,
         calibration=cal,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
         balancing_hard=True,
     )
     assert all(s.mode == BatteryMode.CHARGE for s in plan2.slots[:6])
@@ -328,7 +328,7 @@ def test_negative_epex_without_sell_clamp_incentivizes_pv_absorption() -> None:
         current_soc_pct=12.0,
         calibration=cal,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
     )
     # Absorbs PV surplus to avoid paying -€0.08/kWh export fee, and discharges later
     assert sum(s.charge_pv_kwh for s in plan.slots[:8]) > 1.0
@@ -366,7 +366,7 @@ def test_summer_1800_pv_masking_unmasks_to_discharge() -> None:
         current_soc_pct=98.0,
         calibration=cal,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
     )
     # Even though pv_pred (600 W) >= base_load (340 W) gives net_load=0 in LP,
     # 18:00 buy=0.394 >= min_discharge_price (and SoC=98% >= 95%) -> MUST be DISCHARGE!
@@ -391,7 +391,7 @@ def test_summer_1800_pv_masking_unmasks_to_discharge() -> None:
         current_soc_pct=60.0,
         calibration=cal,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
     )
     assert plan_midday.slots[0].mode == BatteryMode.HOLD
 
@@ -408,7 +408,7 @@ def test_soft_balance_short_horizon_never_infeasible() -> None:
         current_soc_pct=12.0,
         calibration=cal,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
         balancing_soft=True,
     )
     assert plan.balancing_active is True
@@ -423,7 +423,7 @@ def test_soft_balance_short_horizon_never_infeasible() -> None:
         current_soc_pct=99.5,
         calibration=cal,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
         balancing_soft=True,
     )
     assert plan_taper.slots[0].mode == BatteryMode.CHARGE
@@ -452,7 +452,7 @@ def test_extreme_negative_buy_price_forbids_simultaneous_discharge() -> None:
         current_soc_pct=50.0,
         calibration=cal,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
     )
     # Simultaneous discharge MUST be zero on all extreme-negative slots!
     assert all(s.discharge_kwh == pytest.approx(0.0, abs=1e-9) for s in plan.slots[:8])
@@ -490,7 +490,7 @@ def test_pv_unmasking_when_net_load_below_threshold_and_pv_positive() -> None:
         current_soc_pct=80.0,
         calibration=cal,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
     )
     assert plan.slots[0].mode == BatteryMode.DISCHARGE
     assert all(s.mode == BatteryMode.DISCHARGE for s in plan.slots[:8])
@@ -514,7 +514,7 @@ def test_full_day_v_end_has_zero_intraday_drift_and_no_end_of_horizon_phantom_ch
         current_soc_pct=40.0,
         calibration=cal,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
         tariff_cfg=tariff,
         tomorrow_available=False,
     ).terminal_value_eur_kwh
@@ -525,7 +525,7 @@ def test_full_day_v_end_has_zero_intraday_drift_and_no_end_of_horizon_phantom_ch
         current_soc_pct=40.0,
         calibration=cal,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
         tariff_cfg=tariff,
         tomorrow_available=False,
     ).terminal_value_eur_kwh
@@ -536,7 +536,7 @@ def test_full_day_v_end_has_zero_intraday_drift_and_no_end_of_horizon_phantom_ch
         current_soc_pct=40.0,
         calibration=cal,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
         tariff_cfg=tariff,
         tomorrow_available=False,
     ).terminal_value_eur_kwh
@@ -566,7 +566,7 @@ def test_full_day_v_end_has_zero_intraday_drift_and_no_end_of_horizon_phantom_ch
         current_soc_pct=12.0,
         calibration=cal,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
         tariff_cfg=tariff,
         tomorrow_available=True,
     )
@@ -581,7 +581,7 @@ def test_full_day_v_end_has_zero_intraday_drift_and_no_end_of_horizon_phantom_ch
         current_soc_pct=12.0,
         calibration=cal,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
         tariff_cfg=tariff,
     )
     assert plan_storm.terminal_value_eur_kwh >= 0.0
@@ -594,7 +594,7 @@ def test_full_day_v_end_has_zero_intraday_drift_and_no_end_of_horizon_phantom_ch
         current_soc_pct=12.0,
         calibration=cal,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
         tariff_cfg=tariff,
     )
     assert plan_storm_mixed.terminal_value_eur_kwh > 0.15
@@ -618,7 +618,7 @@ def test_short_evening_horizon_uses_full_day_peak_reference() -> None:
         current_soc_pct=50.0,
         calibration=cal,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
         balancing_hard=True,
         tomorrow_available=False,
     )
@@ -758,7 +758,7 @@ def test_pv_unmasked_reason_distinguishes_surplus_charging_from_deficit() -> Non
         current_soc_pct=96.0,
         calibration=cal,
         battery_cfg=batt,
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
     )
     # Slot 0: PV 800 W > 340 W (surplus charging)
     assert plan.slots[0].mode == BatteryMode.DISCHARGE
@@ -998,7 +998,7 @@ def test_epex_gaps_forward_fill_small_truncate_large_and_drop_non_finite() -> No
         current_soc_pct=50.0,
         calibration=cal,
         battery_cfg=BatteryConfig(),
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
         now_utc=t0,
     )
     assert len(plan_small.slots) == 4
@@ -1015,7 +1015,7 @@ def test_epex_gaps_forward_fill_small_truncate_large_and_drop_non_finite() -> No
         current_soc_pct=50.0,
         calibration=cal,
         battery_cfg=BatteryConfig(),
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
         now_utc=t0,
     )
     assert len(plan_large.slots) == 2
@@ -1028,7 +1028,7 @@ def test_epex_gaps_forward_fill_small_truncate_large_and_drop_non_finite() -> No
         current_soc_pct=50.0,
         calibration=cal,
         battery_cfg=BatteryConfig(),
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
         now_utc=t0,
     )
     assert len(plan_nan.slots) == 2
@@ -1107,7 +1107,7 @@ def test_planner_1c_export_fail_closed_soft_balance_negative_pv_skewed_ts_and_in
         current_soc_pct=96.0,
         calibration=cal,
         battery_cfg=BatteryConfig(),
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
         day_reference_slots=hb_slots,
         balancing_hard=True,
         now_utc=day_start,
@@ -1122,7 +1122,7 @@ def test_planner_1c_export_fail_closed_soft_balance_negative_pv_skewed_ts_and_in
         current_soc_pct=50.0,
         calibration=cal,
         battery_cfg=BatteryConfig(max_charge_w=0),
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
         day_reference_slots=hb_slots,
         balancing_hard=True,
         now_utc=day_start,
@@ -1137,7 +1137,7 @@ def test_planner_1c_export_fail_closed_soft_balance_negative_pv_skewed_ts_and_in
             current_soc_pct=float("nan"),
             calibration=cal,
             battery_cfg=BatteryConfig(),
-            planner_cfg=PlannerConfig(),
+            planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
             now_utc=day_start,
         )
     with pytest.raises(ValueError, match="measured_rte"):
@@ -1147,7 +1147,7 @@ def test_planner_1c_export_fail_closed_soft_balance_negative_pv_skewed_ts_and_in
             current_soc_pct=50.0,
             calibration=CalibrationSnapshot(base_load_w=400.0, pv_factor=0.85, measured_rte=0.0),
             battery_cfg=BatteryConfig(),
-            planner_cfg=PlannerConfig(),
+            planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
             now_utc=day_start,
         )
     plan_nan_pv = build_plan(
@@ -1156,7 +1156,7 @@ def test_planner_1c_export_fail_closed_soft_balance_negative_pv_skewed_ts_and_in
         current_soc_pct=50.0,
         calibration=cal,
         battery_cfg=BatteryConfig(),
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
         now_utc=day_start,
     )
     assert plan_nan_pv.slots[0].pv_pred_w == 0.0
@@ -1187,7 +1187,7 @@ def test_soft_balance_does_not_set_42011_to_100pct_on_separate_night_arbitrage_b
         current_soc_pct=15.0,
         calibration=cal,
         battery_cfg=BatteryConfig(),
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
         day_reference_slots=slots,
         balancing_soft=True,
         now_utc=t0,
@@ -1260,7 +1260,7 @@ def test_commit2_soft_balance_1q_topup_hard_balance_lp_fallback_and_ev_block_rea
         current_soc_pct=85.0,
         calibration=cal,
         battery_cfg=BatteryConfig(),
-        planner_cfg=PlannerConfig(),
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=False),
         day_reference_slots=hb_slots,
         balancing_hard=True,
         now_utc=t0,

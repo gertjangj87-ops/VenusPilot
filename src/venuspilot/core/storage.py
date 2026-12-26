@@ -36,7 +36,8 @@ CREATE TABLE IF NOT EXISTS telemetry_15m (
     reason            TEXT,
     planned_charge_w       INTEGER,
     planned_discharge_w    INTEGER,
-    planned_target_soc_pct REAL
+    planned_target_soc_pct REAL,
+    home_state             TEXT NOT NULL DEFAULT 'home'
 );
 
 CREATE TABLE IF NOT EXISTS calibration_state (
@@ -132,6 +133,7 @@ class Storage:
             ("planned_charge_w", "INTEGER"),
             ("planned_discharge_w", "INTEGER"),
             ("planned_target_soc_pct", "REAL"),
+            ("home_state", "TEXT NOT NULL DEFAULT 'home'"),
         )
         for col, col_type in migrations:
             if col not in existing:
@@ -180,10 +182,12 @@ class Storage:
         planned_charge_w: int | None = None,
         planned_discharge_w: int | None = None,
         planned_target_soc_pct: float | None = None,
+        home_state: str | None = None,
     ) -> None:
         """Insert or merge a 15-minute live telemetry row (preserving non-null existing values when omitted)."""
         key = _iso(slot_start)
         ev_int = None if ev_charging is None else (1 if ev_charging else 0)
+        norm_home_state = home_state if home_state in ("home", "away") else None
         with self._lock, self._conn:
             self._conn.execute(
                 """
@@ -192,8 +196,8 @@ class Storage:
                     batt_ac_avg_w, soc_start_pct, soc_end_pct,
                     chg_kwh_counter, dis_kwh_counter, ev_charging,
                     price_buy_eur, price_sell_eur, planned_mode, actual_mode, reason,
-                    planned_charge_w, planned_discharge_w, planned_target_soc_pct
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), ?, ?, ?, ?, ?, ?, ?, ?)
+                    planned_charge_w, planned_discharge_w, planned_target_soc_pct, home_state
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'home'))
                 ON CONFLICT(slot_start) DO UPDATE SET
                     grid_avg_w             = COALESCE(excluded.grid_avg_w, telemetry_15m.grid_avg_w),
                     pv_actual_w            = COALESCE(excluded.pv_actual_w, telemetry_15m.pv_actual_w),
@@ -211,7 +215,12 @@ class Storage:
                     reason                 = COALESCE(excluded.reason, telemetry_15m.reason),
                     planned_charge_w       = COALESCE(excluded.planned_charge_w, telemetry_15m.planned_charge_w),
                     planned_discharge_w    = COALESCE(excluded.planned_discharge_w, telemetry_15m.planned_discharge_w),
-                    planned_target_soc_pct = COALESCE(excluded.planned_target_soc_pct, telemetry_15m.planned_target_soc_pct)
+                    planned_target_soc_pct = COALESCE(excluded.planned_target_soc_pct, telemetry_15m.planned_target_soc_pct),
+                    home_state             = CASE
+                        WHEN ? IS NULL THEN telemetry_15m.home_state
+                        WHEN telemetry_15m.home_state = 'away' OR ? = 'away' THEN 'away'
+                        ELSE 'home'
+                    END
                 """,
                 (
                     key,
@@ -232,8 +241,11 @@ class Storage:
                     planned_charge_w,
                     planned_discharge_w,
                     planned_target_soc_pct,
+                    norm_home_state,
                     ev_int,
                     ev_int or 0,
+                    norm_home_state,
+                    norm_home_state,
                 ),
             )
 

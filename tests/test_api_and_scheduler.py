@@ -1526,3 +1526,103 @@ async def test_solar_spill_today_and_curtail_pv_recommended_signals(tmp_path) ->
         assert client.get("/api/live").json()["curtail_pv_recommended"] is False
     finally:
         await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_ev_lookahead_and_post_api_state_away_ttl_and_calibration_exclusion(tmp_path) -> None:
+    """2a + 2b: EV lookahead blocks discharge for 2h (8q); POST /api/state persists away/TTL, uses night load, excludes away from calibration."""
+    from venuspilot.core.calibration import calibrate_load_profile_w
+    from venuspilot.core.config import CalibrationConfig
+    from venuspilot.core.planner import build_plan
+
+    settings = Settings()
+    settings.storage.db_path = str(tmp_path / "state.db")
+    settings.modbus.dry_run = True
+    settings.api.webhook_secret = "state-sec"
+
+    engine = VenusPilotEngine(settings)
+    app = create_app(engine, manage_lifecycle=False)
+    client = TestClient(app)
+
+    try:
+        # 1. Auth guard on POST /api/state
+        assert client.post("/api/state", json={"state": "away"}).status_code == 401
+
+        # 2. Set away with 24h TTL -> persisted in SQLite & exposed in /api/status + /api/live
+        r_away = client.post(
+            "/api/state",
+            headers={"X-API-Key": "state-sec"},
+            json={"state": "away", "ttl_hours": 24.0},
+        )
+        assert r_away.status_code == 200
+        assert r_away.json()["home_state"] == "away"
+        assert r_away.json()["home_state_until_utc"] is not None
+        assert engine.storage.get_state_text("home_state") == "away"
+        assert client.get("/api/status").json()["home_state"] == "away"
+        assert client.get("/api/live").json()["home_state"] == "away"
+
+        # 3. Planner in `away` mode uses `night` load (400 W) even during evening_peak (18:00 CET = 17:00 UTC)
+        t_eve = datetime(2027, 1, 15, 17, 0, tzinfo=timezone.utc)
+        cal = engine.storage.load_calibration(settings.calibration)
+        slots = [
+            PriceSlot(
+                start_utc=t_eve + timedelta(minutes=15 * i),
+                end_utc=t_eve + timedelta(minutes=15 * (i + 1)),
+                spot_eur_kwh=0.15,
+                buy_eur_kwh=settings.prices.tariff.buy_price(0.15),
+                sell_eur_kwh=settings.prices.tariff.sell_price(0.15),
+            )
+            for i in range(16)
+        ]
+        plan_away = build_plan(
+            price_slots=slots,
+            pv_forecast={},
+            current_soc_pct=60.0,
+            calibration=cal,
+            battery_cfg=settings.battery,
+            planner_cfg=settings.planner,
+            home_state="away",
+            now_utc=t_eve,
+        )
+        assert plan_away.slots[0].base_load_w == pytest.approx(400.0, abs=0.1)
+
+        # 4. EV lookahead (8q = 2h): blocks DISCHARGE for slots 0..7 when ev_charging=True (without blocking CHARGE)
+        plan_ev = build_plan(
+            price_slots=slots,
+            pv_forecast={},
+            current_soc_pct=80.0,
+            calibration=cal,
+            battery_cfg=settings.battery,
+            planner_cfg=settings.planner.model_copy(
+                update={"ev_lookahead_quarters": 8, "ev_allow_peak_discharge": False}
+            ),
+            ev_charging=True,
+            now_utc=t_eve,
+        )
+        assert all(plan_ev.slots[q].mode == BatteryMode.EV_PAUSE for q in range(8))
+
+        # 5. TTL auto-expiry restores `home`
+        expired_now = datetime.now(timezone.utc) + timedelta(hours=25)
+        expired = await engine._check_home_state_expiry(now_utc=expired_now)
+        assert expired is True
+        assert engine.home_state == "home"
+        assert engine.storage.get_state_text("home_state") == "home"
+
+        # 6. `away` quarters in telemetry_15m are excluded from load_profile_w calibration
+        cal_cfg = CalibrationConfig(load_profile_min_days=1, load_profile_min_day_coverage=0.5)
+        day_start = datetime(2027, 1, 10, 23, 0, tzinfo=timezone.utc)  # 2027-01-11 00:00 CET
+        for q in range(28):  # night 00:00-07:00 CET
+            engine.storage.upsert_telemetry_15m(
+                day_start + timedelta(minutes=15 * q),
+                grid_avg_w=220.0,  # super low vacation load
+                pv_actual_w=0.0,
+                batt_ac_avg_w=0.0,
+                home_state="away",
+            )
+        profile = calibrate_load_profile_w(
+            engine.storage, cal_cfg, now_utc=datetime(2027, 1, 12, 2, 15, tzinfo=timezone.utc)
+        )
+        # Because all rows were `away`, night block stays at default 400 W (not dragged down to 220 W!)
+        assert profile["night"] == pytest.approx(400.0, abs=0.1)
+    finally:
+        await engine.stop()

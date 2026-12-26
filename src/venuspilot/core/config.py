@@ -195,6 +195,7 @@ class PlannerConfig(BaseModel):
     pv_passthrough_min_surplus_ratio: float = Field(default=1.5, ge=1.0, le=5.0)
     ev_release_debounce_s: int = Field(default=45, ge=0, le=300)
     ev_max_pause_hours: float = Field(default=12.0, gt=0.0, le=48.0)
+    ev_lookahead_quarters: int = Field(default=8, ge=0, le=24)
     ev_block_grid_charging: bool = False
     ev_allow_peak_discharge: bool = True
     ev_peak_discharge_min_spread_eur: float = Field(default=0.04, ge=0.0, le=0.50)

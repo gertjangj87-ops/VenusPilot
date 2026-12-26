@@ -90,6 +90,28 @@ class EvWebhookPayload(BaseModel):
     )
 
 
+class HomeStatePayload(BaseModel):
+    state: Literal["home", "away"] = Field(
+        ...,
+        description="Occupancy state: `home` (normal 5-block load profile) or `away` (uses `night` standby load for all hours).",
+        examples=["away"],
+    )
+    ttl_hours: float | None = Field(
+        default=None,
+        gt=0.0,
+        le=720.0,
+        description="Optional auto-expiry duration in hours for `away` (prevents getting stuck if a `home` webhook is missed).",
+        examples=[48.0],
+    )
+
+
+class HomeStateResponse(BaseModel):
+    home_state: str = Field(..., description="Active occupancy state (`home` or `away`).")
+    home_state_until_utc: str | None = Field(
+        default=None, description="ISO-8601 UTC timestamp when `away` auto-expires, or null if indefinite."
+    )
+
+
 class EvWebhookResponse(BaseModel):
     ev_charging: bool = Field(..., description="Whether EV_PAUSE is currently active.")
     debounce_pending: bool = Field(..., description="True while the 45-second EV stop release debounce is counting down.")
@@ -302,6 +324,8 @@ class LiveResponse(BaseModel):
     curtail_pv_recommended: bool = Field(default=False, description="True when export price is negative and battery is full or grid export exceeds 100 W.")
     ev_charging: bool = Field(..., description="True while EV_PAUSE is active.")
     ev_power_w: float = Field(..., description="Last reported EV charging power (W).")
+    home_state: str = Field(default="home", description="Active occupancy state (`home` or `away`).")
+    home_state_until_utc: str | None = Field(default=None, description="ISO-8601 UTC expiry of `away` state, or null.")
     override_active: bool = Field(..., description="True while a non-expired manual override is active.")
     override: OverrideSummary | None = Field(..., description="Active manual override details, or null.")
     circuit_breaker_open: bool = Field(..., description="True when battery drift circuit breaker is OPEN.")
@@ -342,6 +366,8 @@ class StatusResponse(BaseModel):
     block_pv_charge: bool = Field(default=False, description="True when HOLD is blocking PV absorption (RAM Standby) to export solar at a better price.")
     ev_charging: bool = Field(..., description="True while EV charging / EV_PAUSE is active.")
     ev_power_w: float = Field(..., description="Last reported EV charging power (W).")
+    home_state: str = Field(default="home", description="Active occupancy state (`home` or `away`).")
+    home_state_until_utc: str | None = Field(default=None, description="ISO-8601 UTC expiry of `away` state, or null.")
     override_active: bool = Field(..., description="True while a non-expired manual override is active.")
     override: OverrideSummary | None = Field(..., description="Active manual override details, or null.")
     circuit_breaker_open: bool = Field(..., description="True when Modbus drift circuit breaker is OPEN.")
@@ -693,6 +719,29 @@ def create_app(
         return await engine.handle_ev_event(
             charging=payload.charging,
             power_w=payload.power_w,
+        )
+
+    @app.post(
+        "/api/state",
+        tags=["Control"],
+        summary="Set home/away occupancy state (vacation mode)",
+        description=(
+            "Sets the occupancy state to `home` or `away`. While `away`, the planner uses the `night` "
+            "standby load across all hours and excludes `away` quarters from normal load-profile calibration. "
+            "Pass optional `ttl_hours` so `away` automatically expires back to `home` if a return webhook is missed."
+        ),
+        response_model=HomeStateResponse,
+        dependencies=[Depends(verify_secret)],
+        responses={
+            401: {"description": "Missing or invalid X-API-Key header", "model": ErrorDetailResponse},
+            422: {"description": "Invalid state or ttl_hours", "model": ErrorDetailResponse},
+            503: {"description": "WEBHOOK_SECRET is empty in live mode (fail-closed)", "model": ErrorDetailResponse},
+        },
+    )
+    async def api_state(payload: HomeStatePayload) -> dict[str, Any]:
+        return await engine.handle_home_state(
+            state=payload.state,
+            ttl_hours=payload.ttl_hours,
         )
 
     @app.post(

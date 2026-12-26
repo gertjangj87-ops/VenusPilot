@@ -529,6 +529,7 @@ def build_plan(
     cached_full_day_prices: list[float] | None = None,
     prev_mode: BatteryMode | None = None,
     ev_charging: bool = False,
+    home_state: str = "home",
     balancing_soft: bool = False,
     balancing_hard: bool = False,
     tomorrow_available: bool = True,
@@ -587,9 +588,11 @@ def build_plan(
     net_loads_kwh: list[float] = []
     pv_surpluses_kwh: list[float] = []
 
+    away_mode = home_state == "away"
+    night_blk = cal_cfg.night_block
     for s in slots:
         if use_profile:
-            blk = cal_cfg.block_for_hour(s.start_utc.astimezone(tz).hour)
+            blk = night_blk if away_mode else cal_cfg.block_for_hour(s.start_utc.astimezone(tz).hour)
             q_entry = quantiles_map.get(blk.name)
             if (
                 isinstance(q_entry, dict)
@@ -661,10 +664,19 @@ def build_plan(
             ):
                 ev_peak_discharge_allowed = True
 
-    ev_blocked_chg: set[int] = {0} if (ev_charging and planner_cfg.ev_block_grid_charging) else set()
-    ev_blocked_dis: set[int] = {0} if (ev_charging and not ev_peak_discharge_allowed) else set()
+    ev_horizon_len = (
+        0
+        if not ev_charging
+        else (1 if planner_cfg.ev_lookahead_quarters == 0 else min(n, planner_cfg.ev_lookahead_quarters))
+    )
+    ev_blocked_chg: set[int] = (
+        set(range(ev_horizon_len)) if (ev_charging and planner_cfg.ev_block_grid_charging) else set()
+    )
+    ev_blocked_dis: set[int] = {
+        t for t in range(ev_horizon_len) if not (t == 0 and ev_peak_discharge_allowed)
+    }
     base_blocked_chg: set[int] = ev_blocked_chg | gap_filled_indices
-    blocked_exp: set[int] | None = gap_filled_indices or None
+    blocked_exp: set[int] | None = (gap_filled_indices | set(range(ev_horizon_len))) or None
     allow_export = bool(planner_cfg.allow_grid_export_arbitrage)
 
     # Solve unconstrained base LP first
@@ -885,19 +897,20 @@ def build_plan(
             mode = BatteryMode.HOLD
             chg_w = 0
 
-        # EV_PAUSE overrides current non-CHARGE slot (including EXPORT, and DISCHARGE unless peak-discharge
-        # is explicitly profitable & enabled, plus CHARGE when `ev_block_grid_charging=True`).
-        if ev_charging and t == 0:
+        # EV_PAUSE overrides current & lookahead non-CHARGE slots (including EXPORT, and DISCHARGE unless
+        # slot-0 peak-discharge is explicitly profitable & enabled, plus CHARGE when `ev_block_grid_charging=True`).
+        if ev_charging and t < ev_horizon_len:
             if mode == BatteryMode.CHARGE and planner_cfg.ev_block_grid_charging:
-                ev_blocked_charge_t0 = True
+                if t == 0:
+                    ev_blocked_charge_t0 = True
                 mode = BatteryMode.EV_PAUSE
                 chg_w = 0
                 dis_w = 0
-            elif mode == BatteryMode.DISCHARGE and not ev_peak_discharge_allowed:
+            elif mode == BatteryMode.DISCHARGE and t in ev_blocked_dis:
                 mode = BatteryMode.EV_PAUSE
                 chg_w = 0
                 dis_w = 0
-            elif mode in {BatteryMode.EXPORT, BatteryMode.HOLD}:
+            elif mode == BatteryMode.EXPORT or (mode == BatteryMode.HOLD and t in ev_blocked_dis):
                 mode = BatteryMode.EV_PAUSE
                 chg_w = 0
                 dis_w = 0
@@ -1079,7 +1092,7 @@ def build_plan(
             continue
         if balancing_hard and t <= hard_balance_end_idx:
             continue
-        if ev_charging and t == 0:
+        if t in ev_blocked_dis:
             continue
 
         soc_start_t = current_soc_pct if t == 0 else expected_socs[t - 1]

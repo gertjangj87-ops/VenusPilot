@@ -171,6 +171,8 @@ def calibrate_load_profile_w(
     for row in rows:
         if row.get("ev_charging"):
             continue
+        if (row.get("home_state") or "home") == "away":
+            continue
         grid_w = _finite_float(row.get("grid_avg_w"))
         if grid_w is None:
             continue
