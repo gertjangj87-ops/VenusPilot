@@ -55,7 +55,7 @@ jobs:
       - name: Validate config/config.yaml.example against Settings schema
         run: |
           python -c '
-          from venuspilot.config import load_settings
+          from venuspilot.core.config import load_settings
           s = load_settings("config/config.yaml.example")
           assert len(s.calibration.load_profile_blocks) == 5
           print("Config example validated OK:", s.location.timezone, s.battery.max_charge_w, "W")
