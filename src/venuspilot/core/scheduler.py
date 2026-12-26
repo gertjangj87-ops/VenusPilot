@@ -2015,8 +2015,12 @@ class VenusPilotEngine:
         if tel is not None:
             batt_age_s = round(max(0.0, (ts_now - tel.timestamp).total_seconds()), 1)
         return {
+            "type": self.settings.battery.type,
             "configured": self.battery.is_configured,
             "simulated": bool(getattr(self.battery.capabilities, "is_simulated", False)),
+            "min_soc_pct": self.settings.battery.min_soc_pct,
+            "max_soc_pct": self.settings.battery.max_soc_pct,
+            "usable_capacity_kwh": self.settings.battery.usable_capacity_kwh,
             "soc_pct": tel.soc_filtered_pct if tel else None,
             "soc_raw_pct": tel.soc_raw_pct if tel else None,
             "ac_power_w": tel.ac_power_w if tel else None,
