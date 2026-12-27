@@ -1966,3 +1966,83 @@ def test_planner_audit_plan1_to_plan8_regressions() -> None:
         now_utc=t0,
     )
     assert all(ev_sup_plan.slots[k].mode == BatteryMode.EV_PAUSE for k in range(8))
+
+
+def test_planner_audit_plan12_and_plan13_regressions() -> None:
+    """Regressions for PLAN-12 (protect soft-balance trajectory from Pass 1.5/2/2.5 sabotage)
+    and PLAN-13 (no simultaneous PV-charge + EV-discharge on sunny EV peak; saved EV slots use EV_PAUSE).
+    """
+    t0 = datetime(2027, 5, 15, 15, 0, tzinfo=timezone.utc)  # 17:00 CEST sunny early evening
+    cal = CalibrationSnapshot(base_load_w=450.0, pv_factor=1.0, measured_rte=0.80)
+    batt = BatteryConfig(max_charge_w=800, max_discharge_w=800)
+
+    # PLAN-13a: Sunny early evening (PV=1250 W > house=450 W) while EV is charging on a peak ->
+    # battery MUST NOT simultaneously report charge_pv_kwh > 0 and discharge_kwh > 0 in the same quarter!
+    ev_peak_spots = [0.35] * 4 + [0.02] * 16
+    ev_peak_slots = _make_slots(ev_peak_spots, start=t0)
+    pv_map = {
+        ev_peak_slots[i].start_utc: PvForecastSlot(start_utc=ev_peak_slots[i].start_utc, raw_w=1250.0)
+        for i in range(4)
+    }
+    plan_ev_sun = build_plan(
+        price_slots=ev_peak_slots,
+        pv_forecast=pv_map,
+        current_soc_pct=60.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=True, allow_grid_export_arbitrage=False),
+        day_reference_slots=ev_peak_slots,
+        ev_charging=True,
+        now_utc=t0,
+    )
+    assert plan_ev_sun.slots[0].mode == BatteryMode.DISCHARGE
+    assert plan_ev_sun.slots[0].discharge_kwh == pytest.approx(0.20, abs=0.01)
+    assert plan_ev_sun.slots[0].charge_pv_kwh == 0.0
+    # SoC must drop by ~0.20 / 4.70 * 88% ≈ 3.74% (from 60.0% to ~56.3%), NOT stay at 59.3%!
+    assert plan_ev_sun.slots[0].expected_soc_pct < 57.0
+
+    # PLAN-13b: When LP saves slot 0 (even if in ev_peak_discharge_slots) for a much higher later peak,
+    # slot 0 MUST be EV_PAUSE (never HOLD or Pass-2-hijacked DISCHARGE!)
+    ev_save_spots = [0.28] * 4 + [0.05] * 4 + [0.65] * 8 + [0.02] * 8
+    ev_save_slots = _make_slots(ev_save_spots, start=t0)
+    plan_ev_save = build_plan(
+        price_slots=ev_save_slots,
+        pv_forecast={
+            ev_save_slots[i].start_utc: PvForecastSlot(start_utc=ev_save_slots[i].start_utc, raw_w=1250.0)
+            for i in range(4)
+        },
+        current_soc_pct=30.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=True, allow_grid_export_arbitrage=False),
+        day_reference_slots=ev_save_slots,
+        ev_charging=True,
+        now_utc=t0,
+    )
+    assert plan_ev_save.slots[0].mode == BatteryMode.EV_PAUSE
+
+    # PLAN-12: Soft-balance with 1-quarter night top-up + midday PV reaching 100% MUST NOT be
+    # suppressed by Pass 1.5 or drained by Pass 2 cloud-unmasking before reaching 100%!
+    t_night = datetime(2027, 5, 15, 2, 0, tzinfo=timezone.utc)
+    sb_spots = [0.12] + [0.15] * 11 + [0.15] * 8 + [0.22] * 4
+    sb_slots = _make_slots(sb_spots, start=t_night)
+    # 7 slots of 800 W PV surplus (~1.12 kWh AC-out) + 1 night slot (~0.16 kWh) from 77% (~3.47 kWh -> needs 1.23 kWh)
+    sb_pv = {
+        sb_slots[i].start_utc: PvForecastSlot(start_utc=sb_slots[i].start_utc, raw_w=1250.0)
+        for i in range(12, 19)
+    }
+    # Short cloud at slot 19 (PV=400 W < house 450 W, net_load=12.5 Wh < 25 Wh)
+    sb_pv[sb_slots[19].start_utc] = PvForecastSlot(start_utc=sb_slots[19].start_utc, raw_w=400.0)
+    plan_sb = build_plan(
+        price_slots=sb_slots,
+        pv_forecast=sb_pv,
+        current_soc_pct=77.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(min_charge_block_quarters=2, allow_grid_export_arbitrage=False),
+        balancing_soft=True,
+        prev_mode=BatteryMode.DISCHARGE,
+        now_utc=t_night,
+    )
+    assert plan_sb.balancing_active is True
+    assert max(s.expected_soc_pct for s in plan_sb.slots) >= 99.5
