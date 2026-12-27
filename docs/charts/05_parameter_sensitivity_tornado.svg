@@ -27,43 +27,43 @@
   <text x="887.3" y="424" text-anchor="middle" class="tick">+200 €</text>
   <rect x="20" y="96" width="920" height="26" fill="#f8fafc" opacity="0.7"/>
   <text x="294.0" y="112.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">4p + Heat Pump (+2.8 MWh/yr, 2× 5 kW)</text>
-  <rect x="529.6" y="101.0" width="275.6" height="16" rx="3" fill="#059669"/>
-  <text x="811.2" y="112.5" class="val" style="fill:#0f172a;">+154 €/yr (net €346)</text>
+  <rect x="529.6" y="101.0" width="282.8" height="16" rx="3" fill="#059669"/>
+  <text x="818.3" y="112.5" class="val" style="fill:#0f172a;">+158 €/yr (net €350)</text>
   <text x="294.0" y="138.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">EPEX High Volatility (1.5× spreads, 2028+)</text>
-  <rect x="529.6" y="127.0" width="147.6" height="16" rx="3" fill="#059669"/>
-  <text x="683.1" y="138.5" class="val" style="fill:#0f172a;">+82 €/yr (net €275)</text>
+  <rect x="529.6" y="127.0" width="147.2" height="16" rx="3" fill="#059669"/>
+  <text x="682.8" y="138.5" class="val" style="fill:#0f172a;">+82 €/yr (net €275)</text>
   <rect x="20" y="148" width="920" height="26" fill="#f8fafc" opacity="0.7"/>
   <text x="294.0" y="164.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">EPEX Low Volatility (0.6× spreads)</text>
-  <rect x="419.2" y="153.0" width="110.4" height="16" rx="3" fill="#e11d48"/>
-  <text x="413.2" y="164.5" text-anchor="end" class="val" style="fill:#0f172a;">-62 €/yr (net €131)</text>
+  <rect x="420.1" y="153.0" width="109.5" height="16" rx="3" fill="#e11d48"/>
+  <text x="414.1" y="164.5" text-anchor="end" class="val" style="fill:#0f172a;">-61 €/yr (net €131)</text>
   <text x="294.0" y="190.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">Wear cost € 0.06/kWh (conservative)</text>
-  <rect x="440.3" y="179.0" width="89.2" height="16" rx="3" fill="#e11d48"/>
-  <text x="434.3" y="190.5" text-anchor="end" class="val" style="fill:#0f172a;">-50 €/yr (net €142)</text>
+  <rect x="440.0" y="179.0" width="89.6" height="16" rx="3" fill="#e11d48"/>
+  <text x="434.0" y="190.5" text-anchor="end" class="val" style="fill:#0f172a;">-50 €/yr (net €142)</text>
   <rect x="20" y="200" width="920" height="26" fill="#f8fafc" opacity="0.7"/>
   <text x="294.0" y="216.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">Wear cost € 0.00/kWh (calendar-life view)</text>
   <rect x="529.6" y="205.0" width="47.9" height="16" rx="3" fill="#059669"/>
   <text x="583.5" y="216.5" class="val" style="fill:#0f172a;">+27 €/yr (net €219)</text>
   <text x="294.0" y="242.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">PV: 4 kWp East-West (15° roof)</text>
-  <rect x="483.4" y="231.0" width="46.1" height="16" rx="3" fill="#e11d48"/>
-  <text x="477.4" y="242.5" text-anchor="end" class="val" style="fill:#0f172a;">-26 €/yr (net €166)</text>
+  <rect x="483.1" y="231.0" width="46.5" height="16" rx="3" fill="#e11d48"/>
+  <text x="477.1" y="242.5" text-anchor="end" class="val" style="fill:#0f172a;">-26 €/yr (net €166)</text>
   <rect x="20" y="252" width="920" height="26" fill="#f8fafc" opacity="0.7"/>
   <text x="294.0" y="268.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">Export Trading OFF (house-only LP)</text>
-  <rect x="491.1" y="257.0" width="38.5" height="16" rx="3" fill="#e11d48"/>
-  <text x="485.1" y="268.5" text-anchor="end" class="val" style="fill:#0f172a;">-22 €/yr (net €171)</text>
+  <rect x="490.4" y="257.0" width="39.2" height="16" rx="3" fill="#e11d48"/>
+  <text x="484.4" y="268.5" text-anchor="end" class="val" style="fill:#0f172a;">-22 €/yr (net €170)</text>
   <text x="294.0" y="294.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">Fixed 2027 Tariff (€0.28 buy / €0.05 exp)</text>
-  <rect x="491.3" y="283.0" width="38.3" height="16" rx="3" fill="#e11d48"/>
-  <text x="485.3" y="294.5" text-anchor="end" class="val" style="fill:#0f172a;">-21 €/yr (net €171)</text>
+  <rect x="490.8" y="283.0" width="38.8" height="16" rx="3" fill="#e11d48"/>
+  <text x="484.8" y="294.5" text-anchor="end" class="val" style="fill:#0f172a;">-22 €/yr (net €171)</text>
   <rect x="20" y="304" width="920" height="26" fill="#f8fafc" opacity="0.7"/>
   <text x="294.0" y="320.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">PV: 8 kWp South (35° roof)</text>
-  <rect x="529.6" y="309.0" width="35.6" height="16" rx="3" fill="#059669"/>
-  <text x="571.2" y="320.5" class="val" style="fill:#0f172a;">+20 €/yr (net €212)</text>
+  <rect x="529.6" y="309.0" width="35.4" height="16" rx="3" fill="#059669"/>
+  <text x="571.0" y="320.5" class="val" style="fill:#0f172a;">+20 €/yr (net €212)</text>
   <text x="294.0" y="346.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">Unscheduled Evening EV (17:30–19:30)</text>
-  <rect x="529.6" y="335.0" width="27.2" height="16" rx="3" fill="#059669"/>
-  <text x="562.8" y="346.5" class="val" style="fill:#0f172a;">+15 €/yr (net €208)</text>
+  <rect x="529.6" y="335.0" width="26.6" height="16" rx="3" fill="#059669"/>
+  <text x="562.2" y="346.5" class="val" style="fill:#0f172a;">+15 €/yr (net €207)</text>
   <rect x="20" y="356" width="920" height="26" fill="#f8fafc" opacity="0.7"/>
   <text x="294.0" y="372.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">Smart EV (night/midday, grid-chg allowed)</text>
-  <rect x="504.5" y="361.0" width="25.0" height="16" rx="3" fill="#e11d48"/>
-  <text x="498.5" y="372.5" text-anchor="end" class="val" style="fill:#0f172a;">-14 €/yr (net €178)</text>
+  <rect x="509.2" y="361.0" width="20.4" height="16" rx="3" fill="#e11d48"/>
+  <text x="503.2" y="372.5" text-anchor="end" class="val" style="fill:#0f172a;">-11 €/yr (net €181)</text>
   <text x="294.0" y="398.5" text-anchor="end" class="tick" style="fill:#0f172a;font-weight:500;">Summer Air Conditioning (+850 W hot days)</text>
   <rect x="529.6" y="387.0" width="14.1" height="16" rx="3" fill="#059669"/>
   <text x="549.7" y="398.5" class="val" style="fill:#0f172a;">+8 €/yr (net €200)</text>
