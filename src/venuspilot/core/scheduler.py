@@ -831,8 +831,8 @@ class VenusPilotEngine:
                 until_utc.isoformat() if until_utc else "indefinite",
                 extra={"event": "home_state"},
             )
-        if self._price_slots:
-            await self.run_plan_and_apply(now_utc=ts_now)
+            if self._price_slots:
+                await self._replan_and_apply_locked()
         return {
             "home_state": self.home_state,
             "home_state_until_utc": (
@@ -2198,21 +2198,12 @@ class VenusPilotEngine:
             else:
                 home_net_load_w = round(max(0.0, grid_w - batt_ac_w), 1)
 
-        pv_charge_w = 0.0
-        if batt_ac_w > 25.0:
-            if self.active_mode == BatteryMode.CHARGE:
-                # During Force Charge, only the portion not drawn from grid import comes from PV surplus
-                if grid_w is not None:
-                    eff_grid_w = (grid_w + batt_ac_w) if is_sim else grid_w
-                    pv_charge_w = max(0.0, batt_ac_w - max(0.0, eff_grid_w))
-                elif pv_w is not None:
-                    pv_charge_w = min(batt_ac_w, max(0.0, pv_w))
-                if pv_w is not None:
-                    pv_charge_w = min(pv_charge_w, max(0.0, pv_w))
-            else:
-                # In DISCHARGE / HOLD / EV_PAUSE (Self-Consumption), charging is purely PV surplus
-                pv_charge_w = min(batt_ac_w, max(0.0, pv_w)) if pv_w is not None else batt_ac_w
-        pv_charge_w = round(max(0.0, pv_charge_w), 1)
+        pv_charge_w = self._compute_pv_charge_w(
+            batt_ac_w=batt_ac_w,
+            grid_w=grid_w,
+            pv_w=pv_w,
+            is_sim=is_sim,
+        )
         pv_charging = pv_charge_w > 25.0
 
         pv_summary = await asyncio.to_thread(self._pv_summary_dict, now_utc=now_utc, now_mono=now_mono)
@@ -2365,12 +2356,50 @@ class VenusPilotEngine:
             "timezone": self.settings.location.timezone,
         }
 
+    def _compute_pv_charge_w(
+        self,
+        *,
+        batt_ac_w: float,
+        grid_w: float | None,
+        pv_w: float | None,
+        is_sim: bool,
+    ) -> float:
+        pv_charge_w = 0.0
+        if batt_ac_w > 25.0:
+            if self.active_mode == BatteryMode.CHARGE:
+                # During Force Charge, only the portion not drawn from grid import comes from PV surplus
+                if grid_w is not None:
+                    eff_grid_w = (grid_w + batt_ac_w) if is_sim else grid_w
+                    pv_charge_w = max(0.0, batt_ac_w - max(0.0, eff_grid_w))
+                elif pv_w is not None:
+                    pv_charge_w = min(batt_ac_w, max(0.0, pv_w))
+                if pv_w is not None:
+                    pv_charge_w = min(pv_charge_w, max(0.0, pv_w))
+            else:
+                # In DISCHARGE / HOLD / EV_PAUSE (Self-Consumption), charging is purely PV surplus
+                pv_charge_w = min(batt_ac_w, max(0.0, pv_w)) if pv_w is not None else batt_ac_w
+        return round(max(0.0, pv_charge_w), 1)
+
     def schedule_dict(self) -> dict[str, Any]:
         """Single-request payload for `/api/schedule` and the Homey `/schedule` dashboard widget."""
         cal = self.storage.load_calibration(self.settings.calibration)
         tel = self.latest_telemetry
         days_since_bal = self._days_since_balance(cal.last_full_balance_at)
         active_ov = self._active_override()
+        is_sim = bool(getattr(self.battery.capabilities, "is_simulated", False))
+        batt_ac_w = float(tel.ac_power_w) if tel is not None else 0.0
+        grid_w = (
+            float(self.latest_p1["power_w"])
+            if isinstance(self.latest_p1, dict) and self.latest_p1.get("power_w") is not None
+            else None
+        )
+        pv_w = self._fresh_pv_w(now_mono=time.monotonic())
+        pv_charge_w = self._compute_pv_charge_w(
+            batt_ac_w=batt_ac_w,
+            grid_w=grid_w,
+            pv_w=pv_w,
+            is_sim=is_sim,
+        )
         plan_dict = (
             self.latest_plan.to_dict()
             if self.latest_plan is not None
@@ -2381,6 +2410,20 @@ class VenusPilotEngine:
             "dry_run": self.settings.modbus.dry_run,
             "webhook_secret_configured": bool(self.settings.api.webhook_secret),
             "active_mode": self.active_mode.value,
+            "block_pv_charge": bool(
+                self.override is None
+                and self.latest_plan is not None
+                and self.latest_plan.current_slot is not None
+                and self.latest_plan.current_slot.block_pv_charge
+            ),
+            "pv_charging": pv_charge_w > 25.0,
+            "pv_charge_w": pv_charge_w,
+            "curtail_pv_recommended": self._curtail_pv_recommended(
+                grid_w=grid_w,
+                is_sim=is_sim,
+                batt_ac_w=batt_ac_w,
+                soc_pct=tel.soc_filtered_pct if tel is not None else None,
+            ),
             "timezone": self.settings.location.timezone,
             "ev_charging": self.ev_charging,
             "home_state": self.home_state,

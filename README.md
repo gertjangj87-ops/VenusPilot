@@ -91,6 +91,7 @@ VenusPilot exposes a local LAN API on port `8080` with interactive Swagger UI at
 | `GET /api/logs` | Yes | Bounded in-memory & SQLite event logs with secret masking |
 | `POST /api/ev` | Yes | EV charging start (`EV_PAUSE` `< 1 s`) / stop (debounced) webhook |
 | `POST /api/pv` | Yes | Optional live solar power push (`power_w`) or 15m PV history backfill (`slots`) |
+| `POST /api/state` | Yes | Household presence state (`home` / `away`, optional `ttl_hours`) |
 | `POST /api/override` | Yes | Temporary manual override (`AUTO`, `CHARGE`, `HOLD`, `DISCHARGE`, `EXPORT`) |
 
 ---
