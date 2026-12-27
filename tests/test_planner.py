@@ -1860,3 +1860,109 @@ def test_shadow_prices_sign_economic_meaning_and_why_not_reason() -> None:
     )
     assert short_plan.marginal_energy_value_eur_kwh is not None
     assert short_plan.marginal_energy_value_eur_kwh <= max(s.buy_eur_kwh for s in slots[:4]) + 0.51
+
+
+def test_planner_audit_plan1_to_plan8_regressions() -> None:
+    """Regressions for PLAN-1 (no 13:05 soft-balance procrastination), PLAN-2 (hard balance respects gaps),
+    PLAN-3 (EV peak discharge models max_dis_kwh across lookahead), PLAN-4 (no orphaned DISCHARGE/EXPORT on empty),
+    and PLAN-8 (suppressed EV-lookahead slot stays EV_PAUSE).
+    """
+    from venuspilot.core.planner import _pick_soft_balance_slot
+
+    cal = CalibrationSnapshot(base_load_w=400.0, pv_factor=1.0, measured_rte=0.80)
+    batt = BatteryConfig(max_charge_w=800, max_discharge_w=800)
+
+    # PLAN-1: Today has PV surplus at slots 0..7 (13:00-14:45 CET), tomorrow has PV at slots 88..100.
+    # Starting at 80% SoC (needs ~6 slots), soft balance MUST pick today's last PV slot (7), NOT tomorrow (100)!
+    t0 = datetime(2027, 3, 15, 12, 0, tzinfo=timezone.utc)  # 13:00 CET
+    n_slots = 120
+    local_days = [(t0 + timedelta(minutes=15 * i)).date() for i in range(n_slots)]
+    pv_surp = [0.20 if (i <= 7 or 88 <= i <= 100) else 0.0 for i in range(n_slots)]
+    bal_idx = _pick_soft_balance_slot(
+        buy_prices=[0.25] * n_slots,
+        sell_prices=[0.08] * n_slots,
+        pv_surpluses_kwh=pv_surp,
+        e_init=batt.soc_to_usable_kwh(80.0),
+        e_max=batt.usable_capacity_kwh,
+        max_chg_kwh=0.20,
+        rte=0.80,
+        local_days=local_days,
+    )
+    assert bal_idx == 7
+
+    # PLAN-2: balancing_hard MUST NOT charge on forward-filled EPEX gap slot 1 (missing i == 1)
+    gap_slots = [
+        PriceSlot(
+            start_utc=t0 + timedelta(minutes=15 * i),
+            end_utc=t0 + timedelta(minutes=15 * (i + 1)),
+            spot_eur_kwh=0.05,
+            buy_eur_kwh=0.18,
+            sell_eur_kwh=0.05,
+        )
+        for i in range(16)
+        if i != 1
+    ]
+    hard_plan = build_plan(
+        price_slots=gap_slots,
+        pv_forecast={},
+        current_soc_pct=60.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=False),
+        balancing_hard=True,
+        now_utc=t0,
+    )
+    assert hard_plan.slots[1].mode == BatteryMode.HOLD
+
+    # PLAN-3: ev_allow_peak_discharge models full `max_dis_kwh` (0.20 kWh/15m = 800 W) during EV peak
+    ev_spots = [0.35] * 4 + [0.02] * 16
+    ev_slots = _make_slots(ev_spots, start=t0)
+    ev_plan = build_plan(
+        price_slots=ev_slots,
+        pv_forecast={},
+        current_soc_pct=70.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(ev_allow_peak_discharge=True, allow_grid_export_arbitrage=False),
+        day_reference_slots=ev_slots,
+        ev_charging=True,
+        now_utc=t0,
+    )
+    assert ev_plan.slots[0].mode == BatteryMode.DISCHARGE
+    # Physical discharge during EV peak is modeled at full 800 W (0.20 kWh), not ~400 W (0.10 kWh)!
+    assert ev_plan.slots[0].discharge_kwh == pytest.approx(0.20, abs=0.01)
+
+    # PLAN-4: Starting at min_soc (12%) with a suppressed 1-quarter charge dip must NEVER leave orphaned DISCHARGE/EXPORT
+    orphan_spots = [0.10, 0.07, 0.10, 0.10, 0.10, 0.10, 0.24, 0.24, 0.24, 0.24] + [0.12] * 6
+    orphan_plan = build_plan(
+        price_slots=_make_slots(orphan_spots, start=t0),
+        pv_forecast={},
+        current_soc_pct=12.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(min_charge_block_quarters=2, single_quarter_charge_min_spread_eur=0.30),
+        now_utc=t0,
+    )
+    for sl in orphan_plan.slots:
+        if sl.mode in {BatteryMode.DISCHARGE, BatteryMode.EXPORT}:
+            assert (sl.discharge_kwh + sl.export_kwh) > 1e-4
+
+    # PLAN-8: Suppressed 1-quarter CHARGE inside EV lookahead (k in 1..7) must become EV_PAUSE, not HOLD
+    ev_sup_spots = [0.12, 0.05, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.22, 0.22, 0.22, 0.22]
+    ev_sup_plan = build_plan(
+        price_slots=_make_slots(ev_sup_spots, start=t0),
+        pv_forecast={},
+        current_soc_pct=50.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(
+            min_charge_block_quarters=2,
+            single_quarter_charge_min_spread_eur=0.30,
+            ev_block_grid_charging=False,
+            ev_allow_peak_discharge=False,
+            ev_lookahead_quarters=8,
+        ),
+        ev_charging=True,
+        now_utc=t0,
+    )
+    assert all(ev_sup_plan.slots[k].mode == BatteryMode.EV_PAUSE for k in range(8))

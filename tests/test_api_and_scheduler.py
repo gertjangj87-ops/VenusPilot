@@ -1655,3 +1655,31 @@ async def test_ev_lookahead_and_post_api_state_away_ttl_and_calibration_exclusio
         assert profile["night"] == pytest.approx(400.0, abs=0.1)
     finally:
         await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_manual_override_persists_across_engine_restart(tmp_path) -> None:
+    """VP-L1: Active ManualOverride survives container restart via SQLite calibration_state."""
+    db_file = str(tmp_path / "ov_persist.db")
+    settings = Settings()
+    settings.storage.db_path = db_file
+    settings.modbus.dry_run = True
+
+    engine1 = VenusPilotEngine(settings)
+    try:
+        await engine1.set_override(mode="HOLD", duration_minutes=120)
+        assert engine1.override is not None
+        assert engine1.override.mode == BatteryMode.HOLD
+    finally:
+        await engine1.stop()
+
+    engine2 = VenusPilotEngine(settings)
+    try:
+        assert engine2.override is not None
+        assert engine2.override.mode == BatteryMode.HOLD
+        # Clearing to AUTO removes persisted override
+        await engine2.set_override(mode="AUTO")
+        assert engine2.override is None
+        assert engine2.storage.get_state_text("override_json") is None
+    finally:
+        await engine2.stop()
