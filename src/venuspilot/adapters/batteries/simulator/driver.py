@@ -285,7 +285,8 @@ class SimulatedBatteryDriver:
         raw_soc = round(self._soc_pct, 1)
         filtered_soc = self.soc_filter.filter(raw_soc)
         pack_v = _lfp_pack_voltage_v(self._soc_pct, self._ac_power_w)
-        inv_state = 1 if self._ac_power_w > 0 else (2 if self._ac_power_w < 0 else 0)
+        # Align with Marstek Venus E 3.0 register 35100: 0=sleep, 1=standby, 2=charge, 3=discharge
+        inv_state = 2 if self._ac_power_w > 0 else (3 if self._ac_power_w < 0 else 1)
 
         self.poll_successes += 1
         return BatteryTelemetry(

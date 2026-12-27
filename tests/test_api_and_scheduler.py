@@ -1564,6 +1564,32 @@ async def test_ev_lookahead_and_post_api_state_away_ttl_and_calibration_exclusio
         assert client.get("/api/status").json()["home_state"] == "away"
         assert client.get("/api/live").json()["home_state"] == "away"
 
+        # 2b. Regression VP-M1: POST /api/state with populated `_price_slots` MUST replan cleanly (not HTTP 500!)
+        from venuspilot.core.scheduler import floor_quarter
+
+        now_q = floor_quarter(datetime.now(timezone.utc))
+        engine._price_slots = [
+            PriceSlot(
+                start_utc=now_q + timedelta(minutes=15 * i),
+                end_utc=now_q + timedelta(minutes=15 * (i + 1)),
+                spot_eur_kwh=0.15,
+                buy_eur_kwh=settings.prices.tariff.buy_price(0.15),
+                sell_eur_kwh=settings.prices.tariff.sell_price(0.15),
+            )
+            for i in range(16)
+        ]
+        r_replan = client.post(
+            "/api/state",
+            headers={"X-API-Key": "state-sec"},
+            json={"state": "away", "ttl_hours": 12.0},
+        )
+        assert r_replan.status_code == 200
+        assert engine.latest_plan is not None
+        assert engine.latest_plan.slots[0].base_load_w == pytest.approx(400.0, abs=0.1)
+        sched_body = client.get("/api/schedule").json()
+        assert sched_body["home_state"] == "away"
+        assert "pv_charging" in sched_body and "curtail_pv_recommended" in sched_body
+
         # 3. Planner in `away` mode uses `night` load (400 W) even during evening_peak (18:00 CET = 17:00 UTC)
         t_eve = datetime(2027, 1, 15, 17, 0, tzinfo=timezone.utc)
         cal = engine.storage.load_calibration(settings.calibration)

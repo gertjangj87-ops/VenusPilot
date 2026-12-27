@@ -237,7 +237,7 @@ class OverridePayload(BaseModel):
 
 
 class OverrideSummary(BaseModel):
-    mode: str = Field(..., description="Active overridden mode (`CHARGE`, `HOLD`, or `DISCHARGE`).")
+    mode: str = Field(..., description="Active overridden mode (`CHARGE`, `HOLD`, `DISCHARGE`, or `EXPORT`).")
     until_utc: str = Field(..., description="ISO-8601 UTC timestamp when the manual override expires.")
 
 
@@ -428,10 +428,11 @@ class ScheduleResponse(BaseModel):
     block_pv_charge: bool = Field(default=False, description="True when HOLD is blocking PV absorption (RAM Standby) to export solar at a better price.")
     pv_charging: bool = Field(default=False, description="True when the battery is currently charging from solar PV surplus (> 25 W).")
     pv_charge_w: float = Field(default=0.0, description="Estimated battery charging power coming from solar PV surplus (W).")
-    marginal_energy_value_eur_kwh: float | None = Field(default=None, description="LP shadow price (lambda_0) of 1 kWh AC-out stored in the battery right now (€/kWh).")
     curtail_pv_recommended: bool = Field(default=False, description="True when export price is negative and battery is full or grid export exceeds 100 W.")
     timezone: str = Field(..., description="Configured local timezone.")
     ev_charging: bool = Field(..., description="True while EV charging is active.")
+    home_state: Literal["home", "away"] = Field(default="home", description="Active household occupancy state.")
+    home_state_until_utc: str | None = Field(default=None, description="ISO-8601 UTC expiry of temporary `away` state, or null.")
     override_active: bool = Field(..., description="True while a manual override is active.")
     override: OverrideSummary | None = Field(..., description="Active manual override, or null.")
     circuit_breaker_open: bool = Field(..., description="True when Modbus drift circuit breaker is OPEN.")
@@ -785,10 +786,10 @@ def create_app(
         tags=["Control"],
         summary="Set or clear a temporary manual battery mode override",
         description=(
-            "Temporarily overrides the LP planner to `CHARGE`, `HOLD`, or `DISCHARGE`, or clears "
+            "Temporarily overrides the LP planner to `CHARGE`, `HOLD`, `DISCHARGE`, or `EXPORT`, or clears "
             "the override with `AUTO`. Resets the Modbus drift circuit breaker. Rejects `EV_PAUSE` "
-            "and `CHARGE` with `charge_power_w=0` (`422`), and rejects `CHARGE` during active EV "
-            "charging when `ev_block_grid_charging=true` (`409` unless `force=true`)."
+            "and `CHARGE`/`EXPORT` with 0 W (`422`), and rejects `CHARGE` (when `ev_block_grid_charging=true`) "
+            "or `DISCHARGE`/`EXPORT` during active EV charging (`409` unless `force=true`)."
         ),
         response_model=OverrideResponse,
         dependencies=[Depends(verify_secret)],

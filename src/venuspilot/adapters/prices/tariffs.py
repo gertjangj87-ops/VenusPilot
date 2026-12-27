@@ -66,9 +66,9 @@ class NlDynamic2027Tariff:
     - Import (all-in): `(1 + vat_rate) * spot + buy_markup_eur_kwh + energy_tax_eur_kwh`
       Default: `1.21 * spot + 0.1265`
     - Export (Zonnebonus 2027):
-      - During daylight (sunrise..sunset) when `spot + sell_bonus_eur_kwh > 0`:
+      - During daylight (sunrise..sunset) when `spot > 0` and `spot + sell_bonus_eur_kwh > 0`:
         `(spot + sell_bonus_eur_kwh) * sell_bonus_multiplier` (default `(spot + 0.02) * 1.10`)
-      - Outside daylight or when `spot + sell_bonus_eur_kwh <= 0`:
+      - Outside daylight or when `spot <= 0` (or `spot + sell_bonus_eur_kwh <= 0`):
         bare `spot` (no bonus, no multiplier, unclamped so negative prices remain negative).
     """
 

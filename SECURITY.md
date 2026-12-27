@@ -12,7 +12,7 @@ VenusPilot controls physical energy storage systems connected to residential mai
 ## Network & API Security Guidelines
 
 - Keep VenusPilot on your **local LAN / VPN (e.g., Tailscale)**; never expose port `8080` or `8081` directly to the public internet.
-- Set a strong random `WEBHOOK_SECRET` in `.env` — authenticated endpoints (`POST /api/ev`, `POST /api/override`, `GET /api/logs`) fail closed (`HTTP 503`) in live mode (`DRY_RUN=false`) if no secret is configured.
+- Set a strong random `WEBHOOK_SECRET` in `.env` — authenticated endpoints (`POST /api/ev`, `POST /api/pv`, `POST /api/state`, `POST /api/override`, `GET /api/logs`) fail closed (`HTTP 503`) in live mode (`DRY_RUN=false`) if no secret is configured.
 - Never commit `.env`, `config/config.yaml`, API keys, or SQLite databases.
 
 ## Reporting a Vulnerability
