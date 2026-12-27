@@ -2047,16 +2047,17 @@ def test_planner_audit_plan12_and_plan13_regressions() -> None:
     assert max(s.expected_soc_pct for s in plan_sb.slots) >= 99.5
 
 
-def test_rc18_ev_balance_sawtooth_force_standby_and_tooltips() -> None:
+def test_rc18_ev_balance_sawtooth_force_standby_and_tooltips(monkeypatch) -> None:
     """Comprehensive rc.18 unit tests:
-    1. balancing_soft + EV uses lp_pv_surpluses_kwh (no phantom PV-charge during EV).
-    2. balancing_hard + EV respects ev_blocked_dis after balance completion.
+    1. balancing_soft + EV uses lp_pv_surpluses_kwh (reaches >=99% via real grid charge, no phantom PV-charge during EV).
+    2. balancing_hard + EV passes ev_blocked_dis into the 2nd constrained _solve_lp call.
     3. Pass 1.5 sawtooth (±4q window) preserves :00 night dips (03:00, 04:00, 05:00) while still
        suppressing truly isolated 15m dips with clear 'isolated 15m dip suppressed' tooltip.
     4. Pass 3 HOLD tooltip distinguishes EPEX price gaps ('EPEX price gap').
     5. _pick_soft_balance_slot counts non-blocked slots & requires >= 0.25 kWh total PV surplus.
     6. FORCE_STANDBY (absorbs_pv_in_hold=False) at 12% SoC keeps sunny PV in DISCHARGE & Pass 2.5 respects it.
     """
+    import venuspilot.core.planner as planner_mod
     from venuspilot.core.planner import _pick_soft_balance_slot
 
     cal = CalibrationSnapshot(base_load_w=450.0, pv_factor=1.0, measured_rte=0.80)
@@ -2087,8 +2088,18 @@ def test_rc18_ev_balance_sawtooth_force_standby_and_tooltips() -> None:
     )
     assert all(plan_ev_sb.slots[i].charge_pv_kwh == 0.0 for i in range(4))
     assert plan_ev_sb.expected_solar_spill_today_kwh == 0.0
+    assert max(s.expected_soc_pct for s in plan_ev_sb.slots) >= 99.0
 
-    # 2. balancing_hard + EV: balance finishes in 2q while EV lookahead is 8q -> slots 2..7 MUST stay EV_PAUSE (no discharge!)
+    # 2. balancing_hard + EV: balance finishes in 2q while EV lookahead is 8q ->
+    # 2nd _solve_lp call MUST include ev_blocked_dis (2..7) in blocked_discharge_slots!
+    captured_solve_kwargs: list[dict] = []
+    real_solve_lp = planner_mod._solve_lp
+
+    def _spy_solve_lp(*args, **kwargs):
+        captured_solve_kwargs.append(dict(kwargs))
+        return real_solve_lp(*args, **kwargs)
+
+    monkeypatch.setattr(planner_mod, "_solve_lp", _spy_solve_lp)
     hb_slots = _make_slots([0.10] * 2 + [0.40] * 6 + [0.15] * 8, start=t0)
     plan_hb_ev = build_plan(
         price_slots=hb_slots,
@@ -2106,6 +2117,9 @@ def test_rc18_ev_balance_sawtooth_force_standby_and_tooltips() -> None:
         ev_charging=True,
         now_utc=t0,
     )
+    monkeypatch.undo()
+    assert len(captured_solve_kwargs) == 2
+    assert set(range(2, 8)).issubset(captured_solve_kwargs[1]["blocked_discharge_slots"] or set())
     assert all(plan_hb_ev.slots[i].mode == BatteryMode.EV_PAUSE for i in range(2, 8))
     assert all(plan_hb_ev.slots[i].discharge_kwh == 0.0 for i in range(2, 8))
 
@@ -2172,22 +2186,36 @@ def test_rc18_ev_balance_sawtooth_force_standby_and_tooltips() -> None:
     assert plan_gap.slots[1].mode == BatteryMode.HOLD
     assert "EPEX price gap" in plan_gap.slots[1].reason
 
-    # 5. _pick_soft_balance_slot counts non-blocked slots & ignores tiny <0.25 kWh PV sliver
+    # 5. _pick_soft_balance_slot counts non-blocked slots & requires >= 0.25 kWh total PV surplus
+    # e_init = e_max - 0.55 -> min_slots = ceil(0.55 / 0.16) = 4
     local_days = [(t0 + timedelta(minutes=15 * i)).date() for i in range(16)]
-    pv_tiny = [0.03 if i == 2 else 0.0 for i in range(16)]
-    # Needs 4 slots; slot 2 has only 0.03 kWh total PV (< 0.25 kWh) and slots 0..3 are blocked -> must NOT pick slot 2
-    idx_blocked = _pick_soft_balance_slot(
-        buy_prices=[0.20] * 16,
+    e_init_4 = batt.usable_capacity_kwh - 0.55
+    # 5a: Tiny 0.03 kWh PV sliver at slot 6 (< 0.25 kWh) must NOT pin balance to expensive slot 6; picks cheap slots 8..11 -> 11
+    idx_tiny = _pick_soft_balance_slot(
+        buy_prices=[0.30] * 8 + [0.10] * 8,
         sell_prices=[0.05] * 16,
-        pv_surpluses_kwh=pv_tiny,
-        e_init=batt.soc_to_usable_kwh(85.0),
+        pv_surpluses_kwh=[0.03 if i == 6 else 0.0 for i in range(16)],
+        e_init=e_init_4,
         e_max=batt.usable_capacity_kwh,
         max_chg_kwh=0.20,
         rte=0.80,
-        blocked_grid_charge_slots={0, 1, 3},
         local_days=local_days,
     )
-    assert idx_blocked is not None and idx_blocked >= 6
+    assert idx_tiny == 11
+
+    # 5b: PV at slots 4..5 (0.40 kWh >= 0.25 kWh), but slots 0..3 are blocked -> only 2 free slots <= 5 (< min_slots=4), must pick 7
+    idx_blocked = _pick_soft_balance_slot(
+        buy_prices=[0.20] * 16,
+        sell_prices=[0.05] * 16,
+        pv_surpluses_kwh=[0.20 if i in (4, 5) else 0.0 for i in range(16)],
+        e_init=e_init_4,
+        e_max=batt.usable_capacity_kwh,
+        max_chg_kwh=0.20,
+        rte=0.80,
+        blocked_grid_charge_slots={0, 1, 2, 3},
+        local_days=local_days,
+    )
+    assert idx_blocked == 7
 
     # 6. FORCE_STANDBY (absorbs_pv_in_hold=False) at 12% SoC keeps sunny PV slot in DISCHARGE
     fs_slots = _make_slots([0.10] * 4 + [0.30] * 8, start=t0)
