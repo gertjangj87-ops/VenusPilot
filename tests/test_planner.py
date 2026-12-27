@@ -1846,7 +1846,7 @@ def test_shadow_prices_sign_economic_meaning_and_why_not_reason() -> None:
     assert "charge < €" in s0.reason
     assert "dis > €" in s0.reason
 
-    # Verify clamping on short-horizon soft_balance (slack penalty = €10/kWh must NOT leak unclamped into API)
+    # Verify suppression on short-horizon infeasible soft_balance (slack penalty = €10/kWh -> None, never leaked!)
     short_plan = build_plan(
         price_slots=slots[:4],
         pv_forecast={},
@@ -1858,8 +1858,7 @@ def test_shadow_prices_sign_economic_meaning_and_why_not_reason() -> None:
         balancing_soft=True,
         now_utc=t0,
     )
-    assert short_plan.marginal_energy_value_eur_kwh is not None
-    assert short_plan.marginal_energy_value_eur_kwh <= max(s.buy_eur_kwh for s in slots[:4]) + 0.51
+    assert short_plan.marginal_energy_value_eur_kwh is None
 
 
 def test_planner_audit_plan1_to_plan8_regressions() -> None:
@@ -2046,3 +2045,166 @@ def test_planner_audit_plan12_and_plan13_regressions() -> None:
     )
     assert plan_sb.balancing_active is True
     assert max(s.expected_soc_pct for s in plan_sb.slots) >= 99.5
+
+
+def test_rc18_ev_balance_sawtooth_force_standby_and_tooltips() -> None:
+    """Comprehensive rc.18 unit tests:
+    1. balancing_soft + EV uses lp_pv_surpluses_kwh (no phantom PV-charge during EV).
+    2. balancing_hard + EV respects ev_blocked_dis after balance completion.
+    3. Pass 1.5 sawtooth (±4q window) preserves :00 night dips (03:00, 04:00, 05:00) while still
+       suppressing truly isolated 15m dips with clear 'isolated 15m dip suppressed' tooltip.
+    4. Pass 3 HOLD tooltip distinguishes EPEX price gaps ('EPEX price gap').
+    5. _pick_soft_balance_slot counts non-blocked slots & requires >= 0.25 kWh total PV surplus.
+    6. FORCE_STANDBY (absorbs_pv_in_hold=False) at 12% SoC keeps sunny PV in DISCHARGE & Pass 2.5 respects it.
+    """
+    from venuspilot.core.planner import _pick_soft_balance_slot
+
+    cal = CalibrationSnapshot(base_load_w=450.0, pv_factor=1.0, measured_rte=0.80)
+    batt = BatteryConfig(max_charge_w=800, max_discharge_w=800)
+
+    # 1. balancing_soft + EV on sunny early evening: must NOT report charge_pv_kwh > 0 during EV
+    t0 = datetime(2027, 5, 15, 15, 0, tzinfo=timezone.utc)
+    ev_sb_slots = _make_slots([0.12] * 8 + [0.25] * 8, start=t0)
+    ev_sb_pv = {
+        ev_sb_slots[i].start_utc: PvForecastSlot(start_utc=ev_sb_slots[i].start_utc, raw_w=1250.0)
+        for i in range(4)
+    }
+    plan_ev_sb = build_plan(
+        price_slots=ev_sb_slots,
+        pv_forecast=ev_sb_pv,
+        current_soc_pct=85.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(
+            ev_allow_peak_discharge=False,
+            ev_block_grid_charging=False,
+            ev_lookahead_quarters=4,
+            allow_grid_export_arbitrage=False,
+        ),
+        balancing_soft=True,
+        ev_charging=True,
+        now_utc=t0,
+    )
+    assert all(plan_ev_sb.slots[i].charge_pv_kwh == 0.0 for i in range(4))
+    assert plan_ev_sb.expected_solar_spill_today_kwh == 0.0
+
+    # 2. balancing_hard + EV: balance finishes in 2q while EV lookahead is 8q -> slots 2..7 MUST stay EV_PAUSE (no discharge!)
+    hb_slots = _make_slots([0.10] * 2 + [0.40] * 6 + [0.15] * 8, start=t0)
+    plan_hb_ev = build_plan(
+        price_slots=hb_slots,
+        pv_forecast={},
+        current_soc_pct=96.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(
+            ev_block_grid_charging=False,
+            ev_allow_peak_discharge=False,
+            ev_lookahead_quarters=8,
+            allow_grid_export_arbitrage=False,
+        ),
+        balancing_hard=True,
+        ev_charging=True,
+        now_utc=t0,
+    )
+    assert all(plan_hb_ev.slots[i].mode == BatteryMode.EV_PAUSE for i in range(2, 8))
+    assert all(plan_hb_ev.slots[i].discharge_kwh == 0.0 for i in range(2, 8))
+
+    # 3. Pass 1.5 sawtooth (±4q window): :00 dips at slots 0, 4, 8 (spread < 0.10) MUST be preserved!
+    saw_spots = [0.06, 0.14, 0.14, 0.14, 0.06, 0.14, 0.14, 0.14, 0.06, 0.14, 0.14, 0.14] + [0.18] * 8
+    plan_saw = build_plan(
+        price_slots=_make_slots(saw_spots, start=t0),
+        pv_forecast={},
+        current_soc_pct=12.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(
+            min_charge_block_quarters=2,
+            single_quarter_charge_min_spread_eur=0.10,
+            allow_grid_export_arbitrage=False,
+        ),
+        prev_mode=BatteryMode.HOLD,
+        now_utc=t0,
+    )
+    assert plan_saw.slots[0].mode == BatteryMode.CHARGE
+    assert plan_saw.slots[4].mode == BatteryMode.CHARGE
+    assert plan_saw.slots[8].mode == BatteryMode.CHARGE
+
+    # Truly isolated 15m dip (no other CHARGE within ±4q) IS suppressed with clear tooltip
+    iso_spots = [0.06] + [0.14] * 11 + [0.18] * 4
+    plan_iso = build_plan(
+        price_slots=_make_slots(iso_spots, start=t0),
+        pv_forecast={},
+        current_soc_pct=12.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(
+            min_charge_block_quarters=2,
+            single_quarter_charge_min_spread_eur=0.10,
+            allow_grid_export_arbitrage=False,
+        ),
+        prev_mode=BatteryMode.HOLD,
+        now_utc=t0,
+    )
+    assert plan_iso.slots[0].mode == BatteryMode.HOLD
+    assert "isolated 15m dip suppressed" in plan_iso.slots[0].reason
+
+    # 4. Pass 3 HOLD tooltip for EPEX price gap
+    gap_slots = [
+        PriceSlot(
+            start_utc=t0 + timedelta(minutes=15 * i),
+            end_utc=t0 + timedelta(minutes=15 * (i + 1)),
+            spot_eur_kwh=0.05 if i < 4 else 0.30,
+            buy_eur_kwh=0.18 if i < 4 else 0.49,
+            sell_eur_kwh=0.05,
+        )
+        for i in range(12)
+        if i != 1
+    ]
+    plan_gap = build_plan(
+        price_slots=gap_slots,
+        pv_forecast={},
+        current_soc_pct=50.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=False),
+        now_utc=t0,
+    )
+    assert plan_gap.slots[1].mode == BatteryMode.HOLD
+    assert "EPEX price gap" in plan_gap.slots[1].reason
+
+    # 5. _pick_soft_balance_slot counts non-blocked slots & ignores tiny <0.25 kWh PV sliver
+    local_days = [(t0 + timedelta(minutes=15 * i)).date() for i in range(16)]
+    pv_tiny = [0.03 if i == 2 else 0.0 for i in range(16)]
+    # Needs 4 slots; slot 2 has only 0.03 kWh total PV (< 0.25 kWh) and slots 0..3 are blocked -> must NOT pick slot 2
+    idx_blocked = _pick_soft_balance_slot(
+        buy_prices=[0.20] * 16,
+        sell_prices=[0.05] * 16,
+        pv_surpluses_kwh=pv_tiny,
+        e_init=batt.soc_to_usable_kwh(85.0),
+        e_max=batt.usable_capacity_kwh,
+        max_chg_kwh=0.20,
+        rte=0.80,
+        blocked_grid_charge_slots={0, 1, 3},
+        local_days=local_days,
+    )
+    assert idx_blocked is not None and idx_blocked >= 6
+
+    # 6. FORCE_STANDBY (absorbs_pv_in_hold=False) at 12% SoC keeps sunny PV slot in DISCHARGE
+    fs_slots = _make_slots([0.10] * 4 + [0.30] * 8, start=t0)
+    fs_pv = {
+        fs_slots[i].start_utc: PvForecastSlot(start_utc=fs_slots[i].start_utc, raw_w=1250.0)
+        for i in range(4)
+    }
+    plan_fs = build_plan(
+        price_slots=fs_slots,
+        pv_forecast=fs_pv,
+        current_soc_pct=12.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=False),
+        absorbs_pv_in_hold=False,
+        prev_mode=BatteryMode.HOLD,
+        now_utc=t0,
+    )
+    assert plan_fs.slots[0].mode == BatteryMode.DISCHARGE
+    assert plan_fs.slots[0].charge_pv_kwh > 0.0

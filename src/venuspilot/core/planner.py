@@ -263,7 +263,9 @@ def _pick_soft_balance_slot(
     blocked = blocked_grid_charge_slots or set()
     peaks = peak_slots or set()
 
-    # Prefer the end of forecasted PV surplus on the CURRENT local day first (PLAN-1: no 13:05 procrastination)
+    # Prefer the end of forecasted PV surplus on the CURRENT local day first (PLAN-1: no 13:05 procrastination),
+    # counting only non-blocked slots and requiring meaningful total PV surplus (>= 0.25 kWh) so one tiny
+    # 100 W morning quarter cannot pin the whole balance target.
     pv_candidates = [
         t
         for t in range(n)
@@ -272,10 +274,17 @@ def _pick_soft_balance_slot(
     if pv_candidates:
         if local_days is not None and len(local_days) == n:
             today_pv = [t for t in pv_candidates if local_days[t] == local_days[0]]
-            if today_pv and today_pv[-1] >= min_slots - 1:
+            if (
+                today_pv
+                and sum(pv_surpluses_kwh[k] for k in today_pv) >= 0.25
+                and sum(1 for k in range(today_pv[-1] + 1) if k not in blocked) >= min_slots
+            ):
                 return today_pv[-1]
         last_pv_idx = pv_candidates[-1]
-        if last_pv_idx >= min_slots - 1:
+        if (
+            sum(pv_surpluses_kwh[k] for k in pv_candidates) >= 0.25
+            and sum(1 for k in range(last_pv_idx + 1) if k not in blocked) >= min_slots
+        ):
             return last_pv_idx
 
     effective_costs: list[tuple[float, int]] = []
@@ -598,6 +607,9 @@ def build_plan(
 
     away_mode = home_state == "away"
     night_blk = cal_cfg.night_block
+    use_multiplane = bool(cal_cfg.pv_multiplane_enabled and calibration.pv_multiplane is not None)
+    if use_multiplane:
+        from venuspilot.core.calibration import predict_pv_multiplane_w
     for s in slots:
         if use_profile:
             blk = night_blk if away_mode else cal_cfg.block_for_hour(s.start_utc.astimezone(tz).hour)
@@ -626,14 +638,11 @@ def build_plan(
             logger.warning("Coercing non-finite raw_pv=%r at %s to 0.0", raw_pv, s.start_utc.isoformat())
             raw_pv = 0.0
         if (
-            cal_cfg.pv_multiplane_enabled
-            and calibration.pv_multiplane is not None
+            use_multiplane
             and fc_entry is not None
             and fc_entry.dni_w_m2 is not None
             and fc_entry.dhi_w_m2 is not None
         ):
-            from venuspilot.core.calibration import predict_pv_multiplane_w
-
             pv_w = predict_pv_multiplane_w(
                 raw_pv,
                 ts_utc=s.start_utc,
@@ -692,6 +701,11 @@ def build_plan(
         for t in range(n)
     ]
 
+    ev_blocked_chg: set[int] = (
+        set(range(ev_horizon_len)) if (ev_charging and planner_cfg.ev_block_grid_charging) else set()
+    )
+    base_blocked_chg: set[int] = ev_blocked_chg | gap_filled_indices
+
     ev_peak_discharge_slots: set[int] = set()
     if ev_charging and planner_cfg.ev_allow_peak_discharge and n >= 2:
         ev_day_peaks = _identify_peak_slots(slots, reference_slots=ref_slots, tz_name=tz_name)
@@ -702,7 +716,7 @@ def build_plan(
             for k in range(t_ev + 1, n):
                 if lp_pv_surpluses_kwh[k] >= planner_cfg.mode_threshold_kwh:
                     refill_costs.append(sell_prices[k] / rte + deg)
-                else:
+                elif k not in base_blocked_chg:
                     refill_costs.append(
                         (buy_prices[k] + planner_cfg.min_arbitrage_margin_eur) / rte + deg
                     )
@@ -711,13 +725,9 @@ def build_plan(
             ):
                 ev_peak_discharge_slots.add(t_ev)
 
-    ev_blocked_chg: set[int] = (
-        set(range(ev_horizon_len)) if (ev_charging and planner_cfg.ev_block_grid_charging) else set()
-    )
     ev_blocked_dis: set[int] = {
         t for t in range(ev_horizon_len) if t not in ev_peak_discharge_slots
     }
-    base_blocked_chg: set[int] = ev_blocked_chg | gap_filled_indices
     blocked_exp: set[int] | None = (gap_filled_indices | set(range(ev_horizon_len))) or None
     allow_export = bool(planner_cfg.allow_grid_export_arbitrage)
 
@@ -779,8 +789,8 @@ def build_plan(
 
         if len(non_peak_indices) >= min_slots:
             hard_balance_end_idx = non_peak_indices[min_slots - 1]
-            # Block discharging up through balance completion; peaks after completion remain free
-            blocked_dis = set(range(hard_balance_end_idx + 1))
+            # Block discharging up through balance completion AND respect active EV discharge blocks
+            blocked_dis = set(range(hard_balance_end_idx + 1)) | ev_blocked_dis
             try:
                 c_grid, c_pv, d, d_exp, e_next, shadow_values = _solve_lp(
                     buy_prices=buy_prices,
@@ -860,7 +870,7 @@ def build_plan(
                         buy_prices=buy_prices,
                         sell_prices=sell_prices,
                         net_loads_kwh=lp_net_loads_kwh,
-                        pv_surpluses_kwh=pv_surpluses_kwh,
+                        pv_surpluses_kwh=lp_pv_surpluses_kwh,
                         e_init=e_init,
                         e_max=e_max,
                         max_chg_kwh=max_chg_kwh,
@@ -919,7 +929,7 @@ def build_plan(
             and t == 0
             and max_chg_kwh > 0.0
             and current_soc_pct >= 99.0
-            and pv_surpluses_kwh[0] * 4000.0 <= 100.0
+            and lp_pv_surpluses_kwh[0] * 4000.0 <= 100.0
             and 0 not in soft_peaks
             and 0 not in base_blocked_chg
         ):
@@ -982,6 +992,9 @@ def build_plan(
     suppressed_charge_slots: set[int] = set()
     min_chg_q = planner_cfg.min_charge_block_quarters
     if min_chg_q > 1 and not balancing_hard:
+        # Snapshot Pass-1 CHARGE indices so a sawtooth night series (e.g. :00 dips 4 quarters apart)
+        # is recognized as a multi-quarter charge window rather than erased quarter by quarter.
+        initial_charge_slots = {idx for idx, m in enumerate(raw_modes) if m == BatteryMode.CHARGE}
         t = 0
         while t < n:
             if raw_modes[t] != BatteryMode.CHARGE:
@@ -1003,6 +1016,10 @@ def build_plan(
                 or (soft_balance_target_slot is not None and end_t <= soft_balance_target_slot)
             )
             has_negative_spot = any(slots[k].spot_eur_kwh < 0.0 for k in range(t, end_t + 1))
+            has_nearby_charge = any(
+                k in initial_charge_slots and not (t <= k <= end_t)
+                for k in range(max(0, t - 4), min(n, end_t + 5))
+            )
             # PLAN-9: Scope `future_peak_after` to the current charge/discharge cycle (stop at full/empty reset)
             cycle_buy_prices: list[float] = []
             for k in range(end_t + 1, n):
@@ -1024,6 +1041,7 @@ def build_plan(
                 and not is_soft_taper
                 and not is_soft_completion
                 and not has_negative_spot
+                and not has_nearby_charge
                 and not has_high_spread
             ):
                 for k in range(t, end_t + 1):
@@ -1177,11 +1195,15 @@ def build_plan(
         if ev_charging and t < ev_horizon_len:
             continue
 
+        # If battery cannot absorb PV in HOLD (e.g. FORCE_STANDBY), keep sunny PV-surplus quarters in DISCHARGE
+        # even when starting from an empty battery (min_soc_pct).
+        force_standby_pv_keep = (not absorbs_pv_in_hold) and (float(c_pv[t]) >= thresh)
+
         soc_start_t = current_soc_pct if t == 0 else expected_socs[t - 1]
         # PLAN-5: Track cumulative extra discharge from earlier Pass-2 unmasks so we stop at empty battery
         eff_e_start = max(0.0, battery_cfg.soc_to_usable_kwh(soc_start_t) - extra_unmasked_dis_kwh)
         eff_soc_start_t = battery_cfg.usable_kwh_to_soc(eff_e_start)
-        if eff_soc_start_t <= battery_cfg.min_soc_pct + 0.5:
+        if not force_standby_pv_keep and eff_soc_start_t <= battery_cfg.min_soc_pct + 0.5:
             continue
 
         # Lowest opportunity price of any planned DISCHARGE/EXPORT slot before next CHARGE or empty battery
@@ -1201,8 +1223,6 @@ def build_plan(
             eff_soc_start_t >= 95.0
             and buy_prices[t] > (sell_prices[t] / rte + deg)
         )
-        # If battery cannot absorb PV in HOLD (e.g. FORCE_STANDBY), keep sunny PV-surplus quarters in DISCHARGE
-        force_standby_pv_keep = (not absorbs_pv_in_hold) and (float(c_pv[t]) >= thresh)
         if buy_prices[t] >= min_discharge_price or high_soc_profitable or force_standby_pv_keep:
             raw_modes[t] = BatteryMode.DISCHARGE
             pv_unmasked_slots.add(t)
@@ -1233,6 +1253,7 @@ def build_plan(
             and raw_modes[0] == BatteryMode.HOLD
             and prev_mode == BatteryMode.DISCHARGE
         )
+        and not (not absorbs_pv_in_hold and 0 in pv_unmasked_slots)
         and current_soc_pct > battery_cfg.min_soc_pct + 0.5
     ):
         lookahead_end = min(n, 49)  # next 12 hours
@@ -1284,7 +1305,7 @@ def build_plan(
             and (sim_d_house[t] + sim_d_export[t]) < 1e-4
             and not force_standby_pv_keep
         ):
-            raw_modes[t] = BatteryMode.EV_PAUSE if (ev_charging and t in ev_blocked_dis) else BatteryMode.HOLD
+            raw_modes[t] = BatteryMode.EV_PAUSE if (ev_charging and t < ev_horizon_len) else BatteryMode.HOLD
             raw_discharge_w[t] = 0
             pv_unmasked_slots.discard(t)
             demoted_empty = True
@@ -1294,13 +1315,13 @@ def build_plan(
     expected_socs = sim_expected_socs
 
     # Sanitize LP shadow prices (`lambda_t`, EUR/kWh AC-out stored in battery at slot t).
-    # Clamps artificial soft-balance slack penalties (e.g. €10/kWh) and binding-bound artifacts
-    # cleanly to `[0.0, max_buy + 0.50]` so API/UI always receive an intuitive economic value.
+    # Suppresses artificial soft-balance slack penalties (e.g. €10/kWh -> None) so external consumers
+    # never act on synthetic penalty values, and clamps normal values to `[0.0, max_buy + 0.50]`.
     shadow_cap = max(max(buy_prices, default=0.5), terminal_value) + 0.50
     marginal_values: list[float | None] = []
     for t in range(n):
         raw_v = float(shadow_values[t]) if (not hard_balance_lp_failed and t < len(shadow_values)) else float("nan")
-        if math.isfinite(raw_v):
+        if math.isfinite(raw_v) and not (balancing_soft and raw_v >= 9.0):
             clamped_v = max(0.0, min(shadow_cap, raw_v))
             marginal_values.append(round(clamped_v, 4))
         else:
@@ -1320,7 +1341,7 @@ def build_plan(
             while end_t + 1 < n and raw_modes[end_t + 1] == BatteryMode.CHARGE:
                 end_t += 1
             block_reaches_full = expected_socs[end_t] >= battery_cfg.max_soc_pct - 2.0
-            if balancing_hard or (t == 0 and soft_taper_active_t0) or block_reaches_full:
+            if (balancing_hard and t <= hard_balance_end_idx) or (t == 0 and soft_taper_active_t0) or block_reaches_full:
                 target_soc = battery_cfg.max_soc_pct
             else:
                 target_soc = min(battery_cfg.max_soc_pct, math.ceil(expected_socs[end_t]))
@@ -1335,12 +1356,12 @@ def build_plan(
 
         # Human-readable reason
         if mode == BatteryMode.EV_PAUSE:
-            if t == 0 and ev_blocked_charge_t0:
+            if (t < ev_horizon_len and planner_cfg.ev_block_grid_charging) or (t == 0 and ev_blocked_charge_t0):
                 reason = "EV charging — charging and discharging paused"
             else:
                 reason = "EV charging — discharging paused"
         elif mode == BatteryMode.CHARGE:
-            if balancing_hard:
+            if balancing_hard and t <= hard_balance_end_idx:
                 reason = f"100% cell balancing active (€ {slot.buy_eur_kwh:.2f}/kWh)"
             elif balancing_active and target_soc >= 99.5:
                 reason = f"Cheap grid charge + 100% balance (€ {slot.buy_eur_kwh:.2f}/kWh)"
@@ -1372,6 +1393,10 @@ def build_plan(
                     f"Hold (PV passthrough) — exporting solar (€ {slot.sell_eur_kwh:.2f}/kWh) "
                     "to save room for cheaper hours"
                 )
+            elif t in suppressed_charge_slots:
+                reason = f"Hold — isolated 15m dip suppressed (€ {slot.buy_eur_kwh:.2f}/kWh)"
+            elif t in gap_filled_indices:
+                reason = f"Hold — EPEX price gap (€ {slot.buy_eur_kwh:.2f}/kWh)"
             elif sim_c_pv[t] >= thresh:
                 reason = "Hold — absorbing free PV surplus"
             elif soc_start_t <= battery_cfg.min_soc_pct + 0.5:
@@ -1414,7 +1439,7 @@ def build_plan(
 
     today_local = slots[0].start_utc.astimezone(tz).date()
     expected_solar_spill_today_kwh = sum(
-        max(0.0, pv_surpluses_kwh[t] - sim_c_pv[t])
+        max(0.0, lp_pv_surpluses_kwh[t] - sim_c_pv[t])
         for t in range(n)
         if slots[t].start_utc.astimezone(tz).date() == today_local
     )
