@@ -432,6 +432,7 @@ class VenusPilotEngine:
         self._last_backup_day: str | None = self.storage.get_state_text("last_backup_day")
         self._reset_rte_anchor_if_battery_type_changed()
         self._restore_simulator_state_sync()
+        self._restore_override_state_sync()
         self._stop_event = asyncio.Event()
         self._os_watchdog_stop = threading.Event()
         self._os_watchdog_thread: threading.Thread | None = None
@@ -1058,6 +1059,12 @@ class VenusPilotEngine:
             upper_mode = mode.strip().upper()
             if upper_mode == "AUTO":
                 self.override = None
+                await asyncio.to_thread(
+                    self.storage.set_state,
+                    "override_json",
+                    value_text=None,
+                    now_utc=datetime.now(timezone.utc),
+                )
                 logger.info(
                     "Manual override cleared -> returning to AUTO",
                     extra={"event": "manual_override"},
@@ -1127,6 +1134,21 @@ class VenusPilotEngine:
                     discharge_power_w=eff_discharge_w,
                     target_soc_pct=eff_target_soc,
                     forced=bool(force),
+                )
+                await asyncio.to_thread(
+                    self.storage.set_state,
+                    "override_json",
+                    value_text=json.dumps(
+                        {
+                            "mode": parsed_mode.value,
+                            "until_utc": until.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "charge_power_w": eff_charge_w,
+                            "discharge_power_w": eff_discharge_w,
+                            "target_soc_pct": eff_target_soc,
+                            "forced": bool(force),
+                        }
+                    ),
+                    now_utc=datetime.now(timezone.utc),
                 )
                 if self.ev_charging:
                     logger.warning(
@@ -2356,6 +2378,36 @@ class VenusPilotEngine:
             "timezone": self.settings.location.timezone,
         }
 
+    def _restore_override_state_sync(self, *, now_utc: datetime | None = None) -> None:
+        """Restore non-expired ManualOverride from SQLite across container restarts (VP-L1)."""
+        raw = self.storage.get_state_text("override_json")
+        if not raw:
+            return
+        ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        try:
+            data = json.loads(raw)
+            until = datetime.fromisoformat(str(data["until_utc"]).replace("Z", "+00:00")).astimezone(timezone.utc)
+            if ts_now >= until:
+                self.storage.set_state("override_json", value_text=None, now_utc=ts_now)
+                return
+            self.override = ManualOverride(
+                mode=BatteryMode(str(data["mode"])),
+                until_utc=until,
+                charge_power_w=int(data["charge_power_w"]),
+                discharge_power_w=int(data["discharge_power_w"]),
+                target_soc_pct=int(data["target_soc_pct"]),
+                forced=bool(data.get("forced", False)),
+            )
+            logger.info(
+                "Restored active manual override from SQLite: %s until %s",
+                self.override.mode.value,
+                self.override.until_utc.isoformat(),
+                extra={"event": "manual_override"},
+            )
+        except Exception as exc:
+            logger.warning("Ignoring corrupt persisted override_json in SQLite: %s", exc)
+            self.storage.set_state("override_json", value_text=None, now_utc=ts_now)
+
     def _compute_pv_charge_w(
         self,
         *,
@@ -2390,7 +2442,11 @@ class VenusPilotEngine:
         batt_ac_w = float(tel.ac_power_w) if tel is not None else 0.0
         grid_w = (
             float(self.latest_p1["power_w"])
-            if isinstance(self.latest_p1, dict) and self.latest_p1.get("power_w") is not None
+            if (
+                isinstance(self.latest_p1, dict)
+                and self.latest_p1.get("power_w") is not None
+                and math.isfinite(float(self.latest_p1["power_w"]))
+            )
             else None
         )
         pv_w = self._fresh_pv_w(now_mono=time.monotonic())
