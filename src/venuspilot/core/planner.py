@@ -684,6 +684,14 @@ def build_plan(
         if not ev_charging
         else (1 if planner_cfg.ev_lookahead_quarters == 0 else min(n, planner_cfg.ev_lookahead_quarters))
     )
+    # PLAN-13: During active EV charging (`t < ev_horizon_len`), the EV absorbs solar surplus on the
+    # AC bus, so the battery sees zero net PV surplus (preventing physically impossible simultaneous
+    # PV-charge + max_dis_kwh EV-discharge in the same quarter).
+    lp_pv_surpluses_kwh = [
+        0.0 if (ev_charging and t < ev_horizon_len) else pv_surpluses_kwh[t]
+        for t in range(n)
+    ]
+
     ev_peak_discharge_slots: set[int] = set()
     if ev_charging and planner_cfg.ev_allow_peak_discharge and n >= 2:
         ev_day_peaks = _identify_peak_slots(slots, reference_slots=ref_slots, tz_name=tz_name)
@@ -692,7 +700,7 @@ def build_plan(
                 continue
             refill_costs: list[float] = []
             for k in range(t_ev + 1, n):
-                if pv_surpluses_kwh[k] >= planner_cfg.mode_threshold_kwh:
+                if lp_pv_surpluses_kwh[k] >= planner_cfg.mode_threshold_kwh:
                     refill_costs.append(sell_prices[k] / rte + deg)
                 else:
                     refill_costs.append(
@@ -725,7 +733,7 @@ def build_plan(
         buy_prices=buy_prices,
         sell_prices=sell_prices,
         net_loads_kwh=lp_net_loads_kwh,
-        pv_surpluses_kwh=pv_surpluses_kwh,
+        pv_surpluses_kwh=lp_pv_surpluses_kwh,
         e_init=e_init,
         e_max=e_max,
         max_chg_kwh=max_chg_kwh,
@@ -778,7 +786,7 @@ def build_plan(
                     buy_prices=buy_prices,
                     sell_prices=sell_prices,
                     net_loads_kwh=lp_net_loads_kwh,
-                    pv_surpluses_kwh=pv_surpluses_kwh,
+                    pv_surpluses_kwh=lp_pv_surpluses_kwh,
                     e_init=e_init,
                     e_max=e_max,
                     max_chg_kwh=max_chg_kwh,
@@ -805,7 +813,7 @@ def build_plan(
                     buy_prices=buy_prices,
                     sell_prices=sell_prices,
                     net_loads_kwh=lp_net_loads_kwh,
-                    pv_surpluses_kwh=pv_surpluses_kwh,
+                    pv_surpluses_kwh=lp_pv_surpluses_kwh,
                     e_init=e_init,
                     e_max=e_max,
                     max_chg_kwh=max_chg_kwh,
@@ -836,7 +844,7 @@ def build_plan(
             bal_slot = _pick_soft_balance_slot(
                 buy_prices,
                 sell_prices,
-                pv_surpluses_kwh,
+                lp_pv_surpluses_kwh,
                 e_init,
                 e_max,
                 max_chg_kwh,
@@ -954,7 +962,7 @@ def build_plan(
                 mode = BatteryMode.EV_PAUSE
                 chg_w = 0
                 dis_w = 0
-            elif mode == BatteryMode.EXPORT or (mode == BatteryMode.HOLD and t in ev_blocked_dis):
+            elif mode in {BatteryMode.EXPORT, BatteryMode.HOLD}:
                 if t == 0 and planner_cfg.ev_block_grid_charging:
                     ev_blocked_charge_t0 = True
                 mode = BatteryMode.EV_PAUSE
@@ -990,8 +998,9 @@ def build_plan(
             run_len = end_t - t + 1
             is_continuing_charge = (t == 0 and prev_mode == BatteryMode.CHARGE)
             is_soft_taper = (t == 0 and soft_taper_active_t0)
-            is_soft_completion = (
-                balancing_soft and expected_socs[end_t] >= battery_cfg.max_soc_pct - 2.0
+            is_soft_completion = balancing_soft and (
+                expected_socs[end_t] >= battery_cfg.max_soc_pct - 2.0
+                or (soft_balance_target_slot is not None and end_t <= soft_balance_target_slot)
             )
             has_negative_spot = any(slots[k].spot_eur_kwh < 0.0 for k in range(t, end_t + 1))
             # PLAN-9: Scope `future_peak_after` to the current charge/discharge cycle (stop at full/empty reset)
@@ -1018,8 +1027,8 @@ def build_plan(
                 and not has_high_spread
             ):
                 for k in range(t, end_t + 1):
-                    # PLAN-8: keep EV_PAUSE on suppressed EV-lookahead slots (not HOLD)
-                    raw_modes[k] = BatteryMode.EV_PAUSE if (ev_charging and k in ev_blocked_dis) else BatteryMode.HOLD
+                    # PLAN-8 / PLAN-13: keep EV_PAUSE on suppressed EV-lookahead slots (not HOLD)
+                    raw_modes[k] = BatteryMode.EV_PAUSE if (ev_charging and k < ev_horizon_len) else BatteryMode.HOLD
                     raw_charge_w[k] = 0
                     suppressed_charge_slots.add(k)
             t = end_t + 1
@@ -1040,7 +1049,7 @@ def build_plan(
             max_ac_in_t = max(0.0, (e_max - e_cur_sim) / rte) if rte > 0.0 else 0.0
             if m_t == BatteryMode.CHARGE:
                 cap_in_t = min(max_chg_kwh, max_ac_in_t)
-                cpv_t = min(pv_surpluses_kwh[idx_t], cap_in_t)
+                cpv_t = min(lp_pv_surpluses_kwh[idx_t], cap_in_t)
                 lp_cg_t = float(c_grid[idx_t])
                 setpoint_kwh_t = (raw_charge_w[idx_t] / 1000.0) * _QUARTER_HOURS
                 if lp_cg_t > 0.0:
@@ -1065,7 +1074,7 @@ def build_plan(
             elif m_t == BatteryMode.DISCHARGE:
                 cg_t = 0.0
                 de_t = 0.0
-                cpv_t = min(pv_surpluses_kwh[idx_t], max_chg_kwh, max_ac_in_t)
+                cpv_t = min(lp_pv_surpluses_kwh[idx_t], max_chg_kwh, max_ac_in_t)
                 dh_t = min(lp_net_loads_kwh[idx_t], max_dis_kwh, e_cur_sim)
             else:
                 # HOLD or EV_PAUSE
@@ -1073,7 +1082,7 @@ def build_plan(
                 dh_t = 0.0
                 de_t = 0.0
                 allow_pv_t = absorbs_pv_in_hold and (idx_t not in block_pv_charge_slots)
-                cpv_t = min(pv_surpluses_kwh[idx_t], max_chg_kwh, max_ac_in_t) if allow_pv_t else 0.0
+                cpv_t = min(lp_pv_surpluses_kwh[idx_t], max_chg_kwh, max_ac_in_t) if allow_pv_t else 0.0
 
             e_cur_sim = max(0.0, min(e_max, e_cur_sim + rte * (cg_t + cpv_t) - dh_t - de_t))
             f_c_grid.append(cg_t)
@@ -1142,7 +1151,11 @@ def build_plan(
     pv_unmasked_slots: set[int] = set()
     extra_unmasked_dis_kwh = 0.0
     for t in range(n):
-        if raw_modes[t] == BatteryMode.CHARGE or expected_socs[t] >= battery_cfg.max_soc_pct - 0.5:
+        if (
+            raw_modes[t] == BatteryMode.CHARGE
+            or expected_socs[t] >= battery_cfg.max_soc_pct - 0.5
+            or expected_socs[t] <= battery_cfg.min_soc_pct + 0.2
+        ):
             extra_unmasked_dis_kwh = 0.0
         if raw_modes[t] != BatteryMode.HOLD:
             continue
@@ -1157,7 +1170,11 @@ def build_plan(
             continue
         if balancing_hard and t <= hard_balance_end_idx:
             continue
-        if t in ev_blocked_dis:
+        # PLAN-12: Protect soft-balance trajectory up to target slot from cloud-unmask discharge
+        if soft_balance_target_slot is not None and t <= soft_balance_target_slot:
+            continue
+        # PLAN-13: Never unmask HOLD -> DISCHARGE inside active EV lookahead horizon
+        if ev_charging and t < ev_horizon_len:
             continue
 
         soc_start_t = current_soc_pct if t == 0 else expected_socs[t - 1]
@@ -1192,6 +1209,10 @@ def build_plan(
             if net_loads_kwh[t] > 0.0:
                 extra_unmasked_dis_kwh += min(net_loads_kwh[t], max_dis_kwh)
 
+    # PLAN-15: Refresh `expected_socs` before Pass 2.5 if Pass 2 unmasked any HOLD -> DISCHARGE slots
+    if pv_unmasked_slots:
+        _, _, _, _, expected_socs = _run_forward_sim()
+
     # Pass 2.5: Clean slot-0 cutoff hysteresis on HOLD <-> DISCHARGE.
     # Only compares genuine economic boundary slots strictly BEFORE the next CHARGE block or
     # empty battery (`expected_soc <= min_soc + 0.5`), excluding PV-unmasked, PV-surplus,
@@ -1207,6 +1228,11 @@ def build_plan(
         and 0 not in block_pv_charge_slots
         and not ev_charging
         and not balancing_hard
+        and not (
+            soft_balance_target_slot is not None
+            and raw_modes[0] == BatteryMode.HOLD
+            and prev_mode == BatteryMode.DISCHARGE
+        )
         and current_soc_pct > battery_cfg.min_soc_pct + 0.5
     ):
         lookahead_end = min(n, 49)  # next 12 hours
