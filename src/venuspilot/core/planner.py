@@ -1334,8 +1334,16 @@ def build_plan(
                 break
 
         min_discharge_price = min(future_dis_prices) if future_dis_prices else (terminal_value + deg)
+        # Only allow high-SoC opportunistic unmasking when real PV surplus exists now (or follows today)
+        # to refill the battery — never drain a 98% battery on a cheap winter noon (PV < Load) before an evening peak.
+        has_pv_surplus_refill = lp_pv_surpluses_kwh[t] >= thresh or any(
+            lp_pv_surpluses_kwh[k] >= thresh
+            for k in range(t + 1, n)
+            if local_days[k] == local_days[t]
+        )
         high_soc_profitable = (
             eff_soc_start_t >= 95.0
+            and has_pv_surplus_refill
             and buy_prices[t] > (sell_prices[t] / rte + deg)
         )
         if buy_prices[t] >= min_discharge_price or high_soc_profitable or force_standby_pv_keep:
