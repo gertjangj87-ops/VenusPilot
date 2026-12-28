@@ -2368,3 +2368,29 @@ def test_two_tier_charge_discharge_efficiency_and_astrameter_ini() -> None:
     assert "# MIN_DISCHARGE_POWER" in raw_ini
     assert "# MIN_POWER_HYSTERESIS" in raw_ini
     assert "# MIN_CHARGE_POWER" in raw_ini
+
+
+def test_pass2_high_soc_unmask_requires_pv_surplus_not_cheap_winter_noon() -> None:
+    """Pass 2 high_soc_profitable must NOT flip cheap winter noon (PV=413 W < Load=450 W, zero surplus)
+    from HOLD to DISCHARGE when battery is 98% full and an expensive evening peak follows.
+    """
+    t0 = datetime(2026, 12, 28, 10, 45, tzinfo=timezone.utc)  # 11:45 CET
+    cal = CalibrationSnapshot(base_load_w=450.0, pv_factor=1.0, measured_rte=0.80)
+    batt = BatteryConfig(max_charge_w=2500, max_discharge_w=1200)
+    # 8 cheap noon quarters (€0.03 spot -> €0.163 buy) with PV=413 W (< 450 W load), followed by 16 expensive evening quarters (€0.16 spot -> €0.32 buy)
+    slots = _make_slots([0.03] * 8 + [0.16] * 16, start=t0)
+    pv_map = {
+        slots[i].start_utc: PvForecastSlot(start_utc=slots[i].start_utc, raw_w=413.0)
+        for i in range(8)
+    }
+    plan = build_plan(
+        price_slots=slots,
+        pv_forecast=pv_map,
+        current_soc_pct=98.0,
+        calibration=cal,
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=False),
+        now_utc=t0,
+    )
+    assert plan.slots[0].mode == BatteryMode.HOLD
+    assert plan.slots[0].expected_soc_pct == pytest.approx(98.0, abs=0.1)
