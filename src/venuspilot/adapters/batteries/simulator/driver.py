@@ -247,9 +247,19 @@ class SimulatedBatteryDriver:
                 else:
                     target_e = cfg.usable_capacity_kwh
                 headroom_usable = max(0.0, target_e - e_cur)
-                requested_usable = (desired_w / 1000.0) * dt_h * self._rte
+                # 2-tier piecewise-linear charge efficiency matching planner LP
+                low_w = float(min(cfg.charge_low_tier_w, cfg.max_charge_w))
+                w_low = min(float(desired_w), low_w)
+                w_high = max(0.0, float(desired_w) - w_low)
+                eta_high = max(0.50, self._rte - cfg.charge_high_tier_rte_penalty)
+                eff_rte = (
+                    (w_low * self._rte + w_high * eta_high) / float(desired_w)
+                    if desired_w > 0
+                    else self._rte
+                )
+                requested_usable = (desired_w / 1000.0) * dt_h * eff_rte
                 stored_usable = min(headroom_usable, requested_usable)
-                actual_in_kwh = stored_usable / self._rte if self._rte > 0 else 0.0
+                actual_in_kwh = stored_usable / eff_rte if eff_rte > 0 else 0.0
                 self._total_charge_kwh += actual_in_kwh
                 e_new = e_cur + stored_usable
                 actual_w = int(round((actual_in_kwh / dt_h) * 1000.0))
@@ -263,10 +273,22 @@ class SimulatedBatteryDriver:
                 else:
                     floor_e = 0.0
                 avail_usable = max(0.0, e_cur - floor_e)
-                requested_out = (-desired_w / 1000.0) * dt_h
-                actual_out_kwh = min(avail_usable, requested_out)
+                # 2-tier piecewise-linear discharge penalty matching planner LP
+                abs_dis_w = float(-desired_w)
+                low_dis_w = float(min(cfg.discharge_low_tier_w, cfg.max_discharge_w))
+                w_dis_low = min(abs_dis_w, low_dis_w)
+                w_dis_high = max(0.0, abs_dis_w - w_dis_low)
+                dis_high_factor = 1.0 / max(0.50, 1.0 - cfg.discharge_high_tier_rte_penalty)
+                eff_dis_factor = (
+                    (w_dis_low + w_dis_high * dis_high_factor) / abs_dis_w
+                    if abs_dis_w > 0
+                    else 1.0
+                )
+                requested_out = (abs_dis_w / 1000.0) * dt_h
+                max_ac_out = avail_usable / eff_dis_factor if eff_dis_factor > 0 else 0.0
+                actual_out_kwh = min(max_ac_out, requested_out)
                 self._total_discharge_kwh += actual_out_kwh
-                e_new = e_cur - actual_out_kwh
+                e_new = max(floor_e, e_cur - actual_out_kwh * eff_dis_factor)
                 actual_w = -int(round((actual_out_kwh / dt_h) * 1000.0))
                 if cmd is not None and cmd.mode == BatteryMode.EXPORT and (e_new - floor_e) <= 1e-4:
                     force_reg = 0

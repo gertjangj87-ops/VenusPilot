@@ -18,3 +18,15 @@ DASHBOARD_ALLOW_WRITE = False
 [JSON_HTTP]
 URL = http://127.0.0.1:8081/api/p1
 JSON_PATHS = $.power_w
+
+# Optional low-load anti-trickle settings (uncomment and tune to your inverter).
+# Prevents inefficient <60–100 W night/cloud trickling in RAM over UDP (zero flash wear).
+# Practical notes:
+#  1. Only saves energy if your inverter truly drops to sleep/idle (~10–12 W) at 0 W instead
+#     of staying awake (~23 W) due to short cycling — verify on live hardware.
+#  2. Most useful when battery capacity is tight; on surplus summer nights, 50 W from the
+#     battery is still cheaper than grid import.
+# [CT002]
+# MIN_CHARGE_POWER = 0
+# MIN_DISCHARGE_POWER = 100
+# MIN_POWER_HYSTERESIS = 30

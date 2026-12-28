@@ -2236,3 +2236,135 @@ def test_rc18_ev_balance_sawtooth_force_standby_and_tooltips(monkeypatch) -> Non
     )
     assert plan_fs.slots[0].mode == BatteryMode.DISCHARGE
     assert plan_fs.slots[0].charge_pv_kwh > 0.0
+
+
+def test_two_tier_charge_discharge_efficiency_and_astrameter_ini() -> None:
+    """2-tier piecewise-linear efficiency tests (charge + discharge + backward compat + AstraMeter INI):
+    1. Long flat cheap night -> LP stays in efficient low tier (<= 1500 W).
+    2. Short sharp dip -> LP scales up into high tier (2500 W).
+    3. Broad expensive peak vs short extreme export peak -> low tier (1500 W) vs high tier (2500 W).
+    4. Backward compatibility: penalty=0.0 matches 1-tier LP; 800 W setup cleanly disables high tier.
+    5. Low-tier CHARGE slot emits target_charge_w == 1500 W (written to REG_FORCE_CHARGE_W 42020).
+    6. config/astrameter/config.ini.example is valid INI with commented anti-trickle keys.
+    """
+    import configparser
+    from pathlib import Path
+
+    t0 = datetime(2027, 1, 15, 0, 0, tzinfo=timezone.utc)
+    cal = CalibrationSnapshot(base_load_w=450.0, pv_factor=1.0, measured_rte=0.80)
+    batt_2500 = BatteryConfig(
+        max_charge_w=2500,
+        max_discharge_w=2500,
+        charge_low_tier_w=1500,
+        charge_high_tier_rte_penalty=0.03,
+        discharge_low_tier_w=1500,
+        discharge_high_tier_rte_penalty=0.03,
+    )
+
+    # 1. Long flat cheap night (20 quarters at €0.04 spot) before expensive evening -> stays in 1500 W low tier
+    long_night = _make_slots([0.04] * 20 + [0.30] * 16, start=t0)
+    plan_long = build_plan(
+        price_slots=long_night,
+        pv_forecast={},
+        current_soc_pct=12.0,
+        calibration=cal,
+        battery_cfg=batt_2500,
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=False),
+        now_utc=t0,
+    )
+    chg_long = [s for s in plan_long.slots[:20] if s.mode == BatteryMode.CHARGE]
+    assert len(chg_long) >= 6
+    assert all(s.target_charge_w == 1500 for s in chg_long)
+    assert all(s.charge_grid_kwh <= 0.375 + 1e-4 for s in chg_long)
+    assert "@ 1500 W" in chg_long[0].reason
+
+    # 2. Short sharp dip (only 3 super-cheap quarters at €0.00 before €0.35 evening) -> scales up to 2500 W!
+    short_dip = _make_slots([0.00] * 3 + [0.16] * 13 + [0.35] * 16, start=t0)
+    plan_short = build_plan(
+        price_slots=short_dip,
+        pv_forecast={},
+        current_soc_pct=12.0,
+        calibration=cal,
+        battery_cfg=batt_2500,
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=False),
+        now_utc=t0,
+    )
+    assert plan_short.slots[0].mode == BatteryMode.CHARGE
+    assert plan_short.slots[0].target_charge_w == 2500
+    assert plan_short.slots[0].charge_grid_kwh > 0.50
+    assert "@ 2500 W" in plan_short.slots[0].reason
+
+    # 3. Export discharge: broad flat peak (16q at €0.45 spot) stays in 1500 W low tier,
+    #    while a short sharp spike (2q at €0.70 spot) scales up to 2500 W high tier!
+    broad_exp = _make_slots([0.45] * 16 + [0.05] * 8, start=t0)
+    plan_broad_exp = build_plan(
+        price_slots=broad_exp,
+        pv_forecast={},
+        current_soc_pct=100.0,
+        calibration=cal,
+        battery_cfg=batt_2500,
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=True),
+        now_utc=t0,
+    )
+    exp_broad = [s for s in plan_broad_exp.slots[:16] if s.mode == BatteryMode.EXPORT]
+    assert len(exp_broad) >= 6
+    assert all(s.target_discharge_w == 1500 for s in exp_broad)
+
+    sharp_exp = _make_slots([0.70] * 2 + [0.15] * 14, start=t0)
+    plan_sharp_exp = build_plan(
+        price_slots=sharp_exp,
+        pv_forecast={},
+        current_soc_pct=100.0,
+        calibration=cal,
+        battery_cfg=batt_2500,
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=True),
+        now_utc=t0,
+    )
+    assert plan_sharp_exp.slots[0].mode == BatteryMode.EXPORT
+    assert plan_sharp_exp.slots[0].target_discharge_w == 2500
+
+    # 4. Backward compatibility: penalty=0.0 uses full 2500 W even on flat night; 800 W setup disables high tier cleanly
+    batt_zero_pen = batt_2500.model_copy(
+        update={"charge_high_tier_rte_penalty": 0.0, "discharge_high_tier_rte_penalty": 0.0}
+    )
+    plan_zero_pen = build_plan(
+        price_slots=long_night,
+        pv_forecast={},
+        current_soc_pct=12.0,
+        calibration=cal,
+        battery_cfg=batt_zero_pen,
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=False),
+        now_utc=t0,
+    )
+    assert plan_zero_pen.slots[0].mode == BatteryMode.CHARGE
+    assert plan_zero_pen.slots[0].target_charge_w == 2500
+
+    batt_800 = BatteryConfig(
+        max_charge_w=800,
+        max_discharge_w=800,
+        charge_low_tier_w=1500,
+        charge_high_tier_rte_penalty=0.03,
+        discharge_low_tier_w=1500,
+        discharge_high_tier_rte_penalty=0.03,
+    )
+    plan_800 = build_plan(
+        price_slots=long_night,
+        pv_forecast={},
+        current_soc_pct=12.0,
+        calibration=cal,
+        battery_cfg=batt_800,
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=False),
+        now_utc=t0,
+    )
+    assert plan_800.slots[0].mode == BatteryMode.CHARGE
+    assert plan_800.slots[0].target_charge_w == 800
+
+    # 5. AstraMeter config.ini.example is valid INI with commented anti-trickle keys
+    ini_path = Path(__file__).resolve().parents[1] / "config" / "astrameter" / "config.ini.example"
+    raw_ini = ini_path.read_text(encoding="utf-8")
+    parser = configparser.ConfigParser()
+    parser.read_string(raw_ini)
+    assert parser.get("GENERAL", "DEVICE_TYPE") == "ct002"
+    assert "# MIN_DISCHARGE_POWER" in raw_ini
+    assert "# MIN_POWER_HYSTERESIS" in raw_ini
+    assert "# MIN_CHARGE_POWER" in raw_ini
