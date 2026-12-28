@@ -2394,3 +2394,234 @@ def test_pass2_high_soc_unmask_requires_pv_surplus_not_cheap_winter_noon() -> No
     )
     assert plan.slots[0].mode == BatteryMode.HOLD
     assert plan.slots[0].expected_soc_pct == pytest.approx(98.0, abs=0.1)
+
+
+def test_planner_review_gaps_multiplane_2tier_validation_and_post_balance(monkeypatch) -> None:
+    """Covers review gaps:
+    1. Multi-plane PV integration in build_plan() (including NaN / missing DNI fallback).
+    2. FORCE_STANDBY (absorbs_pv_in_hold=False) at 50% SoC with prev_mode=HOLD (exercises Pass 2.5 guard).
+    3. 2-tier mixed PV+grid charge, 2-tier DISCHARGE (2200 W load), and 2-tier balancing_hard min_slots.
+    4. Pass 3 balancing_hard does NOT label a later economic CHARGE block after hard_balance_end_idx as balancing.
+    5. Base LP RuntimeError propagation & short-horizon balancing_hard shadow price finiteness.
+    6. Finite-perturbation verification of LP shadow price lambda_0.
+    7. Input validation (rte > 1, pv_factor < 0/NaN, base_load < 0, NaN quantiles fallback, unsorted non-UTC slots, non-multiple max_charge_w=825).
+    """
+    import math
+    from zoneinfo import ZoneInfo
+
+    import venuspilot.core.planner as planner_mod
+    from venuspilot.core.config import CalibrationConfig
+    from venuspilot.core.planner import _solve_lp
+
+    t0 = datetime(2027, 6, 15, 10, 0, tzinfo=timezone.utc)
+    batt = BatteryConfig(max_charge_w=2500, max_discharge_w=2500)
+
+    # 1. Multi-plane PV integration in build_plan() + NaN DNI fallback
+    mp_slots = _make_slots([0.05] * 4 + [0.30] * 4, start=t0)
+    mp_cal = CalibrationSnapshot(
+        base_load_w=400.0,
+        pv_factor=0.85,
+        measured_rte=0.80,
+        pv_multiplane={
+            "status": "active",
+            "blend_weight": 1.0,
+            "weights_kwp": {"east": 2.0, "south": 0.0, "west": 2.0, "flat": 0.0},
+        },
+    )
+    mp_pv = {
+        mp_slots[0].start_utc: PvForecastSlot(start_utc=mp_slots[0].start_utc, raw_w=1000.0, dni_w_m2=700.0, dhi_w_m2=100.0),
+        mp_slots[1].start_utc: PvForecastSlot(start_utc=mp_slots[1].start_utc, raw_w=1000.0, dni_w_m2=float("nan"), dhi_w_m2=100.0),
+    }
+    p_mp = build_plan(
+        price_slots=mp_slots,
+        pv_forecast=mp_pv,
+        current_soc_pct=50.0,
+        calibration=mp_cal,
+        calibration_cfg=CalibrationConfig(pv_multiplane_enabled=True),
+        battery_cfg=batt,
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=False),
+        now_utc=t0,
+    )
+    assert p_mp.slots[0].pv_pred_w > 1500.0  # 2 kWp E + 2 kWp W at noon >> 850 W single-factor
+    assert p_mp.slots[1].pv_pred_w == pytest.approx(850.0, abs=1.0)  # NaN DNI cleanly falls back to 1000 * 0.85
+
+    # 2. FORCE_STANDBY at 50% SoC (prev_mode=HOLD) -> enters Pass 2.5 and MUST stay DISCHARGE to absorb PV!
+    fs_slots = _make_slots([0.10] * 4 + [0.30] * 8, start=t0)
+    fs_pv = {fs_slots[i].start_utc: PvForecastSlot(start_utc=fs_slots[i].start_utc, raw_w=1500.0) for i in range(4)}
+    p_fs50 = build_plan(
+        price_slots=fs_slots,
+        pv_forecast=fs_pv,
+        current_soc_pct=50.0,
+        calibration=CalibrationSnapshot(base_load_w=450.0, pv_factor=1.0, measured_rte=0.80),
+        battery_cfg=BatteryConfig(max_charge_w=800, max_discharge_w=800),
+        planner_cfg=PlannerConfig(mode_hysteresis_eur=0.05, allow_grid_export_arbitrage=False),
+        absorbs_pv_in_hold=False,
+        prev_mode=BatteryMode.HOLD,
+        now_utc=t0,
+    )
+    assert p_fs50.slots[0].mode == BatteryMode.DISCHARGE
+    assert p_fs50.slots[0].charge_pv_kwh > 0.0
+
+    # 3a. 2-tier mixed PV (1000 W) + grid (1000 W) spanning low+high tiers, and 2-tier DISCHARGE (2200 W house load)
+    t2_batt = BatteryConfig(
+        max_charge_w=2500,
+        max_discharge_w=2500,
+        charge_low_tier_w=1500,
+        charge_high_tier_rte_penalty=0.03,
+        discharge_low_tier_w=1500,
+        discharge_high_tier_rte_penalty=0.03,
+    )
+    mix_slots = _make_slots([0.00] * 2 + [0.35] * 4, start=t0)
+    mix_pv = {mix_slots[i].start_utc: PvForecastSlot(start_utc=mix_slots[i].start_utc, raw_w=1450.0) for i in range(2)}
+    p_mix = build_plan(
+        price_slots=mix_slots,
+        pv_forecast=mix_pv,
+        current_soc_pct=20.0,
+        calibration=CalibrationSnapshot(base_load_w=2200.0, pv_factor=1.0, measured_rte=0.80),
+        battery_cfg=t2_batt,
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=False),
+        now_utc=t0,
+    )
+    assert p_mix.slots[0].mode == BatteryMode.CHARGE
+    assert p_mix.slots[2].mode == BatteryMode.DISCHARGE
+    assert p_mix.slots[2].discharge_kwh > 0.375  # > 1500 W low tier -> uses 2-tier house discharge!
+
+    # 3b. 2-tier balancing_hard with eta_c_high < rte MUST stay feasible (never None shadow price)
+    hb_2t = build_plan(
+        price_slots=_make_slots([0.10] * 24, start=t0),
+        pv_forecast={},
+        current_soc_pct=12.0,
+        calibration=CalibrationSnapshot(base_load_w=400.0, pv_factor=1.0, measured_rte=0.80),
+        battery_cfg=t2_batt.model_copy(update={"charge_low_tier_w": 800, "charge_high_tier_rte_penalty": 0.08}),
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=False),
+        balancing_hard=True,
+        now_utc=t0,
+    )
+    assert all(s.marginal_energy_value_eur_kwh is not None for s in hb_2t.slots)
+    assert max(s.expected_soc_pct for s in hb_2t.slots) >= 99.5
+
+    # 4. Pass 3 balancing_hard after completion: second economic CHARGE block later must NOT be labeled balancing
+    hb_post_spots = [0.10] * 2 + [0.40] * 8 + [0.02] * 4 + [0.40] * 6
+    p_hb_post = build_plan(
+        price_slots=_make_slots(hb_post_spots, start=t0),
+        pv_forecast={},
+        current_soc_pct=96.0,
+        calibration=CalibrationSnapshot(base_load_w=800.0, pv_factor=1.0, measured_rte=0.80),
+        battery_cfg=BatteryConfig(nominal_capacity_kwh=2.0, usable_capacity_kwh=1.5, max_charge_w=800, max_discharge_w=800),
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=False),
+        balancing_hard=True,
+        now_utc=t0,
+    )
+    assert "100% cell balancing active" in p_hb_post.slots[0].reason
+    later_chgs = [s for s in p_hb_post.slots[10:14] if s.mode == BatteryMode.CHARGE]
+    assert later_chgs and all("100% cell balancing active" not in s.reason for s in later_chgs)
+
+    # 5a. Short-horizon balancing_hard shadow prices stay finite and bounded
+    p_hb_short = build_plan(
+        price_slots=_make_slots([0.10] * 4, start=t0),
+        pv_forecast={},
+        current_soc_pct=12.0,
+        calibration=CalibrationSnapshot(base_load_w=400.0, pv_factor=1.0, measured_rte=0.80),
+        battery_cfg=BatteryConfig(max_charge_w=800, max_discharge_w=800),
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=False),
+        balancing_hard=True,
+        now_utc=t0,
+    )
+    assert all(s.marginal_energy_value_eur_kwh is not None and math.isfinite(s.marginal_energy_value_eur_kwh) for s in p_hb_short.slots)
+
+    # 5b. Base LP failure propagates RuntimeError cleanly
+    def _boom(*args, **kwargs):
+        raise RuntimeError("forced base LP failure")
+
+    monkeypatch.setattr(planner_mod, "_solve_lp", _boom)
+    with pytest.raises(RuntimeError, match="forced base LP failure"):
+        build_plan(
+            price_slots=_make_slots([0.10] * 4, start=t0),
+            pv_forecast={},
+            current_soc_pct=50.0,
+            calibration=CalibrationSnapshot(base_load_w=400.0, pv_factor=1.0, measured_rte=0.80),
+            battery_cfg=BatteryConfig(),
+            planner_cfg=PlannerConfig(),
+        )
+    monkeypatch.undo()
+
+    # 6. True finite-perturbation verification of LP shadow price lambda_0 (dCost / dE_init == -lambda_0)
+    def _lp_obj(e_start: float) -> tuple[float, float]:
+        buys = [0.22] * 4 + [0.46] * 4
+        sells = [0.05] * 8
+        loads = [0.15] * 8
+        cg, cpv, dh, de, en, lam = _solve_lp(
+            buy_prices=buys,
+            sell_prices=sells,
+            net_loads_kwh=loads,
+            pv_surpluses_kwh=[0.0] * 8,
+            e_init=e_start,
+            e_max=4.70,
+            max_chg_kwh=0.20,
+            max_dis_kwh=0.20,
+            rte=0.80,
+            degradation=0.02,
+            min_arbitrage_margin=0.01,
+            tie_breaker=0.001,
+            terminal_value=0.18,
+        )
+        cost = sum(
+            (buys[k] + 0.01 + 0.001 + 1e-5 * k) * cg[k]
+            + (0.02 - buys[k] + 0.001 + 1e-5 * k) * dh[k]
+            for k in range(8)
+        ) - 0.18 * en[-1]
+        return float(cost), float(lam[0])
+
+    c0, lam0 = _lp_obj(0.40)
+    c1, _ = _lp_obj(0.41)
+    assert (c0 - c1) / 0.01 == pytest.approx(lam0, abs=1e-4)
+
+    # 7. Input validation & edge cases (rte > 1, pv_factor < 0/NaN, base_load < 0, NaN quantiles, unsorted non-UTC, 825 W cap)
+    for bad_cal in (
+        CalibrationSnapshot(base_load_w=400.0, pv_factor=1.0, measured_rte=1.05),
+        CalibrationSnapshot(base_load_w=400.0, pv_factor=-0.1, measured_rte=0.80),
+        CalibrationSnapshot(base_load_w=400.0, pv_factor=float("nan"), measured_rte=0.80),
+        CalibrationSnapshot(base_load_w=-10.0, pv_factor=1.0, measured_rte=0.80),
+    ):
+        with pytest.raises(ValueError):
+            build_plan(
+                price_slots=_make_slots([0.10] * 4, start=t0),
+                pv_forecast={},
+                current_soc_pct=50.0,
+                calibration=bad_cal,
+                battery_cfg=BatteryConfig(),
+                planner_cfg=PlannerConfig(),
+            )
+
+    # NaN inside load_profile_quantiles falls back cleanly to load_profile_w
+    nan_q_cal = CalibrationSnapshot(
+        base_load_w=400.0,
+        pv_factor=1.0,
+        measured_rte=0.80,
+        load_profile_w={"night": 350.0, "morning": 450.0, "afternoon": 500.0, "evening_peak": 650.0, "late_evening": 450.0},
+        load_profile_quantiles={"morning": {"p25": float("nan"), "p50": 450.0, "p75": 600.0}},
+    )
+    # Unsorted non-UTC (Europe/Amsterdam) slots + non-multiple max_charge_w=825
+    cet = ZoneInfo("Europe/Amsterdam")
+    unsorted_slots = [
+        PriceSlot(
+            (t0 + timedelta(minutes=15 * i)).astimezone(cet),
+            (t0 + timedelta(minutes=15 * (i + 1))).astimezone(cet),
+            0.02 if i < 2 else 0.35,
+            0.15 if i < 2 else 0.55,
+            0.02,
+        )
+        for i in (3, 1, 0, 2)
+    ]
+    p_edge = build_plan(
+        price_slots=unsorted_slots,
+        pv_forecast={},
+        current_soc_pct=12.0,
+        calibration=nan_q_cal,
+        battery_cfg=BatteryConfig(max_charge_w=825, max_discharge_w=825, power_step_w=50),
+        planner_cfg=PlannerConfig(allow_grid_export_arbitrage=False),
+        now_utc=t0,
+    )
+    assert p_edge.horizon_quarters == 4
+    assert p_edge.slots[0].base_load_w == pytest.approx(500.0, abs=0.1)  # 12:00 CEST = afternoon block
+    assert p_edge.slots[0].target_charge_w <= 800 and p_edge.slots[0].target_charge_w % 50 == 0

@@ -690,6 +690,8 @@ def build_plan(
             and fc_entry is not None
             and fc_entry.dni_w_m2 is not None
             and fc_entry.dhi_w_m2 is not None
+            and math.isfinite(fc_entry.dni_w_m2)
+            and math.isfinite(fc_entry.dhi_w_m2)
         ):
             pv_w = predict_pv_multiplane_w(
                 raw_pv,
@@ -713,8 +715,10 @@ def build_plan(
 
     e_max = battery_cfg.usable_capacity_kwh
     e_init = battery_cfg.soc_to_usable_kwh(current_soc_pct)
-    max_chg_kwh = (battery_cfg.max_charge_w / 1000.0) * _QUARTER_HOURS
-    max_dis_kwh = (battery_cfg.max_discharge_w / 1000.0) * _QUARTER_HOURS
+    eff_max_chg_w = battery_cfg.round_power_w(battery_cfg.max_charge_w, battery_cfg.max_charge_w)
+    eff_max_dis_w = battery_cfg.round_power_w(battery_cfg.max_discharge_w, battery_cfg.max_discharge_w)
+    max_chg_kwh = (eff_max_chg_w / 1000.0) * _QUARTER_HOURS
+    max_dis_kwh = (eff_max_dis_w / 1000.0) * _QUARTER_HOURS
     rte = calibration.measured_rte
     deg = battery_cfg.degradation_eur_per_kwh
     tariff = tariff_cfg or TariffConfig()
