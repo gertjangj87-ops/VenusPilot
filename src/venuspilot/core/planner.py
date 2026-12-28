@@ -286,6 +286,7 @@ def _pick_soft_balance_slot(
     peak_slots: set[int] | None = None,
     pv_threshold_kwh: float = 0.025,
     local_days: list[object] | None = None,
+    max_gain_per_slot: float | None = None,
 ) -> int | None:
     """Choose the optimal target slot index for soft 100% balance (using slack if horizon is short).
 
@@ -302,11 +303,11 @@ def _pick_soft_balance_slot(
     if needed_ac_kwh <= 0.02:
         return 0
 
-    max_gain_per_slot = max_chg_kwh * rte
-    if max_gain_per_slot <= 0.0:
+    eff_gain_per_slot = max_gain_per_slot if max_gain_per_slot is not None else (max_chg_kwh * rte)
+    if eff_gain_per_slot <= 0.0:
         return None
 
-    min_slots = math.ceil(needed_ac_kwh / max_gain_per_slot)
+    min_slots = math.ceil((needed_ac_kwh + 1e-6) / eff_gain_per_slot)
     blocked = blocked_grid_charge_slots or set()
     peaks = peak_slots or set()
 
@@ -840,6 +841,10 @@ def build_plan(
         else set()
     )
 
+    max_chg_gain_per_slot = (
+        eta_c_low * p_chg_low_sim + eta_c_high * max(0.0, max_chg_kwh - p_chg_low_sim)
+    )
+
     if balancing_hard:
         # Hard balance (>=14d): charge to 100%, but pause in HOLD during price peaks and EPEX gaps
         # (no grid-charging and no discharging on peaks so progress toward 100% is kept).
@@ -851,8 +856,8 @@ def build_plan(
         if needed_ac <= 0.01:
             # PLAN-7: keep 1 constrained slot during LFP taper so LP does not immediately discharge
             min_slots = 1
-        elif max_chg_kwh * rte > 0.0:
-            min_slots = math.ceil(needed_ac / (max_chg_kwh * rte))
+        elif max_chg_gain_per_slot > 0.0:
+            min_slots = math.ceil((needed_ac + 1e-6) / max_chg_gain_per_slot)
         else:
             min_slots = n + 1  # Cannot charge when max_charge_w == 0; do NOT pretend balance is done
 
@@ -912,59 +917,72 @@ def build_plan(
                 hard_balance_lp_failed = True
                 logger.warning("Short-horizon hard-balance LP failed (%s); applying direct peak-aware balance", exc)
     elif balancing_soft:
-        # Soft balance (7..13d): only constrain if base plan does not already reach 99.5% SoC
-        max_planned_soc = max(battery_cfg.usable_kwh_to_soc(float(e)) for e in e_next)
-        if max_planned_soc < battery_cfg.max_soc_pct - 0.5:
-            needed_ac = max(0.0, e_max - e_init)
-            short_horizon = (max_chg_kwh * rte > 0.0) and (math.ceil(needed_ac / (max_chg_kwh * rte)) > n)
-            soft_blocked_chg = (
-                (soft_peaks | base_blocked_chg)
-                if short_horizon
-                else (base_blocked_chg or None)
-            )
-            bal_slot = _pick_soft_balance_slot(
-                buy_prices,
-                sell_prices,
-                lp_pv_surpluses_kwh,
-                e_init,
-                e_max,
-                max_chg_kwh,
-                rte,
-                blocked_grid_charge_slots=soft_blocked_chg,
-                peak_slots=soft_peaks,
-                pv_threshold_kwh=planner_cfg.mode_threshold_kwh,
-                local_days=local_days,
-            )
-            if bal_slot is not None:
-                try:
-                    c_grid, c_pv, d, d_exp, e_next, shadow_values = _solve_lp(
-                        buy_prices=buy_prices,
-                        sell_prices=sell_prices,
-                        net_loads_kwh=lp_net_loads_kwh,
-                        pv_surpluses_kwh=lp_pv_surpluses_kwh,
-                        e_init=e_init,
-                        e_max=e_max,
-                        max_chg_kwh=max_chg_kwh,
-                        max_dis_kwh=max_dis_kwh,
-                        rte=rte,
-                        degradation=deg,
-                        min_arbitrage_margin=planner_cfg.min_arbitrage_margin_eur,
-                        tie_breaker=planner_cfg.tie_breaker_eur_per_kwh,
-                        terminal_value=terminal_value,
-                        soft_full_at_slot=bal_slot,
-                        soft_balance_penalty=10.0,
-                        blocked_grid_charge_slots=soft_blocked_chg,
-                        blocked_discharge_slots=ev_blocked_dis or None,
-                        blocked_export_slots=blocked_exp,
-                        allow_export=allow_export,
-                        **lp_tier_kwargs,
-                    )
-                    balancing_active = True
-                    soft_balance_target_slot = bal_slot
-                except RuntimeError as exc:
-                    logger.warning("Soft-balance LP failed (%s); keeping base plan", exc)
-        else:
+        # Soft balance (7..13d): check if base plan naturally reaches 99.5% SoC, while preventing
+        # 13:05 tomorrow-procrastination when today already has feasible PV + room for 100%, and
+        # always setting `soft_balance_target_slot` so Pass 1.5/2/2.5 protect the trajectory.
+        first_full_idx = next(
+            (i for i, e in enumerate(e_next) if battery_cfg.usable_kwh_to_soc(float(e)) >= battery_cfg.max_soc_pct - 0.5),
+            None,
+        )
+        needed_ac = max(0.0, e_max - e_init)
+        short_horizon = (
+            (max_chg_gain_per_slot > 0.0)
+            and (math.ceil((needed_ac + 1e-6) / max_chg_gain_per_slot) > n)
+        )
+        soft_blocked_chg = (
+            (soft_peaks | base_blocked_chg)
+            if short_horizon
+            else (base_blocked_chg or None)
+        )
+        bal_slot = _pick_soft_balance_slot(
+            buy_prices,
+            sell_prices,
+            lp_pv_surpluses_kwh,
+            e_init,
+            e_max,
+            max_chg_kwh,
+            rte,
+            blocked_grid_charge_slots=soft_blocked_chg,
+            peak_slots=soft_peaks,
+            pv_threshold_kwh=planner_cfg.mode_threshold_kwh,
+            local_days=local_days,
+            max_gain_per_slot=max_chg_gain_per_slot,
+        )
+        if first_full_idx is not None and (
+            local_days[first_full_idx] == local_days[0]
+            or bal_slot is None
+            or local_days[bal_slot] != local_days[0]
+        ):
             balancing_active = True
+            soft_balance_target_slot = first_full_idx
+        elif bal_slot is not None:
+            try:
+                c_grid, c_pv, d, d_exp, e_next, shadow_values = _solve_lp(
+                    buy_prices=buy_prices,
+                    sell_prices=sell_prices,
+                    net_loads_kwh=lp_net_loads_kwh,
+                    pv_surpluses_kwh=lp_pv_surpluses_kwh,
+                    e_init=e_init,
+                    e_max=e_max,
+                    max_chg_kwh=max_chg_kwh,
+                    max_dis_kwh=max_dis_kwh,
+                    rte=rte,
+                    degradation=deg,
+                    min_arbitrage_margin=planner_cfg.min_arbitrage_margin_eur,
+                    tie_breaker=planner_cfg.tie_breaker_eur_per_kwh,
+                    terminal_value=terminal_value,
+                    soft_full_at_slot=bal_slot,
+                    soft_balance_penalty=10.0,
+                    blocked_grid_charge_slots=soft_blocked_chg,
+                    blocked_discharge_slots=ev_blocked_dis or None,
+                    blocked_export_slots=blocked_exp,
+                    allow_export=allow_export,
+                    **lp_tier_kwargs,
+                )
+                balancing_active = True
+                soft_balance_target_slot = bal_slot
+            except RuntimeError as exc:
+                logger.warning("Soft-balance LP failed (%s); keeping base plan", exc)
 
     # First pass: classify each quarter into raw mode + charge/discharge power
     thresh = planner_cfg.mode_threshold_kwh
@@ -1301,18 +1319,21 @@ def build_plan(
         )
         if not ((net_loads_kwh[t] < thresh and pv_pred_w_list[t] > 0.0) or p75_can_exceed_pv):
             continue
-        if balancing_hard and t <= hard_balance_end_idx:
+        # If battery cannot absorb PV in HOLD (e.g. FORCE_STANDBY), keep sunny PV-surplus quarters in DISCHARGE
+        # even when starting from an empty battery (min_soc_pct) or during balancing when PV >= Load (`net_load == 0`).
+        force_standby_pv_keep = (not absorbs_pv_in_hold) and (float(c_pv[t]) >= thresh)
+        if balancing_hard and t <= hard_balance_end_idx and not (force_standby_pv_keep and lp_net_loads_kwh[t] <= 1e-6):
             continue
         # PLAN-12: Protect soft-balance trajectory up to target slot from cloud-unmask discharge
-        if soft_balance_target_slot is not None and t <= soft_balance_target_slot:
+        if (
+            soft_balance_target_slot is not None
+            and t <= soft_balance_target_slot
+            and not (force_standby_pv_keep and lp_net_loads_kwh[t] <= 1e-6)
+        ):
             continue
         # PLAN-13: Never unmask HOLD -> DISCHARGE inside active EV lookahead horizon
         if ev_charging and t < ev_horizon_len:
             continue
-
-        # If battery cannot absorb PV in HOLD (e.g. FORCE_STANDBY), keep sunny PV-surplus quarters in DISCHARGE
-        # even when starting from an empty battery (min_soc_pct).
-        force_standby_pv_keep = (not absorbs_pv_in_hold) and (float(c_pv[t]) >= thresh)
 
         soc_start_t = current_soc_pct if t == 0 else expected_socs[t - 1]
         # PLAN-5: Track cumulative extra discharge from earlier Pass-2 unmasks so we stop at empty battery

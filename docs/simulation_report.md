@@ -63,32 +63,32 @@ Comparison across **1-person**, **2-person**, and **4-person** households, **wit
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
 | 1-Person | No PV | **1× 800 W** | € 82 | **€ 68** | € -13 | **+81 €** | 12.8 yr | 146 | 889 / 0 | — |
 | 1-Person | No PV | **1× 2.5 kW** | € 126 | **€ 108** | € -13 | **+121 €** | 11.5 yr | 198 | 1132 / 0 | — |
-| 1-Person | 4 kWp S | **1× 800 W** | € 184 | **€ 162** | € 85 | **+77 €** | 5.7 yr | 238 | 56 / 1364 | 21% → 46% |
-| 1-Person | 4 kWp S | **1× 2.5 kW** | € 224 | **€ 196** | € 85 | **+111 €** | 6.5 yr | 313 | 94 / 1634 | 21% → 45% |
+| 1-Person | 4 kWp S | **1× 800 W** | € 184 | **€ 162** | € 85 | **+77 €** | 5.7 yr | 242 | 59 / 1362 | 21% → 45% |
+| 1-Person | 4 kWp S | **1× 2.5 kW** | € 224 | **€ 196** | € 85 | **+111 €** | 6.5 yr | 315 | 107 / 1637 | 21% → 45% |
 | 2-Person | No PV | **1× 800 W** | € 97 | **€ 80** | € -14 | **+94 €** | 10.8 yr | 179 | 1014 / 0 | — |
 | 2-Person | No PV | **1× 2.5 kW** | € 146 | **€ 125** | € -14 | **+139 €** | 9.9 yr | 241 | 1325 / 0 | — |
-| 2-Person | No PV | **2× 5.0 kW** | € 210 | **€ 179** | € -28 | **+207 €** | 12.8 yr | 178 | 1957 / 0 | — |
-| 2-Person | No PV | **3× 7.5 kW** | € 269 | **€ 226** | € -39 | **+265 €** | 14.5 yr | 159 | 2633 / 0 | — |
-| 2-Person | 4 kWp S | **1× 800 W** | € 217 | **€ 192** | € 128 | **+64 €** | 4.8 yr | 261 | 85 / 1435 | 28% → 58% |
-| 2-Person | 4 kWp S | **1× 2.5 kW** | € 254 | **€ 227** | € 133 | **+94 €** | 5.7 yr | 306 | 106 / 1592 | 28% → 58% |
-| 2-Person | 4 kWp S | **2× 1.6 kW (capped)** | € 310 | **€ 272** | € 154 | **+118 €** | 6.8 yr | 200 | 231 / 2140 | 28% → 63% |
-| 2-Person | 4 kWp S | **2× 5.0 kW** | € 352 | **€ 309** | € 151 | **+158 €** | 7.7 yr | 241 | 411 / 2268 | 28% → 58% |
-| 2-Person | 4 kWp S | **3× 2.4 kW (capped)** | € 355 | **€ 311** | € 165 | **+146 €** | 8.9 yr | 154 | 404 / 2407 | 28% → 63% |
-| 2-Person | 4 kWp S | **3× 7.5 kW** | € 416 | **€ 363** | € 162 | **+201 €** | 9.4 yr | 199 | 921 / 2415 | 28% → 50% |
+| 2-Person | No PV | **2× 5.0 kW** | € 210 | **€ 179** | € -28 | **+207 €** | 12.8 yr | 178 | 1953 / 0 | — |
+| 2-Person | No PV | **3× 7.5 kW** | € 268 | **€ 226** | € -39 | **+265 €** | 14.5 yr | 159 | 2622 / 0 | — |
+| 2-Person | 4 kWp S | **1× 800 W** | € 215 | **€ 190** | € 128 | **+62 €** | 4.9 yr | 260 | 95 / 1424 | 28% → 57% |
+| 2-Person | 4 kWp S | **1× 2.5 kW** | € 254 | **€ 228** | € 133 | **+95 €** | 5.7 yr | 303 | 116 / 1562 | 28% → 58% |
+| 2-Person | 4 kWp S | **2× 1.6 kW (capped)** | € 309 | **€ 271** | € 154 | **+117 €** | 6.8 yr | 200 | 236 / 2122 | 28% → 63% |
+| 2-Person | 4 kWp S | **2× 5.0 kW** | € 352 | **€ 309** | € 151 | **+159 €** | 7.7 yr | 242 | 409 / 2260 | 28% → 58% |
+| 2-Person | 4 kWp S | **3× 2.4 kW (capped)** | € 354 | **€ 311** | € 165 | **+146 €** | 8.9 yr | 154 | 405 / 2392 | 28% → 63% |
+| 2-Person | 4 kWp S | **3× 7.5 kW** | € 417 | **€ 364** | € 162 | **+202 €** | 9.4 yr | 199 | 915 / 2410 | 28% → 50% |
 | 4-Person | No PV | **1× 800 W** | € 112 | **€ 92** | € -15 | **+107 €** | 9.4 yr | 207 | 1207 / 0 | — |
 | 4-Person | No PV | **1× 2.5 kW** | € 171 | **€ 144** | € -15 | **+160 €** | 8.5 yr | 297 | 1667 / 0 | — |
-| 4-Person | 4 kWp S | **1× 800 W** | € 228 | **€ 203** | € 161 | **+42 €** | 4.6 yr | 265 | 190 / 1355 | 38% → 69% |
-| 4-Person | 4 kWp S | **1× 2.5 kW** | € 276 | **€ 246** | € 167 | **+80 €** | 5.3 yr | 330 | 333 / 1517 | 38% → 70% |
-| 4-Person | 4 kWp S | **2× 5.0 kW** | € 369 | **€ 324** | € 196 | **+128 €** | 7.3 yr | 252 | 733 / 2106 | 38% → 69% |
-| 4-Person | 4 kWp S | **3× 7.5 kW** | € 437 | **€ 380** | € 199 | **+180 €** | 8.9 yr | 217 | 1432 / 2247 | 38% → 58% |
+| 4-Person | 4 kWp S | **1× 800 W** | € 228 | **€ 203** | € 161 | **+42 €** | 4.6 yr | 266 | 191 / 1355 | 38% → 69% |
+| 4-Person | 4 kWp S | **1× 2.5 kW** | € 276 | **€ 247** | € 167 | **+80 €** | 5.3 yr | 329 | 330 / 1517 | 38% → 70% |
+| 4-Person | 4 kWp S | **2× 5.0 kW** | € 366 | **€ 321** | € 196 | **+125 €** | 7.4 yr | 251 | 724 / 2105 | 38% → 69% |
+| 4-Person | 4 kWp S | **3× 7.5 kW** | € 437 | **€ 380** | € 199 | **+180 €** | 8.9 yr | 216 | 1438 / 2240 | 38% → 58% |
 
 ### 3.1 Battery Scaling (800 W-Capped vs. Unrestricted) & Payback Analysis
 
 ![Battery Scaling and Simple Payback Period](charts/03_battery_scaling_payback.svg)
 
-- **800 W plug-in vs. 2,500 W unrestricted (1 unit, 2p + 4 kWp PV):** Unrestricted 2.5 kW increases gross cash savings from `€ 217/yr` to `€ 254/yr` (`+37 €/yr`), because it captures cooking/appliance peaks above 800 W and charges faster in narrow negative-price troughs. However, once a `€ 400` dedicated 16 A circuit is included, simple payback shifts from **`4.8 yr`** to **`5.7 yr`** — the 800 W plug-in setup delivers the sharpest ROI per euro invested.
-- **Diminishing returns & multi-unit economics at 2× and 3× batteries:** For a 2-person home with 4 kWp PV, gross savings grow from `€ 217/yr` (1× 800 W) → `€ 352/yr` (2× 5 kW) → `€ 416/yr` (3× 7.5 kW), while CapEx triples and idle draw grows from `8 W` to `24 W` (`~210 kWh/yr` standby overhead). With `EXPORT` trading enabled, VenusPilot strongly outperforms dumb self-consumption even on 2×–3× battery banks (`+158` to `+201 €/yr`) by monetizing midday solar troughs and cheap winter/spring spreads during evening peaks, yet marginal ROI still drops with each extra unit. A **2nd battery** shines primarily for **4-person families** (`€ 228` → `€ 369/yr`, payback `7.3 yr`) or all-electric heat-pump households (Section 5); a **3rd battery** is rarely economical at 2026 Dutch residential loads.
-- **Without solar panels (pure EPEX arbitrage):** Dumb self-consumption loses money (`€ -14/yr`, pure idle draw), while VenusPilot generates positive cash savings (`€ 97/yr` gross, `€ 80/yr` net on 1× 800 W for 2p). Still, pure arbitrage without PV has a much longer payback (`10.8 yr`) than PV-backed self-consumption (`4.8 yr`) because every grid-charged kWh pays energy tax + VAT (`€ 0.1265`) and loses ~19% to RTE.
+- **800 W plug-in vs. 2,500 W unrestricted (1 unit, 2p + 4 kWp PV):** Unrestricted 2.5 kW increases gross cash savings from `€ 215/yr` to `€ 254/yr` (`+40 €/yr`), because it captures cooking/appliance peaks above 800 W and charges faster in narrow negative-price troughs. However, once a `€ 400` dedicated 16 A circuit is included, simple payback shifts from **`4.9 yr`** to **`5.7 yr`** — the 800 W plug-in setup delivers the sharpest ROI per euro invested.
+- **Diminishing returns & multi-unit economics at 2× and 3× batteries:** For a 2-person home with 4 kWp PV, gross savings grow from `€ 215/yr` (1× 800 W) → `€ 352/yr` (2× 5 kW) → `€ 417/yr` (3× 7.5 kW), while CapEx triples and idle draw grows from `8 W` to `24 W` (`~210 kWh/yr` standby overhead). With `EXPORT` trading enabled, VenusPilot strongly outperforms dumb self-consumption even on 2×–3× battery banks (`+159` to `+202 €/yr`) by monetizing midday solar troughs and cheap winter/spring spreads during evening peaks, yet marginal ROI still drops with each extra unit. A **2nd battery** shines primarily for **4-person families** (`€ 228` → `€ 366/yr`, payback `7.4 yr`) or all-electric heat-pump households (Section 5); a **3rd battery** is rarely economical at 2026 Dutch residential loads.
+- **Without solar panels (pure EPEX arbitrage):** Dumb self-consumption loses money (`€ -14/yr`, pure idle draw), while VenusPilot generates positive cash savings (`€ 97/yr` gross, `€ 80/yr` net on 1× 800 W for 2p). Still, pure arbitrage without PV has a much longer payback (`10.8 yr`) than PV-backed self-consumption (`4.9 yr`) because every grid-charged kWh pays energy tax + VAT (`€ 0.1265`) and loses ~19% to RTE.
 
 ## 4. Seasonal Breakdown (Winter, Spring, Summer, Autumn)
 
@@ -96,42 +96,42 @@ Comparison across **1-person**, **2-person**, and **4-person** households, **wit
 
 | Season (30d eq.) | 2p + 4 kWp PV: VP Net | Dumb Net | VP Adv. | PV / Grid Chg | 2p No PV: VP Net | Dumb Net | VP Adv. |
 | :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: |
-| **Winter** | € 10.46 | € 6.43 | **+4.03 €** | 54 / 18 kWh | € 3.79 | € -1.07 | **+4.86 €** |
-| **Spring** | € 20.16 | € 14.29 | **+5.87 €** | 151 / 0 kWh | € 8.66 | € -1.16 | **+9.82 €** |
-| **Summer** | € 17.66 | € 7.07 | **+10.59 €** | 147 / 1 kWh | € 9.56 | € -0.90 | **+10.46 €** |
-| **Autumn** | € 14.96 | € 14.34 | **+0.62 €** | 119 / 9 kWh | € 4.33 | € -1.50 | **+5.83 €** |
+| **Winter** | € 10.48 | € 6.43 | **+4.05 €** | 54 / 18 kWh | € 3.79 | € -1.07 | **+4.86 €** |
+| **Spring** | € 20.12 | € 14.29 | **+5.83 €** | 151 / 1 kWh | € 8.66 | € -1.16 | **+9.82 €** |
+| **Summer** | € 17.01 | € 7.07 | **+9.94 €** | 144 / 1 kWh | € 9.56 | € -0.90 | **+10.46 €** |
+| **Autumn** | € 14.91 | € 14.34 | **+0.57 €** | 119 / 11 kWh | € 4.33 | € -1.50 | **+5.83 €** |
 
 ## 5. Parameter Sensitivity Analysis (Other Relevant Factors)
 
-Each row varies one real-world parameter relative to the reference baseline (**2-Person + 4 kWp South PV + 1× 800 W**, Gross `€ 217/yr`, Net `€ 192/yr`, `261` cycles/yr, Payback `4.8 yr`). *(Note: Heat-pump rows use a 4-person home + 4 kWp PV to represent a realistic Dutch all-electric family house.)*
+Each row varies one real-world parameter relative to the reference baseline (**2-Person + 4 kWp South PV + 1× 800 W**, Gross `€ 215/yr`, Net `€ 190/yr`, `260` cycles/yr, Payback `4.9 yr`). *(Note: Heat-pump rows use a 4-person home + 4 kWp PV to represent a realistic Dutch all-electric family house.)*
 
 ![Parameter Sensitivity Tornado Chart](charts/05_parameter_sensitivity_tornado.svg)
 
 | Sensitivity Scenario | Gross VP (€/yr) | Net VP (€/yr) | Δ Net vs. Base | Net Dumb (€/yr) | VP Adv. (€/yr) | Payback | Cycles/yr | Grid / PV Chg (kWh) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Baseline (2p · 4 kWp S · 1× 800 W)** | € 217 | **€ 192** | 0 € | € 128 | +64 € | 4.8 yr | 261 | 85 / 1435 |
-| 4p + Heat Pump (+2.8 MWh/yr, 2× 5 kW) | € 397 | **€ 349** | +156 € | € 212 | **+137 €** | 6.8 yr | 270 | 1231 / 1801 |
-| EPEX High Volatility (1.5× spreads, 2028+) | € 302 | **€ 275** | +82 € | € 163 | **+111 €** | 3.5 yr | 286 | 183 / 1479 |
-| Wear cost € 0.00/kWh (calendar-life view) | € 219 | **€ 219** | +27 € | € 147 | **+72 €** | 4.8 yr | 276 | 129 / 1474 |
-| PV: 8 kWp South (35° roof) | € 240 | **€ 212** | +20 € | € 127 | **+85 €** | 4.4 yr | 295 | 41 / 1697 |
-| Unscheduled Evening EV (17:30–19:30) | € 233 | **€ 207** | +15 € | € 152 | **+55 €** | 4.5 yr | 275 | 190 / 1411 |
-| Summer Air Conditioning (+850 W hot days) | € 225 | **€ 200** | +8 € | € 133 | **+67 €** | 4.7 yr | 263 | 99 / 1420 |
-| Smart EV (night/midday, grid-chg allowed) | € 206 | **€ 181** | -11 € | € 131 | **+50 €** | 5.1 yr | 264 | 272 / 1289 |
-| Fixed 2027 Tariff (€0.28 buy / €0.05 exp) | € 190 | **€ 171** | -22 € | € 182 | **-11 €** | 5.5 yr | 206 | 85 / 1124 |
-| Export Trading OFF (house-only LP) | € 190 | **€ 170** | -22 € | € 128 | **+42 €** | 5.5 yr | 205 | 84 / 1125 |
-| PV: 4 kWp East-West (15° roof) | € 189 | **€ 166** | -26 € | € 102 | **+64 €** | 5.6 yr | 239 | 120 / 1279 |
-| Wear cost € 0.06/kWh (conservative) | € 207 | **€ 142** | -50 € | € 91 | **+51 €** | 5.1 yr | 229 | 50 / 1300 |
-| EPEX Low Volatility (0.6× spreads) | € 153 | **€ 131** | -61 € | € 100 | **+31 €** | 6.9 yr | 232 | 42 / 1321 |
+| **Baseline (2p · 4 kWp S · 1× 800 W)** | € 215 | **€ 190** | 0 € | € 128 | +62 € | 4.9 yr | 260 | 95 / 1424 |
+| 4p + Heat Pump (+2.8 MWh/yr, 2× 5 kW) | € 396 | **€ 349** | +158 € | € 212 | **+137 €** | 6.8 yr | 270 | 1229 / 1801 |
+| EPEX High Volatility (1.5× spreads, 2028+) | € 301 | **€ 275** | +84 € | € 163 | **+111 €** | 3.5 yr | 285 | 186 / 1474 |
+| Wear cost € 0.00/kWh (calendar-life view) | € 218 | **€ 218** | +28 € | € 147 | **+71 €** | 4.8 yr | 276 | 141 / 1465 |
+| PV: 8 kWp South (35° roof) | € 238 | **€ 210** | +20 € | € 127 | **+83 €** | 4.4 yr | 292 | 40 / 1675 |
+| Unscheduled Evening EV (17:30–19:30) | € 233 | **€ 207** | +17 € | € 152 | **+55 €** | 4.5 yr | 275 | 190 / 1411 |
+| Summer Air Conditioning (+850 W hot days) | € 225 | **€ 200** | +10 € | € 133 | **+67 €** | 4.7 yr | 264 | 104 / 1419 |
+| Smart EV (night/midday, grid-chg allowed) | € 203 | **€ 179** | -12 € | € 131 | **+47 €** | 5.2 yr | 262 | 269 / 1279 |
+| Fixed 2027 Tariff (€0.28 buy / €0.05 exp) | € 190 | **€ 171** | -20 € | € 182 | **-11 €** | 5.5 yr | 206 | 83 / 1123 |
+| Export Trading OFF (house-only LP) | € 186 | **€ 167** | -24 € | € 128 | **+39 €** | 5.7 yr | 203 | 94 / 1105 |
+| PV: 4 kWp East-West (15° roof) | € 185 | **€ 163** | -27 € | € 102 | **+61 €** | 5.7 yr | 237 | 122 / 1267 |
+| Wear cost € 0.06/kWh (conservative) | € 208 | **€ 144** | -46 € | € 91 | **+53 €** | 5.0 yr | 229 | 48 / 1293 |
+| EPEX Low Volatility (0.6× spreads) | € 153 | **€ 132** | -59 € | € 100 | **+31 €** | 6.8 yr | 233 | 44 / 1320 |
 
 ### Key Sensitivity Insights
 
-1. **Degradation hurdle (`€ 0.00` vs `€ 0.02` default vs `€ 0.06/kWh`):** Because an LFP battery running `~261` cycles/yr hits calendar age (~10–15 yr) well before cycle exhaustion (6,000 cycles), the default `€ 0.02/kWh` captures profitable autumn/winter spreads (`€ 217/yr` gross, `€ 192/yr` net, payback `4.8 yr`). Raising the hurdle to `€ 0.06/kWh` reduces gross cash savings to `€ 207/yr` (`229` cycles/yr), while `€ 0.00/kWh` reaches `€ 219/yr` (`276` cycles/yr).
-2. **EPEX volatility is the single biggest market lever:** Moving from low volatility (`0.6×`, Net `€ 131/yr`) to high 2028+ renewable volatility (`1.5×`, Net `€ 275/yr`, Gross `€ 302/yr`) dramatically expands both arbitrage and negative-price PV avoidance.
-3. **Fixed 2027 contract vs. Dynamic 2027:** Under a flat `€ 0.28` buy / `€ 0.05` net export contract, pure PV self-consumption earns `€ 190/yr` gross (`€ 171/yr` net, payback `5.5 yr`). The `-11 €/yr` delta vs. Dumb and `85 kWh/yr` grid charge come from VenusPilot's periodic 7-day LFP cell balancing in winter (which the dumb baseline does not model); on a flat contract with zero intraday spread, pure AstraMeter self-consumption is sufficient without EPEX scheduling.
-4. **Smart EV vs. Evening EV (peak-aware `EV_PAUSE`):** With **Smart EV** charging in cheap night/midday hours, VenusPilot beats dumb self-consumption by **`+50 €/yr`** (`EV_PAUSE` prevents draining the home battery during cheap hours). On **unscheduled evening EV plug-ins**, peak-aware `EV_PAUSE` allows discharging during top-quartile peaks when cheap/PV refill follows, achieving **`+55 €/yr`** over dumb self-consumption.
-5. **Heat pump + multi-battery synergy:** A 4-person all-electric heat-pump home achieves **`€ 397/yr` gross** (`€ 349/yr` net, payback **`6.8 yr`**) on 2× unrestricted Venus E (10.24 kWh / 5 kW), because winter heat-pump demand absorbs every stored kWh during peak tariff hours.
-6. **East-West PV & Summer AC:** A `4 kWp East-West` roof yields slightly lower battery savings (`€ 166/yr`) because more solar is consumed directly without storage (`35%` vs `28%` direct self-consumption), while summer afternoon AC (`€ 200/yr`) consumes midday PV directly.
-7. **Grid Export Trading (`EXPORT` mode, `allow_grid_export_arbitrage: true`):** Enabling active Force Discharge export adds **`+22 €/yr`** net (`+27 €/yr` gross, `273 kWh/yr` exported on 1× 800 W, shrinking payback from `5.5 yr` to `4.8 yr`). Most upside comes from solar time-shifting on negative midday troughs toward evening peaks (plus rare Dunkelflaute peaks like `stress_extreme`, `8.5 kWh` in 30d).
+1. **Degradation hurdle (`€ 0.00` vs `€ 0.02` default vs `€ 0.06/kWh`):** Because an LFP battery running `~260` cycles/yr hits calendar age (~10–15 yr) well before cycle exhaustion (6,000 cycles), the default `€ 0.02/kWh` captures profitable autumn/winter spreads (`€ 215/yr` gross, `€ 190/yr` net, payback `4.9 yr`). Raising the hurdle to `€ 0.06/kWh` reduces gross cash savings to `€ 208/yr` (`229` cycles/yr), while `€ 0.00/kWh` reaches `€ 218/yr` (`276` cycles/yr).
+2. **EPEX volatility is the single biggest market lever:** Moving from low volatility (`0.6×`, Net `€ 132/yr`) to high 2028+ renewable volatility (`1.5×`, Net `€ 275/yr`, Gross `€ 301/yr`) dramatically expands both arbitrage and negative-price PV avoidance.
+3. **Fixed 2027 contract vs. Dynamic 2027:** Under a flat `€ 0.28` buy / `€ 0.05` net export contract, pure PV self-consumption earns `€ 190/yr` gross (`€ 171/yr` net, payback `5.5 yr`). The `-11 €/yr` delta vs. Dumb and `83 kWh/yr` grid charge come from VenusPilot's periodic 7-day LFP cell balancing in winter (which the dumb baseline does not model); on a flat contract with zero intraday spread, pure AstraMeter self-consumption is sufficient without EPEX scheduling.
+4. **Smart EV vs. Evening EV (peak-aware `EV_PAUSE`):** With **Smart EV** charging in cheap night/midday hours, VenusPilot beats dumb self-consumption by **`+47 €/yr`** (`EV_PAUSE` prevents draining the home battery during cheap hours). On **unscheduled evening EV plug-ins**, peak-aware `EV_PAUSE` allows discharging during top-quartile peaks when cheap/PV refill follows, achieving **`+55 €/yr`** over dumb self-consumption.
+5. **Heat pump + multi-battery synergy:** A 4-person all-electric heat-pump home achieves **`€ 396/yr` gross** (`€ 349/yr` net, payback **`6.8 yr`**) on 2× unrestricted Venus E (10.24 kWh / 5 kW), because winter heat-pump demand absorbs every stored kWh during peak tariff hours.
+6. **East-West PV & Summer AC:** A `4 kWp East-West` roof yields slightly lower battery savings (`€ 163/yr`) because more solar is consumed directly without storage (`35%` vs `28%` direct self-consumption), while summer afternoon AC (`€ 200/yr`) consumes midday PV directly.
+7. **Grid Export Trading (`EXPORT` mode, `allow_grid_export_arbitrage: true`):** Enabling active Force Discharge export adds **`+24 €/yr`** net (`+29 €/yr` gross, `282 kWh/yr` exported on 1× 800 W, shrinking payback from `5.7 yr` to `4.9 yr`). Most upside comes from solar time-shifting on negative midday troughs toward evening peaks (plus rare Dunkelflaute peaks like `stress_extreme`, `8.5 kWh` in 30d).
 
 ## 6. 30-Day Stress Tests, Calibration Convergence & 15-Minute Dispatch Traces
 
@@ -141,17 +141,17 @@ To verify closed-loop controller safety and live SQLite calibration convergence 
 
 | Stress Scenario (30d) | Net Dumb | Net VP | VP Adv. | Switches/day | CHARGE / HOLD / DIS / EXP / EV | Balance (100% / pauses) | End of 30d (`night` / `pv_f` / `RTE`) |
 | :--- | ---: | ---: | ---: | ---: | :---: | :---: | :---: |
-| **1. Winter** | € 5.89 | **€ 9.16** | **+3.27 €** | 6.5 | 5.0% / 75.7% / 19.3% / 0.1% / 0.0% | 4x / 0q | `203W` / `0.905` / `80.2%` |
-| **2. Summer** | € 6.15 | **€ 16.75** | **+10.60 €** | 6.7 | 0.3% / 30.1% / 58.6% / 10.9% / 0.0% | 4x / 0q | `148W` / `0.894` / `80.2%` |
-| **3. Extreme** | € 8.92 | **€ 27.27** | **+18.35 €** | 12.9 | 17.6% / 52.0% / 24.7% / 5.5% / 0.3% | 4x / 0q | `190W` / `0.906` / `80.2%` |
-| **4. Day-14 Hard-Balance Stress Test** | € 3.09 | **€ 15.07** | **+11.98 €** | 13.5 | 18.9% / 50.3% / 30.2% / 0.6% / 0.0% | 4x / 10q | `200W` / `0.886` / `80.2%` |
+| **1. Winter** | € 5.89 | **€ 9.17** | **+3.28 €** | 6.5 | 4.9% / 76.3% / 18.7% / 0.1% / 0.0% | 4x / 0q | `203W` / `0.905` / `80.2%` |
+| **2. Summer** | € 6.15 | **€ 16.76** | **+10.62 €** | 6.8 | 0.4% / 32.5% / 56.2% / 10.9% / 0.0% | 4x / 0q | `148W` / `0.894` / `80.2%` |
+| **3. Extreme** | € 8.92 | **€ 27.26** | **+18.34 €** | 12.7 | 17.5% / 52.8% / 23.9% / 5.5% / 0.3% | 4x / 0q | `190W` / `0.906` / `80.2%` |
+| **4. Day-14 Hard-Balance Stress Test** | € 3.09 | **€ 15.07** | **+11.98 €** | 13.5 | 18.9% / 50.4% / 30.2% / 0.6% / 0.0% | 4x / 10q | `200W` / `0.886` / `80.2%` |
 
 ### 1. Winter — Calibrated January (2p + 4 kWp, cold-start calibration)
 
 Realistic January mix of windy low-spread days, normal winter days, and cold evening peaks (~110 kWh PV). Cold-starts calibration from defaults to verify live convergence.
 
-- **Financials (30d):** No-battery bill `€ 47.84` → Dumb net `€ 5.89` → **VenusPilot net `€ 9.16`** (gross `€ 10.35`, VP advantage **`+3.27 €`**).
-- **Switching & 13:15 jump:** `6.5` switches/day (`196` total, `7/30` immediate flips at 13:15). Zero anomalies.
+- **Financials (30d):** No-battery bill `€ 47.84` → Dumb net `€ 5.89` → **VenusPilot net `€ 9.17`** (gross `€ 10.35`, VP advantage **`+3.28 €`**).
+- **Switching & 13:15 jump:** `6.5` switches/day (`194` total, `6/30` immediate flips at 13:15). Zero anomalies.
 
 <details>
 <summary>Sample day trace (day 24, every 2 hours) — click to expand</summary>
@@ -162,10 +162,10 @@ Realistic January mix of windy low-spread days, normal winter days, and cold eve
 | 02:00 | € 0.253 | € 0.104 | 0 | 245 | `HOLD` | +0 | 26% | Hold — value € 0.30/kWh (charge < € 0.23, dis > € 0.32) |
 | 04:00 | € 0.245 | € 0.098 | 0 | 196 | `HOLD` | +0 | 28% | Hold — value € 0.30/kWh (charge < € 0.23, dis > € 0.32) |
 | 06:00 | € 0.260 | € 0.111 | 0 | 261 | `HOLD` | +0 | 28% | Hold — value € 0.30/kWh (charge < € 0.23, dis > € 0.32) |
-| 08:00 | € 0.370 | € 0.201 | 0 | 356 | `DISCHARGE` | -356 | 22% | Self-consumption — expensive quarter (€ 0.37/kWh) |
+| 08:00 | € 0.370 | € 0.201 | 0 | 356 | `DISCHARGE` | -356 | 23% | Self-consumption — expensive quarter (€ 0.37/kWh) |
 | 10:00 | € 0.280 | € 0.161 | 232 | 140 | `HOLD` | +93 | 17% | Hold — value € 0.30/kWh (charge < € 0.23, dis > € 0.32) |
 | 12:00 | € 0.237 | € 0.122 | 706 | 158 | `HOLD` | +548 | 27% | Hold — absorbing free PV surplus |
-| 14:00 | € 0.213 | € 0.101 | 500 | 154 | `CHARGE` | +800 | 48% | Cheap grid charge (€ 0.21) for peak (€ 0.46) |
+| 14:00 | € 0.213 | € 0.101 | 500 | 154 | `CHARGE` | +800 | 49% | Cheap grid charge (€ 0.21) for peak (€ 0.46) |
 | 16:00 | € 0.280 | € 0.162 | 120 | 255 | `HOLD` | +0 | 58% | Hold — value € 0.29/kWh (charge < € 0.22, dis > € 0.31) |
 | 18:00 | € 0.433 | € 0.254 | 0 | 718 | `DISCHARGE` | -718 | 45% | Self-consumption — expensive quarter (€ 0.43/kWh) |
 | 20:00 | € 0.400 | € 0.226 | 0 | 352 | `DISCHARGE` | -352 | 25% | Self-consumption — expensive quarter (€ 0.40/kWh) |
@@ -177,8 +177,8 @@ Realistic January mix of windy low-spread days, normal winter days, and cold eve
 
 Realistic Dutch July PV (~495 kWh/mo) with weekend/sunny negative midday EPEX troughs (Zonnebonus 2027 daylight export, unclamped negative prices) and evening self-consumption.
 
-- **Financials (30d):** No-battery bill `€ -5.60` → Dumb net `€ 6.15` → **VenusPilot net `€ 16.75`** (gross `€ 19.06`, VP advantage **`+10.60 €`**).
-- **Switching & 13:15 jump:** `6.7` switches/day (`202` total, `5/30` immediate flips at 13:15). Zero anomalies.
+- **Financials (30d):** No-battery bill `€ -5.60` → Dumb net `€ 6.15` → **VenusPilot net `€ 16.76`** (gross `€ 19.06`, VP advantage **`+10.62 €`**).
+- **Switching & 13:15 jump:** `6.8` switches/day (`203` total, `4/30` immediate flips at 13:15). Zero anomalies.
 
 <details>
 <summary>Sample day trace (day 13, every 2 hours) — click to expand</summary>
@@ -204,9 +204,9 @@ Realistic Dutch July PV (~495 kWh/mo) with weekend/sunny negative midday EPEX tr
 
 First 15 days heavy North Sea windstorms (spot down to € -0.18 bare); last 15 days cold Dunkelflaute with evening peaks above € 0.65 all-in, plus 6 unscheduled evening EV sessions.
 
-- **Financials (30d):** No-battery bill `€ 117.48` → Dumb net `€ 8.92` → **VenusPilot net `€ 27.27`** (gross `€ 29.21`, VP advantage **`+18.35 €`**).
+- **Financials (30d):** No-battery bill `€ 117.48` → Dumb net `€ 8.92` → **VenusPilot net `€ 27.26`** (gross `€ 29.19`, VP advantage **`+18.34 €`**).
 - **EV protection:** Dumb drained `1.98 kWh` into the EV; VenusPilot blocked gray-hour EV drain and selectively discharged `9.77 kWh` only during extreme top-quartile peaks via peak-aware `EV_PAUSE` (`ev_allow_peak_discharge: true`).
-- **Switching & 13:15 jump:** `12.9` switches/day (`387` total, `4/30` immediate flips at 13:15). Zero anomalies.
+- **Switching & 13:15 jump:** `12.7` switches/day (`380` total, `4/30` immediate flips at 13:15). Zero anomalies.
 
 <details>
 <summary>Sample day trace (day 17, every 2 hours) — click to expand</summary>
