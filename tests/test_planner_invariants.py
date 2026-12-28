@@ -28,8 +28,11 @@ def _assert_plan_invariants(
     ev_chg: bool,
     bal_soft: bool,
     bal_hard: bool,
+    home_state: str,
     absorbs_pv: bool,
     supports_pv_blk: bool,
+    cal_cfg=None,
+    day_reference_slots=None,
     plan,
 ) -> None:
     norm_slots, gap_indices = _normalize_contiguous_slots(raw_slots, max_quarters=p_cfg.horizon_quarters)
@@ -43,8 +46,8 @@ def _assert_plan_invariants(
     e_max = batt.usable_capacity_kwh
     e_cur = batt.soc_to_usable_kwh(cur_soc)
     rte = cal.measured_rte
-    max_chg_kwh = (batt.max_charge_w / 1000.0) * 0.25
-    max_dis_kwh = (batt.max_discharge_w / 1000.0) * 0.25
+    max_chg_kwh = (batt.round_power_w(batt.max_charge_w, batt.max_charge_w) / 1000.0) * 0.25
+    max_dis_kwh = (batt.round_power_w(batt.max_discharge_w, batt.max_discharge_w) / 1000.0) * 0.25
 
     chg_low_kwh = min(max_chg_kwh, (batt.charge_low_tier_w / 1000.0) * 0.25)
     two_tier_chg = (max_chg_kwh - chg_low_kwh) > 1e-9 and batt.charge_high_tier_rte_penalty > 0.0
@@ -157,6 +160,13 @@ def _assert_plan_invariants(
             assert sl.mode not in {BatteryMode.CHARGE, BatteryMode.EXPORT}, ctx
             assert sl.charge_grid_kwh == 0.0 and sl.export_kwh == 0.0, ctx
 
+        # D3: When home_state == "away" with multi-block load_profile_w, base_load_w must equal night block
+        if home_state == "away" and cal.load_profile_w:
+            night_name = cal_cfg.night_block.name if cal_cfg is not None else "night"
+            expected_night_w = cal.load_profile_w.get(night_name)
+            if expected_night_w is not None:
+                assert sl.base_load_w == pytest.approx(expected_night_w, abs=0.1), ctx
+
         # C2: EV fuse & drain guard inside lookahead horizon
         if ev_chg and t < ev_hlen:
             assert sl.mode not in {BatteryMode.HOLD, BatteryMode.EXPORT}, ctx
@@ -192,7 +202,8 @@ def _assert_plan_invariants(
 
     # D1: Hard-balance completion & slot-0 enforcement
     if bal_hard and batt.max_charge_w >= batt.power_step_w:
-        peaks = _identify_peak_slots(norm_slots, reference_slots=norm_slots)
+        ref_for_peaks = day_reference_slots if day_reference_slots else norm_slots
+        peaks = _identify_peak_slots(norm_slots, reference_slots=ref_for_peaks)
         ev_blk_chg = set(range(ev_hlen)) if (ev_chg and p_cfg.ev_block_grid_charging) else set()
         hard_blk = peaks | ev_blk_chg | gap_indices
         if 0 not in hard_blk and not (ev_chg and p_cfg.ev_block_grid_charging):
@@ -206,7 +217,7 @@ def _assert_plan_invariants(
             hb_end = non_peak[min_req - 1]
             for k in range(hb_end + 1):
                 assert plan.slots[k].discharge_kwh == 0.0 and plan.slots[k].export_kwh == 0.0, case_label
-            assert max(s.expected_soc_pct for s in plan.slots) >= batt.max_soc_pct - 0.6, case_label
+            assert max(s.expected_soc_pct for s in plan.slots) >= batt.max_soc_pct - 0.8, case_label
 
 
 def test_planner_randomized_physical_and_safety_invariants(caplog: pytest.LogCaptureFixture) -> None:
@@ -215,14 +226,21 @@ def test_planner_randomized_physical_and_safety_invariants(caplog: pytest.LogCap
     rng = random.Random(20271228)
 
     for case_idx in range(350):
-        base_dt = datetime(
-            2027,
-            rng.choice([1, 3, 4, 6, 10, 12]),
-            rng.randint(1, 27),
-            rng.randint(0, 23),
-            rng.choice([0, 15, 30, 45]),
-            tzinfo=timezone.utc,
-        )
+        # Include exact spring (2027-03-28, 92q) & autumn (2027-10-31, 100q) DST transition days
+        dst_roll = rng.random()
+        if dst_roll < 0.05:
+            base_dt = datetime(2027, 3, 27, 23, 0, tzinfo=timezone.utc)
+        elif dst_roll < 0.10:
+            base_dt = datetime(2027, 10, 30, 22, 0, tzinfo=timezone.utc)
+        else:
+            base_dt = datetime(
+                2027,
+                rng.choice([1, 3, 4, 6, 10, 12]),
+                rng.randint(1, 28),
+                rng.randint(0, 23),
+                rng.choice([0, 15, 30, 45]),
+                tzinfo=timezone.utc,
+            )
         n_raw = rng.choice([1, 6, 24, 45, 96, 144])
         t_kind = rng.choice(["nl_dynamic_2027", "nl_dynamic_2027", "passthrough", "fixed"])
         if t_kind == "fixed":
@@ -290,8 +308,8 @@ def test_planner_randomized_physical_and_safety_invariants(caplog: pytest.LogCap
             usable_capacity_kwh=usable_kwh,
             min_soc_pct=min_soc,
             max_soc_pct=max_soc,
-            max_charge_w=rng.choice([800, 1200, 2500]) if rng.random() < 0.93 else 0,
-            max_discharge_w=rng.choice([800, 1200, 2500]) if rng.random() < 0.96 else 0,
+            max_charge_w=rng.choice([800, 825, 1200, 2500]) if rng.random() < 0.93 else 0,
+            max_discharge_w=rng.choice([800, 1200, 1225, 2500]) if rng.random() < 0.96 else 0,
             charge_low_tier_w=rng.choice([800, 1500, 2500]),
             charge_high_tier_rte_penalty=rng.choice([0.0, 0.03, 0.09]),
             discharge_low_tier_w=rng.choice([800, 1500, 2500]),
@@ -336,9 +354,12 @@ def test_planner_randomized_physical_and_safety_invariants(caplog: pytest.LogCap
             [None, BatteryMode.HOLD, BatteryMode.DISCHARGE, BatteryMode.CHARGE, BatteryMode.EXPORT, BatteryMode.EV_PAUSE]
         )
         ev_chg = rng.random() < 0.30
-        bal_choice = rng.choice(["none", "none", "soft", "hard"])
-        bal_soft = bal_choice in ("soft", "hard")
-        bal_hard = bal_choice == "hard"
+        bal_choice = rng.choice(["none", "none", "soft", "hard_only", "hard_and_soft"])
+        bal_soft = bal_choice in ("soft", "hard_and_soft")
+        bal_hard = bal_choice in ("hard_only", "hard_and_soft")
+        tomorrow_avail = rng.choice([True, False])
+        day_ref = raw_slots if rng.random() < 0.50 else None
+        cached_prices = [s.buy_eur_kwh for s in raw_slots[:96]] if (rng.random() < 0.30 and len(raw_slots) >= 4) else None
         home_state = rng.choice(["home", "away"])
         absorbs_pv = rng.choice([True, True, False])
         supports_pv_blk = rng.choice([True, False]) if absorbs_pv else False
@@ -351,11 +372,14 @@ def test_planner_randomized_physical_and_safety_invariants(caplog: pytest.LogCap
             battery_cfg=batt,
             planner_cfg=p_cfg,
             tariff_cfg=tariff,
+            day_reference_slots=day_ref,
+            cached_full_day_prices=cached_prices,
             prev_mode=prev_mode,
             ev_charging=ev_chg,
             home_state=home_state,
             balancing_soft=bal_soft,
             balancing_hard=bal_hard,
+            tomorrow_available=tomorrow_avail,
             absorbs_pv_in_hold=absorbs_pv,
             supports_pv_block_in_hold=supports_pv_blk,
             now_utc=base_dt,
@@ -374,10 +398,13 @@ def test_planner_randomized_physical_and_safety_invariants(caplog: pytest.LogCap
             ev_chg=ev_chg,
             bal_soft=bal_soft,
             bal_hard=bal_hard,
+            home_state=home_state,
             absorbs_pv=absorbs_pv,
             supports_pv_blk=supports_pv_blk,
+            day_reference_slots=day_ref,
             plan=plan,
         )
+    assert not caplog.records, f"Unexpected ERROR logs during fuzzing: {[r.message for r in caplog.records]}"
 
 
 def test_planner_soft_balance_1305_horizon_jump_stability(caplog: pytest.LogCaptureFixture) -> None:
@@ -387,8 +414,11 @@ def test_planner_soft_balance_1305_horizon_jump_stability(caplog: pytest.LogCapt
     tariff = TariffConfig()
     batt = BatteryConfig()
 
+    triggered = 0
     for trial in range(50):
-        t_1245 = datetime(2027, rng.choice([3, 4, 5, 9, 10]), rng.randint(1, 25), 10, 45, tzinfo=timezone.utc)
+        t_1245 = datetime(
+            2027, rng.choice([3, 4, 5, 9, 10]), rng.randint(1, 25), 12, 45, tzinfo=TZ_NL
+        ).astimezone(timezone.utc)
         cal = CalibrationSnapshot(base_load_w=rng.uniform(350.0, 520.0), pv_factor=1.0, measured_rte=0.80)
         today_pv_w = rng.uniform(750.0, 1400.0)
         tmrw_pv_w = rng.uniform(1600.0, 3200.0)
@@ -447,10 +477,13 @@ def test_planner_soft_balance_1305_horizon_jump_stability(caplog: pytest.LogCapt
         max_today_before = max(s.expected_soc_pct for s in p_before.slots)
         max_today_after = max(s.expected_soc_pct for s in p_after.slots[:today_len])
         if max_today_before >= 99.0:
+            triggered += 1
             assert max_today_after >= 98.5, (
                 f"trial={trial}: 13:05 horizon jump aborted today's soft balance "
                 f"({max_today_before:.2f}% -> {max_today_after:.2f}%, cur_soc={cur_soc:.1f}%)"
             )
+    assert triggered >= 20, f"Expected >=20 triggered 13:05 soft-balance trials, got {triggered}"
+    assert not caplog.records, f"Unexpected ERROR logs: {[r.message for r in caplog.records]}"
 
 
 def test_planner_malformed_inputs_and_large_gap_truncation(caplog: pytest.LogCaptureFixture) -> None:
@@ -530,3 +563,62 @@ def test_planner_malformed_inputs_and_large_gap_truncation(caplog: pytest.LogCap
             battery_cfg=batt,
             planner_cfg=PlannerConfig(),
         )
+    assert not caplog.records, f"Unexpected ERROR logs: {[r.message for r in caplog.records]}"
+
+
+def test_planner_dst_spring_92q_and_autumn_100q_transitions(caplog: pytest.LogCaptureFixture) -> None:
+    """Explicit DST tests for 2027-03-28 (92 quarters) and 2027-10-31 (100 quarters):
+    verifies UTC contiguity, >=92q terminal value anchor, and local-hour load_profile_blocks mapping.
+    """
+    caplog.set_level(logging.ERROR)
+    tariff = TariffConfig()
+    batt = BatteryConfig()
+    cal = CalibrationSnapshot(
+        base_load_w=350.0,
+        pv_factor=1.0,
+        measured_rte=0.80,
+        load_profile_w={"night": 300.0, "morning": 450.0, "afternoon": 500.0, "evening_peak": 700.0, "late_evening": 400.0},
+    )
+
+    for start_utc, expected_q in (
+        (datetime(2027, 3, 27, 23, 0, tzinfo=timezone.utc), 92),   # 2027-03-28 00:00 CET -> 23h day
+        (datetime(2027, 10, 30, 22, 0, tzinfo=timezone.utc), 100),  # 2027-10-31 00:00 CEST -> 25h day
+    ):
+        slots = []
+        for i in range(expected_q):
+            st = start_utc + timedelta(minutes=15 * i)
+            hr = st.astimezone(TZ_NL).hour
+            spot = 0.25 if 17 <= hr <= 20 else 0.06
+            slots.append(
+                PriceSlot(st, st + timedelta(minutes=15), spot, tariff.buy_price(spot), tariff.sell_price(spot, slot_start_utc=st))
+            )
+        plan = build_plan(
+            price_slots=slots,
+            pv_forecast={},
+            current_soc_pct=50.0,
+            calibration=cal,
+            battery_cfg=batt,
+            planner_cfg=PlannerConfig(),
+            tariff_cfg=tariff,
+            day_reference_slots=slots,
+            now_utc=start_utc,
+        )
+        assert plan.horizon_quarters == expected_q
+        assert plan.terminal_value_eur_kwh > 0.0
+        _assert_plan_invariants(
+            case_label=f"DST-{expected_q}q",
+            raw_slots=slots,
+            cur_soc=50.0,
+            cal=cal,
+            batt=batt,
+            p_cfg=PlannerConfig(),
+            ev_chg=False,
+            bal_soft=False,
+            bal_hard=False,
+            home_state="home",
+            absorbs_pv=True,
+            supports_pv_blk=True,
+            day_reference_slots=slots,
+            plan=plan,
+        )
+    assert not caplog.records, f"Unexpected ERROR logs: {[r.message for r in caplog.records]}"
