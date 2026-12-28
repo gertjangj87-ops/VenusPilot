@@ -158,6 +158,7 @@
   <div class="status-strip">
     <div>Profile: <strong id="st-profile">—</strong></div>
     <div>Solar PV: <strong id="st-pv">—</strong></div>
+    <div>Limits: <strong id="st-limits">—</strong></div>
     <div>100% balance: <strong id="st-balance">—</strong></div>
   </div>
 
@@ -444,6 +445,16 @@
         const pvTomTxt = pv.tomorrow_pred_kwh != null ? ` · tom ${fmtNum(pv.tomorrow_pred_kwh, 1)} kWh` : "";
         const pvLiveTxt = pv.live_w != null ? `now ${Math.round(pv.live_w)}W · ` : (pv.forecast_now_w != null ? `fcst ${Math.round(pv.forecast_now_w)}W · ` : "");
         document.getElementById("st-pv").textContent = `${pvLiveTxt}today ${pvTodayTxt}${pvTomTxt}`;
+        function fmtTier(maxW, lowW, pen) {
+          if (maxW == null) return "—";
+          const m = Math.round(Number(maxW));
+          const l = lowW != null ? Math.round(Number(lowW)) : m;
+          const p = pen != null ? Number(pen) : 0;
+          if (p > 0 && l < m) return `${l}/${m}W (-${Math.round(p * 100)}%)`;
+          return `${m}W`;
+        }
+        document.getElementById("st-limits").textContent =
+          `Chg ${fmtTier(batt.max_charge_w, batt.charge_low_tier_w, batt.charge_high_tier_rte_penalty)} · Dis ${fmtTier(batt.max_discharge_w, batt.discharge_low_tier_w, batt.discharge_high_tier_rte_penalty)}`;
         document.getElementById("st-balance").textContent =
           sched.days_since_balance != null ? `${fmtNum(sched.days_since_balance, 1)}d ago` : "never";
 

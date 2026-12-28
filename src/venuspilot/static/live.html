@@ -226,6 +226,7 @@
       </table>
     </div>
     <div class="cal-meta">
+      <span>Power limits: <strong id="cal-power">—</strong></span>
       <span>PV factor: <strong id="cal-pv">—</strong></span>
       <span>Measured RTE: <strong id="cal-rte">—</strong></span>
       <span>Last 100% balance: <strong id="cal-bal">—</strong></span>
@@ -472,6 +473,17 @@
           tbody.appendChild(tr);
         }
 
+        const batt = st.battery || {};
+        function fmtTier(maxW, lowW, pen) {
+          if (maxW == null) return "—";
+          const m = Math.round(Number(maxW));
+          const l = lowW != null ? Math.round(Number(lowW)) : m;
+          const p = pen != null ? Number(pen) : 0;
+          if (p > 0 && l < m) return `${l}/${m} W (-${Math.round(p * 100)}%)`;
+          return `${m} W`;
+        }
+        document.getElementById("cal-power").textContent =
+          `Chg ${fmtTier(batt.max_charge_w, batt.charge_low_tier_w, batt.charge_high_tier_rte_penalty)} · Dis ${fmtTier(batt.max_discharge_w, batt.discharge_low_tier_w, batt.discharge_high_tier_rte_penalty)}`;
         document.getElementById("cal-pv").textContent = cal.pv_factor != null ? Number(cal.pv_factor).toFixed(3) : "—";
         document.getElementById("cal-rte").textContent = cal.measured_rte_pct != null ? `${Number(cal.measured_rte_pct).toFixed(1)}%` : "—";
         document.getElementById("cal-bal").textContent = cal.days_since_balance != null ? `${Number(cal.days_since_balance).toFixed(1)}d ago` : "never";
