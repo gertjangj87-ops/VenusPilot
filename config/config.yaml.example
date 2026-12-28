@@ -28,6 +28,11 @@ battery:
   # Separate charge/discharge power limits (Watts, rounded in `power_step_w` steps)
   max_charge_w: 800
   max_discharge_w: 800
+  # Optional 2-tier efficiency (high tier auto-disables when low_tier_w >= max_*_w, e.g. 800 W plug-in)
+  charge_low_tier_w: 1500
+  charge_high_tier_rte_penalty: 0.03     # Extra RTE loss above charge_low_tier_w (0.0 = single-tier)
+  discharge_low_tier_w: 1500
+  discharge_high_tier_rte_penalty: 0.03  # Extra RTE loss above discharge_low_tier_w (0.0 = single-tier)
   # Wear cost per DISCHARGED kWh (€/kWh). Default 0.02 reflects calendar-life-limited LFP;
   # compare 0.02 vs 0.03 or 0.06 on your own history via `cli.py regret --deg 0.03`.
   degradation_eur_per_kwh: 0.02

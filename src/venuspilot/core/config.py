@@ -59,6 +59,11 @@ class BatteryConfig(BaseModel):
     max_soc_pct: float = Field(default=100.0, gt=0.0, le=100.0)
     max_charge_w: int = Field(default=800, ge=0, le=20000)
     max_discharge_w: int = Field(default=800, ge=0, le=20000)
+    # Optional 2-tier piecewise-linear efficiency (high tier auto-disables when low_tier_w >= max_*_w)
+    charge_low_tier_w: int = Field(default=1500, gt=0, le=20000)
+    charge_high_tier_rte_penalty: float = Field(default=0.03, ge=0.0, le=0.30)
+    discharge_low_tier_w: int = Field(default=1500, gt=0, le=20000)
+    discharge_high_tier_rte_penalty: float = Field(default=0.03, ge=0.0, le=0.30)
     degradation_eur_per_kwh: float = Field(default=0.02, ge=0.0)
     power_step_w: int = Field(default=50, ge=1)
 
