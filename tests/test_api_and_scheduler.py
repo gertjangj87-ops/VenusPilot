@@ -1683,3 +1683,74 @@ async def test_manual_override_persists_across_engine_restart(tmp_path) -> None:
         assert engine2.storage.get_state_text("override_json") is None
     finally:
         await engine2.stop()
+
+
+@pytest.mark.asyncio
+async def test_two_tier_api_dashboards_and_simulator_efficiency(tmp_path) -> None:
+    """rc.19/rc.20: 2-tier power settings exposed across /api/status, /api/live, /api/schedule,
+    rendered in /live & /schedule (XSS-free), and reflected in SimulatedBatteryDriver energy integration.
+    """
+    from venuspilot.adapters.batteries.base import ModeCommand
+    from venuspilot.adapters.batteries.simulator.driver import SimulatedBatteryDriver
+    from venuspilot.core.config import BatteryConfig
+
+    settings = Settings()
+    settings.storage.db_path = str(tmp_path / "two_tier.db")
+    settings.modbus.dry_run = True
+    settings.battery = BatteryConfig(
+        type="simulator",
+        max_charge_w=2500,
+        max_discharge_w=1200,
+        charge_low_tier_w=1500,
+        charge_high_tier_rte_penalty=0.03,
+        discharge_low_tier_w=1500,
+        discharge_high_tier_rte_penalty=0.03,
+    )
+
+    engine = VenusPilotEngine(settings)
+    app = create_app(engine, manage_lifecycle=False)
+    client = TestClient(app)
+    try:
+        expected_batt = {
+            "max_charge_w": 2500,
+            "max_discharge_w": 1200,
+            "charge_low_tier_w": 1500,
+            "charge_high_tier_rte_penalty": 0.03,
+            "discharge_low_tier_w": 1500,
+            "discharge_high_tier_rte_penalty": 0.03,
+        }
+        for ep in ("/api/status", "/api/live", "/api/schedule"):
+            body = client.get(ep)
+            assert body.status_code == 200
+            batt_obj = body.json()["battery"]
+            for k, v in expected_batt.items():
+                assert batt_obj[k] == v, f"{ep} battery.{k} mismatch"
+
+        live_html = client.get("/live")
+        assert live_html.status_code == 200
+        assert "cal-power" in live_html.text
+        assert "innerHTML" not in live_html.text
+
+        sched_html = client.get("/schedule")
+        assert sched_html.status_code == 200
+        assert "st-limits" in sched_html.text
+        assert "innerHTML" not in sched_html.text
+    finally:
+        await engine.stop()
+
+    # SimulatedBatteryDriver: charging 15m at 1500 W (low tier, RTE 0.80) vs 2500 W (high tier penalty 0.03)
+    sim_low = SimulatedBatteryDriver(settings.battery, initial_soc_pct=30.0, rte=0.80, idle_loss_w=0.0)
+    sim_high = SimulatedBatteryDriver(settings.battery, initial_soc_pct=30.0, rte=0.80, idle_loss_w=0.0)
+    t0 = datetime(2027, 1, 15, 0, 0, tzinfo=timezone.utc)
+    await sim_low.poll(now_utc=t0, now_mono=0.0)
+    await sim_high.poll(now_utc=t0, now_mono=0.0)
+    await sim_low.apply_mode(ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=1500, target_soc_pct=100))
+    await sim_high.apply_mode(ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=2500, target_soc_pct=100))
+    tel_low = await sim_low.poll(now_utc=t0 + timedelta(minutes=15), now_mono=900.0)
+    tel_high = await sim_high.poll(now_utc=t0 + timedelta(minutes=15), now_mono=900.0)
+    gain_low_per_in = settings.battery.delta_soc_to_usable_kwh(tel_low.soc_raw_pct - 30.0) / tel_low.total_charge_kwh
+    gain_high_per_in = settings.battery.delta_soc_to_usable_kwh(tel_high.soc_raw_pct - 30.0) / tel_high.total_charge_kwh
+    assert gain_low_per_in == pytest.approx(0.80, abs=0.005)
+    # 1500 W @ 0.80 + 1000 W @ 0.77 -> weighted RTE = 0.788
+    assert gain_high_per_in == pytest.approx(0.788, abs=0.005)
+    assert gain_high_per_in < gain_low_per_in
