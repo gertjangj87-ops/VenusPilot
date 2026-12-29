@@ -18,5 +18,5 @@ prices:
   fallback_type: "energyzero_nl"
   options:
     bidding_zone: "NL"
-    timeout_s: 20.0
+    timeout_s: 45.0
 ```
