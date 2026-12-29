@@ -13,7 +13,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import logging
 
-from venuspilot.adapters.batteries.base import BatteryCapabilities
+from venuspilot.adapters.batteries.base import BatteryCapabilities, empty_modbus_stats
 from venuspilot.core.config import BatteryConfig, ModbusConfig, Settings
 from venuspilot.core.models import BatteryMode, BatteryTelemetry
 from venuspilot.core.safety import BalanceMonitor, ModeCommand, SocGlitchFilter
@@ -64,6 +64,9 @@ class TemplateBatteryDriver:
 
     def consume_write_register_calls(self) -> int:
         return 0
+
+    def consume_modbus_stats(self) -> dict[str, int]:
+        return empty_modbus_stats()
 
     def reset_drift_circuit_breaker(self) -> None:
         return None

@@ -1032,3 +1032,596 @@ async def test_hold_pv_passthrough_uses_ram_standby_without_touching_eeprom() ->
     assert written_addrs_exit == {REG_RS485_CONTROL}
     assert REG_MAX_CHARGE_W not in written_addrs_exit
     assert REG_MAX_DISCHARGE_W not in written_addrs_exit
+
+
+# ---------------------------------------------------------------------------
+# Audit hardening tests (DRV-01 .. DRV-08 + concurrency + state-machine fuzzer)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_drv01_incremental_target_soc_and_power_change_rewrites_42010_last() -> None:
+    """DRV-01: On Gen 3 firmware, writing 42011 resets 42010 -> 0; incremental updates MUST re-assert 42010 last."""
+    from venuspilot.adapters.batteries.marstek_venus_e3.driver import EEPROM_REGISTERS
+
+    class _Gen3QuirkClient(_FakeModbusClient):
+        async def write_register(self, address: int, value: int, device_id: int = 1) -> _FakeResp:
+            res = await super().write_register(address, value, device_id=device_id)
+            if address == REG_TARGET_SOC:
+                # Real Marstek Gen 3 firmware quirk: writing 42011 temporarily resets 42010 to 0!
+                self.regs[REG_FORCE_MODE] = FORCE_MODE_STOP
+            return res
+
+    fake = _Gen3QuirkClient()
+    driver = MarstekModbusDriver(
+        ModbusConfig(dry_run=False, readback_delay_s=0.0, readback_retries=1, inter_request_delay_ms=0),
+        BatteryConfig(max_charge_w=2500, max_discharge_w=1200),
+        client=fake,
+    )
+    await driver.poll()
+    ok1, _ = await driver.apply_mode(
+        ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=1500, target_soc_pct=70)
+    )
+    assert ok1 is True
+    assert fake.regs[REG_FORCE_MODE] == FORCE_MODE_CHARGE
+    driver.consume_modbus_stats()
+
+    # 1. Incremental target_soc update (70% -> 85%): MUST write 42011=85 then 42010=1 on attempt 1 (0 EEPROM writes!)
+    fake.writes.clear()
+    ok2, wrote2 = await driver.apply_mode(
+        ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=1500, target_soc_pct=85)
+    )
+    assert ok2 is True and wrote2 is True
+    assert fake.writes == [(REG_TARGET_SOC, 85), (REG_FORCE_MODE, FORCE_MODE_CHARGE)]
+    assert fake.regs[REG_FORCE_MODE] == FORCE_MODE_CHARGE
+    st = driver.consume_modbus_stats()
+    assert st["writes"] == 2 and st["eeprom_writes"] == 0 and st["ram_writes"] == 2
+    assert st["readback_errors"] == 0
+
+    # 2. Incremental 2-tier power update (1500 W -> 2500 W): MUST write 42020=2500 then 42010=1 (0 EEPROM writes!)
+    fake.writes.clear()
+    ok3, wrote3 = await driver.apply_mode(
+        ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=2500, target_soc_pct=85)
+    )
+    assert ok3 is True and wrote3 is True
+    assert fake.writes == [(REG_FORCE_CHARGE_W, 2500), (REG_FORCE_MODE, FORCE_MODE_CHARGE)]
+    assert not any(addr in EEPROM_REGISTERS for addr, _ in fake.writes)
+
+
+@pytest.mark.asyncio
+async def test_drv02_v150_ram_drift_and_readback_retry_preserve_eeprom_registers() -> None:
+    """DRV-02: V150 RAM Force-Mode drop (42010 -> 0) and read-back retry MUST spare matching EEPROM registers."""
+    from venuspilot.adapters.batteries.marstek_venus_e3.driver import EEPROM_REGISTERS
+
+    fake = _FakeModbusClient()
+    driver = MarstekModbusDriver(
+        ModbusConfig(dry_run=False, readback_delay_s=0.0, readback_retries=2, inter_request_delay_ms=0),
+        BatteryConfig(),
+        client=fake,
+    )
+    await driver.poll(now_mono=10.0)
+    cmd = ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=800, target_soc_pct=85)
+    ok, _ = await driver.apply_mode(cmd, now_mono=10.0)
+    assert ok is True
+    driver.consume_modbus_stats()
+
+    # 1. Simulate V150 firmware dropping RAM 42010 -> 0 while EEPROM 44002=800 is untouched
+    fake.regs[REG_FORCE_MODE] = FORCE_MODE_STOP
+    await driver.poll(now_mono=40.0)
+    assert driver.consume_drift() is True
+    assert driver.last_verified_registers == {}
+
+    fake.writes.clear()
+    ok_rec, wrote_rec = await driver.apply_mode(cmd, now_mono=41.0)
+    assert ok_rec is True and wrote_rec is True
+    assert not any(addr in EEPROM_REGISTERS for addr, _ in fake.writes)
+    st = driver.consume_modbus_stats()
+    assert st["eeprom_writes"] == 0
+    assert st["ram_writes"] > 0
+    assert st["drift_events"] == 1
+
+    # 2. Simulate 1st attempt read-back mismatch on RAM 42010 only -> 2nd attempt MUST NOT rewrite EEPROM 44002!
+    class _DropFirstForceClient(_FakeModbusClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.drop_once = True
+
+        async def write_register(self, address: int, value: int, device_id: int = 1) -> _FakeResp:
+            res = await super().write_register(address, value, device_id=device_id)
+            if address == REG_FORCE_MODE and value == FORCE_MODE_CHARGE and self.drop_once:
+                self.drop_once = False
+                self.regs[REG_FORCE_MODE] = FORCE_MODE_STOP
+            return res
+
+    fake2 = _DropFirstForceClient()
+    driver2 = MarstekModbusDriver(
+        ModbusConfig(dry_run=False, readback_delay_s=0.0, readback_retries=2, inter_request_delay_ms=0),
+        BatteryConfig(),
+        client=fake2,
+    )
+    # Seed EEPROM 44002=800 via poll first
+    await driver2.poll(now_mono=10.0)
+    fake2.writes.clear()
+    ok_r, _ = await driver2.apply_mode(cmd, now_mono=20.0)
+    assert ok_r is True
+    assert not any(addr in EEPROM_REGISTERS for addr, _ in fake2.writes)
+    st2 = driver2.consume_modbus_stats()
+    assert st2["eeprom_writes"] == 0
+    assert st2["readback_errors"] == 1
+
+
+@pytest.mark.asyncio
+async def test_drv03_write_exception_and_timeout_open_circuit_breaker_and_clear_cache() -> None:
+    """DRV-03: Modbus write resp.isError() / TimeoutError counts toward 3-failure 60m breaker & clears cache."""
+    import asyncio
+
+    class _ErrResp:
+        registers: list[int] = []
+
+        def isError(self) -> bool:  # noqa: N802
+            return True
+
+    class _FailWriteClient(_FakeModbusClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.return_error_on: set[int] = set()
+            self.cancel_on: int | None = None
+
+        async def write_register(self, address: int, value: int, device_id: int = 1) -> _FakeResp:
+            if self.cancel_on == address:
+                self.cancel_on = None
+                raise asyncio.CancelledError()
+            if address in self.return_error_on:
+                return _ErrResp()  # type: ignore[return-value]
+            return await super().write_register(address, value, device_id=device_id)
+
+    fake = _FailWriteClient()
+    driver = MarstekModbusDriver(
+        ModbusConfig(dry_run=False, readback_delay_s=0.0, readback_retries=1, inter_request_delay_ms=0),
+        BatteryConfig(),
+        client=fake,
+    )
+    await driver.poll(now_mono=10.0)
+    fake.return_error_on.add(REG_FORCE_MODE)
+    cmd = ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=800, target_soc_pct=85)
+
+    # 3 consecutive write IOErrors MUST trip the 60m drift circuit breaker!
+    for i, t in enumerate((100.0, 140.0, 200.0), start=1):
+        with pytest.raises(IOError):
+            await driver.apply_mode(cmd, now_mono=t)
+        assert driver.last_verified_registers == {}
+        assert driver.drift_circuit_open is (i >= 3)
+
+    assert driver.consume_drift_circuit_alert() is True
+    st = driver.consume_modbus_stats()
+    assert st["write_errors"] == 3
+
+    # 4th call within 60m is suppressed cleanly with 0 writes (no exception!)
+    fake.writes.clear()
+    ok4, wrote4 = await driver.apply_mode(cmd, now_mono=300.0)
+    assert ok4 is False and wrote4 is False
+    assert fake.writes == []
+
+    # CancelledError mid-write clears cache & closes socket without tripping circuit breaker
+    driver.reset_drift_circuit_breaker()
+    fake.return_error_on.clear()
+    fake.connected = True
+    await driver.poll(now_mono=400.0)
+    fake.cancel_on = REG_TARGET_SOC
+    with pytest.raises(asyncio.CancelledError):
+        await driver.apply_mode(
+            ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=800, target_soc_pct=90),
+            now_mono=410.0,
+        )
+    assert driver.last_verified_registers == {}
+    assert fake.connected is False
+    assert driver.drift_circuit_open is False
+
+
+@pytest.mark.asyncio
+async def test_drv04_hard_asyncio_timeout_releases_lock_and_validates_uint16() -> None:
+    """DRV-04: Hung connect/read/write hits asyncio.wait_for bound and releases _lock; out-of-range uint16 rejected."""
+    import asyncio
+
+    class _HungClient(_FakeModbusClient):
+        def __init__(self, hang_op: str) -> None:
+            super().__init__()
+            self.hang_op = hang_op
+            if hang_op == "connect":
+                self.connected = False
+
+        async def connect(self) -> bool:
+            if self.hang_op == "connect":
+                await asyncio.sleep(10.0)
+            return await super().connect()
+
+        async def read_holding_registers(self, address: int, count: int = 1, device_id: int = 1) -> _FakeResp:
+            if self.hang_op == "read":
+                await asyncio.sleep(10.0)
+            return await super().read_holding_registers(address, count=count, device_id=device_id)
+
+        async def write_register(self, address: int, value: int, device_id: int = 1) -> _FakeResp:
+            if self.hang_op == "write":
+                await asyncio.sleep(10.0)
+            return await super().write_register(address, value, device_id=device_id)
+
+    # Use minimal valid timeout_s=0.6 -> hard wait_for bound = 1.1s (or override _op_timeout_s via small timeout)
+    for op in ("connect", "read", "write"):
+        fake = _HungClient(op)
+        driver = MarstekModbusDriver(
+            ModbusConfig(dry_run=False, timeout_s=0.6, readback_delay_s=0.0, inter_request_delay_ms=0),
+            BatteryConfig(),
+            client=fake,
+        )
+        # Override timeout to 0.05s via monkey-attribute on cfg for fast test execution
+        driver.cfg = ModbusConfig.model_construct(**{**driver.cfg.model_dump(), "timeout_s": 0.05})
+        # _op_timeout_s has floor 0.5s -> still finishes well under 1s
+        with pytest.raises((asyncio.TimeoutError, TimeoutError)):
+            if op == "write":
+                await driver.apply_mode(ModeCommand(mode=BatteryMode.HOLD))
+            else:
+                await driver.poll()
+        assert driver._lock.locked() is False
+        assert fake.close_calls >= 1
+
+    # uint16 bounds guard in _write_reg
+    fake_ok = _FakeModbusClient()
+    drv_ok = MarstekModbusDriver(ModbusConfig(dry_run=False), BatteryConfig(), client=fake_ok)
+    with pytest.raises(ValueError, match="uint16"):
+        await drv_ok._write_reg(REG_FORCE_CHARGE_W, -1)
+    with pytest.raises(ValueError, match="uint16"):
+        await drv_ok._write_reg(REG_FORCE_CHARGE_W, 70000)
+
+
+@pytest.mark.asyncio
+async def test_drv05_ota_inverter_state_5_suppresses_writes_and_drift_without_breaker() -> None:
+    """DRV-05: Inverter OTA state (35100 == 5) defers writes & drift checks safely without tripping circuit breaker."""
+    fake = _FakeModbusClient()
+    driver = MarstekModbusDriver(
+        ModbusConfig(dry_run=False, readback_delay_s=0.0, inter_request_delay_ms=0),
+        BatteryConfig(),
+        client=fake,
+    )
+    await driver.poll(now_mono=10.0)
+    ok0, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.DISCHARGE), now_mono=10.0)
+    assert ok0 is True
+
+    # Inverter enters OTA (35100 == 5) and temporarily changes 44003 -> 0
+    fake.regs[REG_INVERTER_STATE] = 5
+    fake.regs[REG_MAX_DISCHARGE_W] = 0
+    await driver.poll(now_mono=40.0)
+    assert driver.ota_active is True
+    assert driver.consume_drift() is False
+
+    # apply_mode during OTA returns (False, False) with 0 writes and does NOT open circuit breaker
+    fake.writes.clear()
+    for t in (50.0, 60.0, 70.0, 80.0):
+        ok_ota, wrote_ota = await driver.apply_mode(ModeCommand(mode=BatteryMode.HOLD), now_mono=t)
+        assert ok_ota is False and wrote_ota is False
+    assert fake.writes == []
+    assert driver.drift_circuit_open is False
+
+    # Inverter exits OTA -> normal writes resume immediately
+    fake.regs[REG_INVERTER_STATE] = 1
+    await driver.poll(now_mono=100.0)
+    assert driver.ota_active is False
+    ok_after, wrote_after = await driver.apply_mode(ModeCommand(mode=BatteryMode.HOLD), now_mono=105.0)
+    assert ok_after is True and wrote_after is True
+
+
+@pytest.mark.asyncio
+async def test_drv06_extended_poll_sentinels_zero_batt_v_dc_power_ac_voltage_and_counter_drop() -> None:
+    """DRV-06: Rejects dead-BMS 0.00V, DC int16 sentinel, >350V AC, and sudden 0.0/0.0 kWh counter drop."""
+    fake = _FakeModbusClient()
+    driver = MarstekModbusDriver(
+        ModbusConfig(dry_run=True, inter_request_delay_ms=0),
+        BatteryConfig(),
+        client=fake,
+    )
+    # 1. Valid baseline poll establishes counters (123.45 / 100.00 kWh)
+    tel_ok = await driver.poll(now_mono=10.0)
+    assert tel_ok.battery_voltage_v == pytest.approx(51.20)
+
+    # 2. Dead BMS bus: batt_v = 0.00 V
+    fake.regs[REG_BATT_VOLTAGE] = 0
+    with pytest.raises(ValueError, match="Implausible Modbus telemetry sentinel"):
+        await driver.poll(now_mono=40.0)
+    fake.regs[REG_BATT_VOLTAGE] = 5120
+
+    # 3. DC power sentinel: 0x8000 = -32768 W on 30001
+    fake.regs[REG_BATT_POWER_DC] = 0x8000
+    with pytest.raises(ValueError, match="Implausible Modbus telemetry sentinel"):
+        await driver.poll(now_mono=70.0)
+    fake.regs[REG_BATT_POWER_DC] = 0
+
+    # 4. AC voltage sentinel: 0xFFFF = 6553.5 V on 32200
+    fake.regs[REG_AC_VOLTAGE] = 0xFFFF
+    with pytest.raises(ValueError, match="Implausible Modbus telemetry sentinel"):
+        await driver.poll(now_mono=100.0)
+    fake.regs[REG_AC_VOLTAGE] = 2305
+
+    # 5. Sudden cumulative kWh drop to 0.0 / 0.0 after seeing 123.45 / 100.00 kWh
+    fake.regs[REG_TOTAL_CHARGE_KWH + 1] = 0
+    fake.regs[REG_TOTAL_DISCHARGE_KWH + 1] = 0
+    with pytest.raises(ValueError, match="Implausible Modbus telemetry sentinel"):
+        await driver.poll(now_mono=130.0)
+
+    st = driver.consume_modbus_stats()
+    assert st["poll_errors"] == 4
+
+
+@pytest.mark.asyncio
+async def test_drv07_target_cutoff_satisfied_ignores_2tier_power_change_at_target_soc() -> None:
+    """DRV-07: Changing 2-tier charge/export wattage while already stopped at target_soc does 0 writes."""
+    fake = _FakeModbusClient(auto_reset_force_at_target=True)
+    fake.regs[REG_BATT_SOC] = 85
+    driver = MarstekModbusDriver(
+        ModbusConfig(dry_run=False, readback_delay_s=0.0, inter_request_delay_ms=0),
+        BatteryConfig(max_charge_w=2500, max_discharge_w=1200),
+        client=fake,
+    )
+    await driver.poll(now_mono=10.0)
+    ok1, _ = await driver.apply_mode(
+        ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=2500, target_soc_pct=85),
+        now_mono=15.0,
+    )
+    assert ok1 is True
+    assert fake.regs[REG_FORCE_MODE] == FORCE_MODE_STOP
+
+    # Next quarter shifts charge power 2500 W -> 1500 W with SAME target_soc=85% -> MUST do 0 writes!
+    fake.writes.clear()
+    ok2, wrote2 = await driver.apply_mode(
+        ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=1500, target_soc_pct=85),
+        now_mono=915.0,
+    )
+    assert ok2 is True and wrote2 is False
+    assert fake.writes == []
+
+    # Increasing target_soc 85% -> 95% DOES resume charging!
+    ok3, wrote3 = await driver.apply_mode(
+        ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=1500, target_soc_pct=95),
+        now_mono=930.0,
+    )
+    assert ok3 is True and wrote3 is True
+    assert fake.regs[REG_TARGET_SOC] == 95
+    assert fake.regs[REG_FORCE_MODE] == FORCE_MODE_CHARGE
+
+
+@pytest.mark.asyncio
+async def test_legacy_rs485_after_force_mode_order_across_all_modes() -> None:
+    """Verify `enable_rs485_before_force_mode=False` writes 42010 before 42000=0x55AA for CHARGE/EXPORT/FORCE_STANDBY."""
+    fake = _FakeModbusClient()
+    driver = MarstekModbusDriver(
+        ModbusConfig(
+            dry_run=False,
+            readback_delay_s=0.0,
+            inter_request_delay_ms=0,
+            enable_rs485_before_force_mode=False,
+            neutral_strategy=NeutralStrategy.FORCE_STANDBY,
+        ),
+        BatteryConfig(),
+        client=fake,
+    )
+    # CHARGE
+    ok_c, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=800, target_soc_pct=85))
+    assert ok_c is True
+    addrs_c = [a for a, _ in fake.writes]
+    assert addrs_c.index(REG_FORCE_MODE) < addrs_c.index(REG_RS485_CONTROL)
+    assert addrs_c.index(REG_TARGET_SOC) < addrs_c.index(REG_FORCE_MODE)
+
+    # EXPORT
+    fake.writes.clear()
+    ok_e, _ = await driver.apply_mode(
+        ModeCommand(mode=BatteryMode.EXPORT, discharge_power_w=600, target_soc_pct=20), force=True
+    )
+    assert ok_e is True
+    addrs_e = [a for a, _ in fake.writes]
+    assert addrs_e.index(REG_FORCE_MODE) < addrs_e.index(REG_RS485_CONTROL)
+    assert addrs_e.index(REG_TARGET_SOC) < addrs_e.index(REG_FORCE_MODE)
+
+    # HOLD (FORCE_STANDBY)
+    fake.writes.clear()
+    ok_h, _ = await driver.apply_mode(ModeCommand(mode=BatteryMode.HOLD), force=True)
+    assert ok_h is True
+    assert fake.writes == [(REG_FORCE_MODE, FORCE_MODE_STOP), (REG_RS485_CONTROL, RS485_ENABLE)]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_poll_and_overlapping_apply_mode_ev_pause_serialization() -> None:
+    """MOD-01: Overlapping apply_mode(CHARGE) + poll() + urgent apply_mode(EV_PAUSE) serialize cleanly."""
+    import asyncio
+
+    fake = _FakeModbusClient()
+    driver = MarstekModbusDriver(
+        ModbusConfig(dry_run=False, readback_delay_s=0.05, inter_request_delay_ms=0),
+        BatteryConfig(),
+        client=fake,
+    )
+    await driver.poll()
+
+    t_charge = asyncio.create_task(
+        driver.apply_mode(ModeCommand(mode=BatteryMode.CHARGE, charge_power_w=800, target_soc_pct=85))
+    )
+    await asyncio.sleep(0.01)  # Wait until CHARGE is inside readback_delay_s
+    t_poll = asyncio.create_task(driver.poll())
+    t_ev = asyncio.create_task(driver.apply_mode(ModeCommand(mode=BatteryMode.EV_PAUSE)))
+
+    (ok_c, _), tel_p, (ok_ev, _) = await asyncio.gather(t_charge, t_poll, t_ev)
+    assert ok_c is True
+    assert ok_ev is True
+    assert tel_p.soc_filtered_pct == 50.0
+    assert driver.consume_drift() is False
+    assert fake.regs[REG_MAX_DISCHARGE_W] == 0
+    assert fake.regs[REG_FORCE_MODE] == FORCE_MODE_STOP
+
+
+@pytest.mark.asyncio
+async def test_uint32_energy_counter_high_word_rollover_and_int16_boundaries() -> None:
+    """Verify uint32 high-word rollover (>655.35 kWh) and signed int16 power/current boundaries."""
+    fake = _FakeModbusClient()
+    # 1 * 65536 + 1000 = 66536 -> 665.36 kWh
+    fake.regs[REG_TOTAL_CHARGE_KWH] = 1
+    fake.regs[REG_TOTAL_CHARGE_KWH + 1] = 1000
+    # 2 * 65536 + 500 = 131572 -> 1315.72 kWh
+    fake.regs[REG_TOTAL_DISCHARGE_KWH] = 2
+    fake.regs[REG_TOTAL_DISCHARGE_KWH + 1] = 500
+    fake.regs[REG_AC_POWER] = (-2500) & 0xFFFF
+    fake.regs[REG_BATT_POWER_DC] = (-2650) & 0xFFFF
+    fake.regs[REG_BATT_CURRENT] = (-512) & 0xFFFF  # -51.2 A
+
+    driver = MarstekModbusDriver(
+        ModbusConfig(dry_run=True, ac_power_invert_sign=False, inter_request_delay_ms=0),
+        BatteryConfig(),
+        client=fake,
+    )
+    tel = await driver.poll()
+    assert tel.total_charge_kwh == pytest.approx(665.36)
+    assert tel.total_discharge_kwh == pytest.approx(1315.72)
+    assert tel.ac_power_w == -2500
+    assert tel.battery_power_dc_w == -2650
+    assert tel.battery_current_a == pytest.approx(-51.2)
+
+
+@pytest.mark.asyncio
+async def test_drv08_probe_battery_cli_inter_request_pause_and_restore(monkeypatch, tmp_path) -> None:
+    """DRV-08: _cmd_probe_modbus pauses between writes and restores original registers even on error."""
+    import asyncio
+    from venuspilot.core import cli as cli_mod
+
+    fake = _FakeModbusClient()
+    fake.regs[REG_MAX_DISCHARGE_W] = 1200
+    fake.regs[REG_RS485_CONTROL] = RS485_DISABLE
+    fake.regs[REG_FORCE_MODE] = FORCE_MODE_STOP
+
+    pauses = 0
+    real_sleep = asyncio.sleep
+
+    async def _fast_sleep(_s: float) -> None:
+        await real_sleep(0)
+
+    monkeypatch.setattr(cli_mod.asyncio, "sleep", _fast_sleep)
+
+    orig_init = MarstekModbusDriver.__init__
+
+    def _patched_init(self, modbus_cfg, battery_cfg, *, client=None):
+        orig_init(self, modbus_cfg, battery_cfg, client=fake)
+
+    orig_pause = MarstekModbusDriver._inter_request_pause
+
+    async def _counting_pause(self) -> None:
+        nonlocal pauses
+        pauses += 1
+        await orig_pause(self)
+
+    monkeypatch.setattr(MarstekModbusDriver, "__init__", _patched_init)
+    monkeypatch.setattr(MarstekModbusDriver, "_inter_request_pause", _counting_pause)
+
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        "battery:\n  type: marstek_venus_e3\n  driver:\n    host: 127.0.0.1\n    inter_request_delay_ms: 0\n",
+        encoding="utf-8",
+    )
+    rc = await cli_mod._cmd_probe_modbus(
+        config_path=str(cfg_path),
+        test_neutral=True,
+        test_charge_order=True,
+    )
+    assert rc == 0
+    assert pauses > 10
+    # Original registers restored cleanly!
+    assert fake.regs[REG_MAX_DISCHARGE_W] == 1200
+    assert fake.regs[REG_RS485_CONTROL] == RS485_DISABLE
+    assert fake.regs[REG_FORCE_MODE] == FORCE_MODE_STOP
+
+
+@pytest.mark.asyncio
+async def test_modbus_driver_state_machine_fuzzer_200_steps() -> None:
+    """Deterministic 200-step state-machine fuzzer verifying register truth, EEPROM sparing, and safety invariants."""
+    import random
+    from venuspilot.adapters.batteries.marstek_venus_e3.driver import EEPROM_REGISTERS
+
+    class _RealisticGen3Client(_FakeModbusClient):
+        async def write_register(self, address: int, value: int, device_id: int = 1) -> _FakeResp:
+            res = await super().write_register(address, value, device_id=device_id)
+            if address == REG_TARGET_SOC:
+                self.regs[REG_FORCE_MODE] = FORCE_MODE_STOP
+            return res
+
+    rng = random.Random(20261229)
+    fake = _RealisticGen3Client(auto_reset_force_at_target=True)
+    driver = MarstekModbusDriver(
+        ModbusConfig(dry_run=False, readback_delay_s=0.0, readback_retries=2, inter_request_delay_ms=0),
+        BatteryConfig(min_soc_pct=15.0, max_soc_pct=100.0, max_charge_w=2500, max_discharge_w=1200),
+        client=fake,
+    )
+    t_mono = 100.0
+    await driver.poll(now_mono=t_mono)
+
+    v150_drops = 0
+    v150_eeprom_writes = 0
+    soc = 50
+
+    for step in range(200):
+        t_mono += 30.0
+        # Smooth SoC random walk within [15, 100]
+        soc = max(15, min(100, soc + rng.randint(-6, 6)))
+        fake.regs[REG_BATT_SOC] = soc
+
+        event = rng.random()
+        if event < 0.08:
+            # Transient BMS 0% glitch during poll -> must be filtered cleanly
+            fake.regs[REG_BATT_SOC] = 0
+            tel = await driver.poll(now_mono=t_mono)
+            assert tel.soc_filtered_pct >= 15.0
+            fake.regs[REG_BATT_SOC] = soc
+            continue
+        if event < 0.14:
+            # Random TCP disconnect
+            fake.connected = False
+
+        # Pick random mode command across all 5 modes + PV passthrough
+        choice = rng.choice(["HOLD", "HOLD_PV", "DISCHARGE", "CHARGE", "EXPORT", "EV_PAUSE"])
+        if choice == "HOLD":
+            cmd = ModeCommand(mode=BatteryMode.HOLD, block_pv_charge=False)
+        elif choice == "HOLD_PV":
+            cmd = ModeCommand(mode=BatteryMode.HOLD, block_pv_charge=True)
+        elif choice == "DISCHARGE":
+            cmd = ModeCommand(mode=BatteryMode.DISCHARGE)
+        elif choice == "EV_PAUSE":
+            cmd = ModeCommand(mode=BatteryMode.EV_PAUSE)
+        elif choice == "CHARGE":
+            cmd = ModeCommand(
+                mode=BatteryMode.CHARGE,
+                charge_power_w=rng.choice([800, 1500, 2500]),
+                target_soc_pct=rng.choice([70, 85, 100]),
+            )
+        else:
+            cmd = ModeCommand(
+                mode=BatteryMode.EXPORT,
+                discharge_power_w=rng.choice([600, 1200]),
+                target_soc_pct=rng.choice([15, 30]),
+            )
+
+        ok, _ = await driver.apply_mode(cmd, now_mono=t_mono)
+        assert ok is True, f"Step {step} failed for {cmd}"
+
+        # Invariant: repeating identical command immediately MUST perform 0 writes
+        fake.writes.clear()
+        ok_rep, wrote_rep = await driver.apply_mode(cmd, now_mono=t_mono + 1.0)
+        assert ok_rep is True and wrote_rep is False
+        assert fake.writes == []
+
+        # Simulate V150 RAM Force-Mode drop during active CHARGE (when well below target SoC)
+        if cmd.mode == BatteryMode.CHARGE and soc <= cmd.target_soc_pct - 10 and rng.random() < 0.35:
+            v150_drops += 1
+            fake.regs[REG_FORCE_MODE] = FORCE_MODE_STOP
+            await driver.poll(now_mono=t_mono + 15.0)
+            assert driver.consume_drift() is True
+            fake.writes.clear()
+            ok_rec, wrote_rec = await driver.apply_mode(cmd, now_mono=t_mono + 16.0)
+            assert ok_rec is True and wrote_rec is True
+            v150_eeprom_writes += sum(1 for a, _ in fake.writes if a in EEPROM_REGISTERS)
+
+    assert v150_drops >= 3
+    assert v150_eeprom_writes == 0
+    assert driver.drift_circuit_open is False

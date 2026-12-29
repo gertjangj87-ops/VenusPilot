@@ -40,7 +40,11 @@ CREATE TABLE IF NOT EXISTS telemetry_15m (
     home_state             TEXT NOT NULL DEFAULT 'home',
     pv_forecast_da_w       REAL,
     dni_w_m2               REAL,
-    dhi_w_m2               REAL
+    dhi_w_m2               REAL,
+    modbus_writes          INTEGER NOT NULL DEFAULT 0,
+    modbus_eeprom_writes   INTEGER NOT NULL DEFAULT 0,
+    modbus_shadow_writes   INTEGER NOT NULL DEFAULT 0,
+    modbus_errors          INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS calibration_state (
@@ -65,6 +69,9 @@ CREATE TABLE IF NOT EXISTS daily_summary (
     modbus_uptime_pct REAL,
     balanced_full     INTEGER NOT NULL DEFAULT 0,
     modbus_writes     INTEGER NOT NULL DEFAULT 0,
+    modbus_eeprom_writes INTEGER NOT NULL DEFAULT 0,
+    modbus_shadow_writes INTEGER NOT NULL DEFAULT 0,
+    modbus_errors     INTEGER NOT NULL DEFAULT 0,
     bms_glitches      INTEGER NOT NULL DEFAULT 0,
     p1_stale_seconds  INTEGER NOT NULL DEFAULT 0
 );
@@ -140,6 +147,10 @@ class Storage:
             ("pv_forecast_da_w", "REAL"),
             ("dni_w_m2", "REAL"),
             ("dhi_w_m2", "REAL"),
+            ("modbus_writes", "INTEGER NOT NULL DEFAULT 0"),
+            ("modbus_eeprom_writes", "INTEGER NOT NULL DEFAULT 0"),
+            ("modbus_shadow_writes", "INTEGER NOT NULL DEFAULT 0"),
+            ("modbus_errors", "INTEGER NOT NULL DEFAULT 0"),
         )
         for col, col_type in migrations:
             if col not in existing:
@@ -152,7 +163,14 @@ class Storage:
             str(r["name"])
             for r in self._conn.execute("PRAGMA table_info(daily_summary)").fetchall()
         }
-        for col in ("modbus_writes", "bms_glitches", "p1_stale_seconds"):
+        for col in (
+            "modbus_writes",
+            "modbus_eeprom_writes",
+            "modbus_shadow_writes",
+            "modbus_errors",
+            "bms_glitches",
+            "p1_stale_seconds",
+        ):
             if col not in existing:
                 self._conn.execute(
                     f"ALTER TABLE daily_summary ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"
@@ -192,15 +210,24 @@ class Storage:
         pv_forecast_da_w: float | None = None,
         dni_w_m2: float | None = None,
         dhi_w_m2: float | None = None,
+        modbus_writes: int | None = None,
+        modbus_eeprom_writes: int | None = None,
+        modbus_shadow_writes: int | None = None,
+        modbus_errors: int | None = None,
     ) -> None:
         """Insert or merge a 15-minute live telemetry row (preserving non-null existing values when omitted).
 
         `pv_forecast_da_w` is strictly write-once (`COALESCE(existing, new)`) so the frozen
         day-ahead PV forecast is never overwritten by later intra-day weather updates.
+        `modbus_*` counters are additive on conflict so partial/final flushes never overwrite prior deltas.
         """
         key = _iso(slot_start)
         ev_int = None if ev_charging is None else (1 if ev_charging else 0)
         norm_home_state = home_state if home_state in ("home", "away") else None
+        mw_add = max(0, int(modbus_writes)) if modbus_writes is not None else 0
+        me_add = max(0, int(modbus_eeprom_writes)) if modbus_eeprom_writes is not None else 0
+        ms_add = max(0, int(modbus_shadow_writes)) if modbus_shadow_writes is not None else 0
+        merr_add = max(0, int(modbus_errors)) if modbus_errors is not None else 0
         with self._lock, self._conn:
             self._conn.execute(
                 """
@@ -210,8 +237,9 @@ class Storage:
                     chg_kwh_counter, dis_kwh_counter, ev_charging,
                     price_buy_eur, price_sell_eur, planned_mode, actual_mode, reason,
                     planned_charge_w, planned_discharge_w, planned_target_soc_pct, home_state,
-                    pv_forecast_da_w, dni_w_m2, dhi_w_m2
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'home'), ?, ?, ?)
+                    pv_forecast_da_w, dni_w_m2, dhi_w_m2,
+                    modbus_writes, modbus_eeprom_writes, modbus_shadow_writes, modbus_errors
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'home'), ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(slot_start) DO UPDATE SET
                     grid_avg_w             = COALESCE(excluded.grid_avg_w, telemetry_15m.grid_avg_w),
                     pv_actual_w            = COALESCE(excluded.pv_actual_w, telemetry_15m.pv_actual_w),
@@ -237,7 +265,11 @@ class Storage:
                     END,
                     pv_forecast_da_w       = COALESCE(telemetry_15m.pv_forecast_da_w, excluded.pv_forecast_da_w),
                     dni_w_m2               = COALESCE(excluded.dni_w_m2, telemetry_15m.dni_w_m2),
-                    dhi_w_m2               = COALESCE(excluded.dhi_w_m2, telemetry_15m.dhi_w_m2)
+                    dhi_w_m2               = COALESCE(excluded.dhi_w_m2, telemetry_15m.dhi_w_m2),
+                    modbus_writes          = COALESCE(telemetry_15m.modbus_writes, 0) + excluded.modbus_writes,
+                    modbus_eeprom_writes   = COALESCE(telemetry_15m.modbus_eeprom_writes, 0) + excluded.modbus_eeprom_writes,
+                    modbus_shadow_writes   = COALESCE(telemetry_15m.modbus_shadow_writes, 0) + excluded.modbus_shadow_writes,
+                    modbus_errors          = COALESCE(telemetry_15m.modbus_errors, 0) + excluded.modbus_errors
                 """,
                 (
                     key,
@@ -262,12 +294,46 @@ class Storage:
                     pv_forecast_da_w,
                     dni_w_m2,
                     dhi_w_m2,
+                    mw_add,
+                    me_add,
+                    ms_add,
+                    merr_add,
                     ev_int,
                     ev_int or 0,
                     norm_home_state,
                     norm_home_state,
                 ),
             )
+
+    def get_recent_modbus_quarters(
+        self,
+        hours: int = 24,
+        *,
+        now_utc: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return recent 15m Modbus write/EEPROM/shadow/error rows in ascending chronological order."""
+        ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        cutoff = _iso(ts_now - timedelta(hours=max(1, int(hours))))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT slot_start, modbus_writes, modbus_eeprom_writes, modbus_shadow_writes, modbus_errors
+                FROM telemetry_15m
+                WHERE slot_start >= ?
+                ORDER BY slot_start ASC
+                """,
+                (cutoff,),
+            ).fetchall()
+        return [
+            {
+                "slot_start": str(r["slot_start"]),
+                "writes": int(r["modbus_writes"] or 0),
+                "eeprom_writes": int(r["modbus_eeprom_writes"] or 0),
+                "shadow_writes": int(r["modbus_shadow_writes"] or 0),
+                "errors": int(r["modbus_errors"] or 0),
+            }
+            for r in rows
+        ]
 
     def freeze_day_ahead_pv_forecast(
         self,
@@ -971,24 +1037,28 @@ class Storage:
                     charged_kwh, discharged_kwh, savings_eur,
                     pv_pred_kwh, pv_actual_kwh, pv_error_kwh,
                     mode_switches, modbus_uptime_pct, balanced_full,
-                    modbus_writes, bms_glitches, p1_stale_seconds
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    modbus_writes, modbus_eeprom_writes, modbus_shadow_writes, modbus_errors,
+                    bms_glitches, p1_stale_seconds
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(day) DO UPDATE SET
-                    base_load_w       = excluded.base_load_w,
-                    pv_factor         = excluded.pv_factor,
-                    measured_rte      = excluded.measured_rte,
-                    charged_kwh       = excluded.charged_kwh,
-                    discharged_kwh    = excluded.discharged_kwh,
-                    savings_eur       = excluded.savings_eur,
-                    pv_pred_kwh       = excluded.pv_pred_kwh,
-                    pv_actual_kwh     = excluded.pv_actual_kwh,
-                    pv_error_kwh      = excluded.pv_error_kwh,
-                    mode_switches     = excluded.mode_switches,
-                    modbus_uptime_pct = excluded.modbus_uptime_pct,
-                    balanced_full     = excluded.balanced_full,
-                    modbus_writes     = excluded.modbus_writes,
-                    bms_glitches      = excluded.bms_glitches,
-                    p1_stale_seconds  = excluded.p1_stale_seconds
+                    base_load_w          = excluded.base_load_w,
+                    pv_factor            = excluded.pv_factor,
+                    measured_rte         = excluded.measured_rte,
+                    charged_kwh          = excluded.charged_kwh,
+                    discharged_kwh       = excluded.discharged_kwh,
+                    savings_eur          = excluded.savings_eur,
+                    pv_pred_kwh          = excluded.pv_pred_kwh,
+                    pv_actual_kwh        = excluded.pv_actual_kwh,
+                    pv_error_kwh         = excluded.pv_error_kwh,
+                    mode_switches        = excluded.mode_switches,
+                    modbus_uptime_pct    = excluded.modbus_uptime_pct,
+                    balanced_full        = excluded.balanced_full,
+                    modbus_writes        = excluded.modbus_writes,
+                    modbus_eeprom_writes = excluded.modbus_eeprom_writes,
+                    modbus_shadow_writes = excluded.modbus_shadow_writes,
+                    modbus_errors        = excluded.modbus_errors,
+                    bms_glitches         = excluded.bms_glitches,
+                    p1_stale_seconds     = excluded.p1_stale_seconds
                 """,
                 (
                     summary.day,
@@ -1005,6 +1075,9 @@ class Storage:
                     summary.modbus_uptime_pct,
                     1 if summary.balanced_full else 0,
                     int(summary.modbus_writes),
+                    int(summary.modbus_eeprom_writes),
+                    int(summary.modbus_shadow_writes),
+                    int(summary.modbus_errors),
                     int(summary.bms_glitches),
                     int(summary.p1_stale_seconds),
                 ),
@@ -1012,6 +1085,7 @@ class Storage:
 
     @staticmethod
     def _row_to_daily_summary(row: sqlite3.Row) -> DailySummary:
+        keys = set(row.keys())
         return DailySummary(
             day=row["day"],
             base_load_w=float(row["base_load_w"]),
@@ -1027,6 +1101,9 @@ class Storage:
             modbus_uptime_pct=float(row["modbus_uptime_pct"] or 0.0),
             balanced_full=bool(row["balanced_full"]),
             modbus_writes=int(row["modbus_writes"] or 0),
+            modbus_eeprom_writes=int(row["modbus_eeprom_writes"] or 0) if "modbus_eeprom_writes" in keys else 0,
+            modbus_shadow_writes=int(row["modbus_shadow_writes"] or 0) if "modbus_shadow_writes" in keys else 0,
+            modbus_errors=int(row["modbus_errors"] or 0) if "modbus_errors" in keys else 0,
             bms_glitches=int(row["bms_glitches"] or 0),
             p1_stale_seconds=int(row["p1_stale_seconds"] or 0),
         )

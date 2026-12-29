@@ -106,6 +106,20 @@
     }
     svg.flow { width: 100%; height: 112px; display: block; }
     svg.rolling { width: 100%; height: 170px; display: block; overflow: visible; }
+    svg.modbus-chart { width: 100%; height: 150px; display: block; overflow: visible; }
+    .mb-tabs { display: inline-flex; gap: 4px; }
+    .mb-tab {
+      background: #0d1117;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 5px;
+      cursor: pointer;
+    }
+    .mb-tab.active { background: #1f2937; color: var(--fg); border-color: #38bdf8; }
+    .mb-legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; color: var(--muted); margin-top: 6px; }
+    .mb-dot { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
     table { width: 100%; border-collapse: collapse; font-size: 12px; }
     th, td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left; }
     th { color: var(--muted); font-weight: 600; font-size: 11px; }
@@ -208,6 +222,32 @@
 
   <div class="panel">
     <div class="panel-title">
+      <span>Modbus Write Endurance &amp; Errors</span>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <span id="mb-hover" style="font-weight:400">Hover or tap a bar to inspect writes &amp; errors</span>
+        <div class="mb-tabs" role="tablist" aria-label="Modbus chart range">
+          <button id="mb-tab-24h" class="mb-tab active" type="button" onclick="setModbusRange('24h')">24h (15m)</button>
+          <button id="mb-tab-14d" class="mb-tab" type="button" onclick="setModbusRange('14d')">14d (daily)</button>
+        </div>
+      </div>
+    </div>
+    <svg id="modbus-svg" class="modbus-chart" viewBox="0 0 800 150" preserveAspectRatio="xMidYMid meet"></svg>
+    <div class="mb-legend">
+      <span><span class="mb-dot" style="background:#3b82f6"></span>RAM writes (42000–42021)</span>
+      <span><span class="mb-dot" style="background:#f59e0b"></span>EEPROM writes (43000 / 44002 / 44003)</span>
+      <span id="mb-leg-shadow" style="display:none"><span class="mb-dot" style="background:#22d3ee;opacity:0.55"></span>Shadow writes (DRY_RUN)</span>
+      <span><span class="mb-dot" style="background:#ef4444"></span>Errors (poll / write / read-back)</span>
+    </div>
+    <div class="cal-meta">
+      <span>Today writes: <strong id="mb-writes">—</strong></span>
+      <span>Today errors: <strong id="mb-errors">—</strong></span>
+      <span>Drift / Glitches: <strong id="mb-drift">—</strong></span>
+      <span>Modbus uptime: <strong id="mb-uptime">—</strong></span>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-title">
       <span>Self-Calibration &amp; Load Profile</span>
       <span id="cal-acc-summary" style="font-weight:400">Loading calibration...</span>
     </div>
@@ -261,6 +301,138 @@
     const history = [];
     let pollTimer = null;
     let calTimer = null;
+    let lastModbusHealth = null;
+    let lastStatusTz = "Europe/Amsterdam";
+    let modbusRange = "24h";
+
+    function setModbusRange(range) {
+      modbusRange = range === "14d" ? "14d" : "24h";
+      document.getElementById("mb-tab-24h").classList.toggle("active", modbusRange === "24h");
+      document.getElementById("mb-tab-14d").classList.toggle("active", modbusRange === "14d");
+      renderModbusHealth(lastModbusHealth, lastStatusTz);
+    }
+
+    function fmtSlotLabel(isoStr, tz) {
+      try {
+        return new Intl.DateTimeFormat("nl-NL", {
+          timeZone: tz, hour: "2-digit", minute: "2-digit", hour12: false
+        }).format(new Date(isoStr));
+      } catch (_e) {
+        return String(isoStr || "").slice(11, 16);
+      }
+    }
+
+    function renderModbusHealth(mh, tz) {
+      const svg = document.getElementById("modbus-svg");
+      svg.replaceChildren();
+      if (!mh || typeof mh !== "object") {
+        svg.appendChild(svgEl("text", { x: 400, y: 78, "text-anchor": "middle", fill: "#8b949e", "font-size": 12 }, "No Modbus telemetry recorded yet"));
+        return;
+      }
+      const td = mh.today || {};
+      const wTotal = Number(td.writes || 0);
+      const wEe = Number(td.eeprom_writes || 0);
+      const wRam = Number(td.ram_writes != null ? td.ram_writes : Math.max(0, wTotal - wEe));
+      const wSh = Number(td.shadow_writes || 0);
+      const eTotal = Number(td.errors || 0);
+      const ePoll = Number(td.poll_errors || 0);
+      const eWrite = Number(td.write_errors || 0);
+      const eRb = Number(td.readback_errors || 0);
+      document.getElementById("mb-writes").textContent = wTotal > 0 || wSh === 0
+        ? `${wTotal} (${wEe} EEPROM, ${wRam} RAM)`
+        : `0 live (${wSh} shadow)`;
+      document.getElementById("mb-errors").textContent = eTotal > 0
+        ? `${eTotal} (poll ${ePoll}, write ${eWrite}, rb ${eRb})`
+        : "0";
+      document.getElementById("mb-errors").style.color = eTotal > 0 ? "#ef4444" : "#10b981";
+      document.getElementById("mb-drift").textContent = `${Number(td.drift_events || 0)} drift · ${Number(td.bms_glitches || 0)} BMS`;
+      const otaSuffix = td.ota_active ? " · OTA ACTIVE" : "";
+      document.getElementById("mb-uptime").textContent = `${Number(td.uptime_pct != null ? td.uptime_pct : 100).toFixed(1)}%${otaSuffix}`;
+
+      const rows = modbusRange === "14d" ? (mh.days_14d || []) : (mh.quarters_24h || []);
+      const showShadow = rows.some(r => Number(r.shadow_writes || 0) > 0 && Number(r.writes || 0) === 0);
+      document.getElementById("mb-leg-shadow").style.display = showShadow ? "inline" : "none";
+      if (!rows.length) {
+        svg.appendChild(svgEl("text", { x: 400, y: 78, "text-anchor": "middle", fill: "#8b949e", "font-size": 12 }, "Collecting Modbus history..."));
+        return;
+      }
+
+      const W = 800, H = 150, padL = 36, padR = 14, padT = 14, padB = 24;
+      const plotW = W - padL - padR, plotH = H - padT - padB;
+      const maxVal = Math.max(
+        4,
+        ...rows.map(r => {
+          const w = Number(r.writes || 0);
+          const sh = w === 0 ? Number(r.shadow_writes || 0) : 0;
+          return Math.max(w + sh, Number(r.errors || 0));
+        })
+      );
+      const yOf = v => padT + plotH - (v / maxVal) * plotH;
+
+      // Grid lines (0, mid, max)
+      for (const frac of [0, 0.5, 1]) {
+        const val = Math.round(maxVal * frac);
+        const y = yOf(val);
+        svg.appendChild(svgEl("line", { x1: padL, y1: y, x2: W - padR, y2: y, stroke: "#21262d", "stroke-width": 1 }));
+        svg.appendChild(svgEl("text", { x: padL - 6, y: y + 3, "text-anchor": "end", fill: "#8b949e", "font-size": 10 }, String(val)));
+      }
+
+      const step = plotW / rows.length;
+      const barW = Math.max(3, Math.min(28, step * 0.72));
+      const labelEvery = Math.max(1, Math.ceil(rows.length / 8));
+      const hoverEl = document.getElementById("mb-hover");
+
+      rows.forEach((r, idx) => {
+        const x = padL + idx * step + (step - barW) / 2;
+        const w = Number(r.writes || 0);
+        const ee = Math.min(w, Number(r.eeprom_writes || 0));
+        const ram = Math.max(0, w - ee);
+        const sh = w === 0 ? Number(r.shadow_writes || 0) : 0;
+        const err = Number(r.errors || 0);
+        const lbl = modbusRange === "14d" ? String(r.day || "").slice(5) : fmtSlotLabel(r.slot_start, tz);
+
+        // Stacked writes: EEPROM bottom (amber), RAM top (blue)
+        if (ee > 0) {
+          const yTop = yOf(ee);
+          svg.appendChild(svgEl("rect", { x, y: yTop, width: barW, height: Math.max(2, yOf(0) - yTop), rx: 1.5, fill: "#f59e0b" }));
+        }
+        if (ram > 0) {
+          const yTop = yOf(ee + ram);
+          const yBot = yOf(ee);
+          svg.appendChild(svgEl("rect", { x, y: yTop, width: barW, height: Math.max(2, yBot - yTop), rx: 1.5, fill: "#3b82f6" }));
+        }
+        if (sh > 0) {
+          const yTop = yOf(sh);
+          svg.appendChild(svgEl("rect", { x, y: yTop, width: barW, height: Math.max(2, yOf(0) - yTop), rx: 1.5, fill: "#22d3ee", opacity: 0.55 }));
+        }
+        if (err > 0) {
+          const errW = Math.max(2.5, barW * 0.45);
+          const yTop = yOf(err);
+          svg.appendChild(svgEl("rect", {
+            x: x + barW - errW, y: yTop, width: errW, height: Math.max(3, yOf(0) - yTop), rx: 1, fill: "#ef4444"
+          }));
+        }
+
+        // Invisible hit area for crisp hover/tap tooltip
+        const hit = svgEl("rect", { x: padL + idx * step, y: padT, width: step, height: plotH, fill: "transparent", style: "cursor:pointer" });
+        const desc = () => {
+          const parts = [lbl];
+          if (w > 0) parts.push(`${w} writes (${ee} EEPROM, ${ram} RAM)`);
+          else if (sh > 0) parts.push(`${sh} shadow writes`);
+          else parts.push("0 writes");
+          if (err > 0) parts.push(`${err} errors`);
+          if (modbusRange === "14d" && r.uptime_pct != null) parts.push(`uptime ${Number(r.uptime_pct).toFixed(1)}%`);
+          hoverEl.textContent = parts.join(" · ");
+        };
+        hit.addEventListener("mouseenter", desc);
+        hit.addEventListener("click", desc);
+        svg.appendChild(hit);
+
+        if (idx % labelEvery === 0 || idx === rows.length - 1) {
+          svg.appendChild(svgEl("text", { x: x + barW / 2, y: H - 6, "text-anchor": "middle", fill: "#8b949e", "font-size": 10 }, lbl));
+        }
+      });
+    }
 
     function fmtW(v) {
       if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
@@ -534,6 +706,9 @@
         document.getElementById("cal-acc-7d").textContent = fmtAcc(acc.last_7d);
         const modeTxt = cal.hourly_profile_active ? "24h hourly active" : "5-block mode";
         document.getElementById("cal-acc-summary").textContent = `${calSet.size}/${Object.keys(prof).length} blocks calibrated · ${modeTxt}`;
+        lastStatusTz = st.timezone || "Europe/Amsterdam";
+        lastModbusHealth = st.modbus_health || null;
+        renderModbusHealth(lastModbusHealth, lastStatusTz);
       } catch (_err) {
         // Keep last rendered calibration table on transient network glitch
       }

@@ -1754,3 +1754,101 @@ async def test_two_tier_api_dashboards_and_simulator_efficiency(tmp_path) -> Non
     # 1500 W @ 0.80 + 1000 W @ 0.77 -> weighted RTE = 0.788
     assert gain_high_per_in == pytest.approx(0.788, abs=0.005)
     assert gain_high_per_in < gain_low_per_in
+
+
+@pytest.mark.asyncio
+async def test_modbus_stats_persistence_and_status_api_timeseries(tmp_path) -> None:
+    """Modbus RAM/EEPROM/shadow writes & errors persist in SQLite and render in /api/status + /live."""
+    from venuspilot.core.models import DailySummary
+    from venuspilot.core.scheduler import QuarterAccumulator, floor_quarter
+
+    settings = Settings()
+    settings.storage.db_path = str(tmp_path / "modbus_health.db")
+    settings.modbus.dry_run = False
+    settings.modbus.host = "192.168.1.50"
+    engine = _seed_engine(settings)
+    try:
+        now = datetime.now(timezone.utc)
+        q_cur = floor_quarter(now)
+        q_prev = q_cur - timedelta(minutes=15)
+
+        # Seed a prior completed quarter and a prior day summary in SQLite
+        engine.storage.upsert_telemetry_15m(
+            q_prev,
+            modbus_writes=5,
+            modbus_eeprom_writes=1,
+            modbus_shadow_writes=0,
+            modbus_errors=2,
+        )
+        # Additive upsert in the same quarter MUST sum (5+2=7, 1+0=1, 2+1=3)
+        engine.storage.upsert_telemetry_15m(
+            q_prev,
+            modbus_writes=2,
+            modbus_eeprom_writes=0,
+            modbus_errors=1,
+        )
+        prev_day = (now.astimezone(engine.tz) - timedelta(days=1)).strftime("%Y-%m-%d")
+        engine.storage.upsert_daily_summary(
+            DailySummary(
+                day=prev_day,
+                base_load_w=400.0,
+                pv_factor=0.85,
+                measured_rte=0.80,
+                charged_kwh=4.0,
+                discharged_kwh=3.2,
+                savings_eur=0.55,
+                pv_pred_kwh=2.0,
+                pv_actual_kwh=1.8,
+                pv_error_kwh=-0.2,
+                mode_switches=6,
+                modbus_uptime_pct=99.5,
+                balanced_full=False,
+                modbus_writes=18,
+                modbus_eeprom_writes=3,
+                modbus_shadow_writes=0,
+                modbus_errors=1,
+                bms_glitches=0,
+                p1_stale_seconds=0,
+            )
+        )
+
+        # Simulate live in-progress quarter counters harvested from battery driver
+        engine._accumulator = QuarterAccumulator(slot_start=q_cur)
+        engine.battery._stats["writes"] = 4
+        engine.battery._stats["eeprom_writes"] = 1
+        engine.battery._stats["ram_writes"] = 3
+        engine.battery._stats["write_errors"] = 1
+        engine.battery._stats["drift_events"] = 1
+
+        client = TestClient(create_app(engine, manage_lifecycle=False))
+        resp = client.get("/api/status")
+        assert resp.status_code == 200
+        mh = resp.json()["modbus_health"]
+        assert mh["today"]["writes"] == 4
+        assert mh["today"]["eeprom_writes"] == 1
+        assert mh["today"]["ram_writes"] == 3
+        assert mh["today"]["errors"] == 1
+        assert mh["today"]["write_errors"] == 1
+        assert mh["today"]["drift_events"] == 1
+
+        q_map = {r["slot_start"]: r for r in mh["quarters_24h"]}
+        prev_key = q_prev.strftime("%Y-%m-%dT%H:%M:%SZ")
+        cur_key = q_cur.strftime("%Y-%m-%dT%H:%M:%SZ")
+        assert q_map[prev_key]["writes"] == 7
+        assert q_map[prev_key]["eeprom_writes"] == 1
+        assert q_map[prev_key]["errors"] == 3
+        assert q_map[cur_key]["writes"] == 4
+        assert q_map[cur_key]["eeprom_writes"] == 1
+        assert q_map[cur_key]["errors"] == 1
+
+        d_map = {r["day"]: r for r in mh["days_14d"]}
+        assert d_map[prev_day]["writes"] == 18
+        assert d_map[prev_day]["eeprom_writes"] == 3
+        assert d_map[prev_day]["errors"] == 1
+
+        live_html = client.get("/live")
+        assert live_html.status_code == 200
+        assert "modbus-svg" in live_html.text
+        assert "innerHTML" not in live_html.text
+    finally:
+        await engine.stop()

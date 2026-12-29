@@ -7,7 +7,7 @@ import logging
 import math
 import time
 
-from venuspilot.adapters.batteries.base import BatteryCapabilities
+from venuspilot.adapters.batteries.base import BatteryCapabilities, empty_modbus_stats
 from venuspilot.adapters.registry import register_battery
 from venuspilot.core.config import BatteryConfig, ModbusConfig, Settings
 from venuspilot.core.models import BatteryMode, BatteryTelemetry
@@ -95,6 +95,7 @@ class SimulatedBatteryDriver:
         self._last_applied: ModeCommand | None = None
         self._grid_w: float | None = None
         self._writes_count = 0
+        self._stats = empty_modbus_stats()
         self._last_poll_mono: float | None = None
         self.poll_attempts = 0
         self.poll_successes = 0
@@ -151,6 +152,11 @@ class SimulatedBatteryDriver:
         count = self._writes_count
         self._writes_count = 0
         return count
+
+    def consume_modbus_stats(self) -> dict[str, int]:
+        snap = dict(self._stats)
+        self._stats = empty_modbus_stats()
+        return snap
 
     def reset_drift_circuit_breaker(self) -> None:
         return None
@@ -353,6 +359,7 @@ class SimulatedBatteryDriver:
         )
 
         if self.cfg.dry_run:
+            self._stats["shadow_writes"] += 1
             logger.info(
                 "[SHADOW MODE] SimulatedBattery switched to %s (%s; SoC=%.1f%%, AC=%+d W)",
                 cmd.mode.value,
@@ -363,6 +370,8 @@ class SimulatedBatteryDriver:
             return True, False
 
         self._writes_count += 1
+        self._stats["writes"] += 1
+        self._stats["ram_writes"] += 1
         return True, True
 
     async def close(self) -> None:

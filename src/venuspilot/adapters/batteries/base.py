@@ -10,6 +10,20 @@ from venuspilot.core.models import BatteryTelemetry
 from venuspilot.core.safety import BalanceMonitor, ModeCommand, SocGlitchFilter
 
 
+def empty_modbus_stats() -> dict[str, int]:
+    """Return a zeroed Modbus/comm statistics bucket for `consume_modbus_stats()`."""
+    return {
+        "writes": 0,
+        "eeprom_writes": 0,
+        "ram_writes": 0,
+        "shadow_writes": 0,
+        "poll_errors": 0,
+        "write_errors": 0,
+        "readback_errors": 0,
+        "drift_events": 0,
+    }
+
+
 @dataclass(frozen=True)
 class BatteryCapabilities:
     """Declares what hardware features a `BatteryDriver` supports.
@@ -74,6 +88,8 @@ class BatteryDriver(Protocol):
     def consume_drift_circuit_alert(self) -> bool: ...
 
     def consume_write_register_calls(self) -> int: ...
+
+    def consume_modbus_stats(self) -> dict[str, int]: ...
 
     def reset_drift_circuit_breaker(self) -> None: ...
 

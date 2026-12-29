@@ -169,6 +169,10 @@ class QuarterAccumulator:
     dis_kwh_counter: float | None = None
     ev_seen: bool = False
     away_seen: bool = False
+    modbus_writes: int = 0
+    modbus_eeprom_writes: int = 0
+    modbus_shadow_writes: int = 0
+    modbus_errors: int = 0
 
     def add(
         self,
@@ -232,6 +236,9 @@ class QuarterAccumulator:
             and not self.batt_ac_samples
             and self.soc_end is None
             and self.start_net_meter_kwh is None
+            and self.modbus_writes == 0
+            and self.modbus_shadow_writes == 0
+            and self.modbus_errors == 0
         ):
             return
         if final:
@@ -294,7 +301,16 @@ class QuarterAccumulator:
             dis_kwh_counter=self.dis_kwh_counter,
             ev_charging=self.ev_seen,
             home_state="away" if self.away_seen else "home",
+            modbus_writes=self.modbus_writes,
+            modbus_eeprom_writes=self.modbus_eeprom_writes,
+            modbus_shadow_writes=self.modbus_shadow_writes,
+            modbus_errors=self.modbus_errors,
         )
+        # Reset flushed Modbus deltas so subsequent flush() calls in the same quarter never double-count
+        self.modbus_writes = 0
+        self.modbus_eeprom_writes = 0
+        self.modbus_shadow_writes = 0
+        self.modbus_errors = 0
 
 
 class OverrideConflictError(Exception):
@@ -503,16 +519,65 @@ class VenusPilotEngine:
     def _ensure_counter_bucket(self, local_day: str) -> dict[str, int]:
         bucket = self._daily_counters.get(local_day)
         if bucket is None:
-            bucket = {"modbus_writes": 0, "bms_glitches": 0, "p1_stale_seconds": 0}
+            bucket = {}
             self._daily_counters[local_day] = bucket
+        for key in (
+            "modbus_writes",
+            "modbus_eeprom_writes",
+            "modbus_ram_writes",
+            "modbus_shadow_writes",
+            "modbus_errors",
+            "poll_errors",
+            "write_errors",
+            "readback_errors",
+            "drift_events",
+            "bms_glitches",
+            "p1_stale_seconds",
+        ):
+            bucket.setdefault(key, 0)
         return bucket
 
     def _harvest_operational_counters(self, now_utc: datetime) -> str:
-        """Fold live Modbus write & BMS glitch deltas into today's local-day counter bucket."""
+        """Fold live Modbus write/EEPROM/error & BMS glitch deltas into today's bucket and active quarter."""
         local_day = now_utc.astimezone(self.tz).strftime("%Y-%m-%d")
         bucket = self._ensure_counter_bucket(local_day)
-        bucket["modbus_writes"] += self.battery.consume_write_register_calls()
+        consume_stats = getattr(self.battery, "consume_modbus_stats", None)
+        if callable(consume_stats):
+            st = consume_stats()
+            # Keep legacy write counter in sync (also honors direct `_write_register_calls` test increments)
+            legacy_w = int(self.battery.consume_write_register_calls())
+            w = max(int(st.get("writes", 0)), legacy_w)
+            ee = int(st.get("eeprom_writes", 0))
+            ram = max(int(st.get("ram_writes", 0)), max(0, w - ee))
+            sh = int(st.get("shadow_writes", 0))
+            pe = int(st.get("poll_errors", 0))
+            we = int(st.get("write_errors", 0))
+            re_cnt = int(st.get("readback_errors", 0))
+            dr = int(st.get("drift_events", 0))
+        else:
+            w = int(self.battery.consume_write_register_calls())
+            ee = 0
+            ram = w
+            sh = 0
+            pe = we = re_cnt = dr = 0
+        total_err = pe + we + re_cnt
+        bucket["modbus_writes"] += w
+        bucket["modbus_eeprom_writes"] += ee
+        bucket["modbus_ram_writes"] += ram
+        bucket["modbus_shadow_writes"] += sh
+        bucket["modbus_errors"] += total_err
+        bucket["poll_errors"] += pe
+        bucket["write_errors"] += we
+        bucket["readback_errors"] += re_cnt
+        bucket["drift_events"] += dr
         bucket["bms_glitches"] += self.battery.soc_filter.consume_glitches_suppressed()
+
+        # Fold into active QuarterAccumulator so the live 15m chart updates immediately
+        if self._accumulator is not None:
+            self._accumulator.modbus_writes += w
+            self._accumulator.modbus_eeprom_writes += ee
+            self._accumulator.modbus_shadow_writes += sh
+            self._accumulator.modbus_errors += total_err
         return local_day
 
     def _snapshot_daily_counters(
@@ -1860,6 +1925,15 @@ class VenusPilotEngine:
         try:
             verified_ok, _ = await self.battery.apply_mode(cmd)
         except Exception as exc:
+            self._harvest_operational_counters(now_utc)
+            if self.battery.consume_drift_circuit_alert():
+                logger.critical(
+                    "Battery apply failed 3x in a row for %s (%s); "
+                    "drift circuit breaker OPEN (60m pause to protect flash/EEPROM).",
+                    cmd.mode.value,
+                    exc,
+                    extra={"event": "modbus_drift_circuit_open"},
+                )
             logger.error(
                 "Failed to apply battery mode %s: %s",
                 cmd.mode.value,
@@ -1867,6 +1941,8 @@ class VenusPilotEngine:
                 extra={"event": "modbus_write_error"},
             )
             return False
+
+        self._harvest_operational_counters(now_utc)
 
         if not verified_ok:
             if self.battery.consume_drift_circuit_alert():
@@ -1979,6 +2055,9 @@ class VenusPilotEngine:
                 modbus_uptime_pct=uptime_pct,
                 balanced_full=balanced_full,
                 modbus_writes=day_counters.get("modbus_writes", 0),
+                modbus_eeprom_writes=day_counters.get("modbus_eeprom_writes", 0),
+                modbus_shadow_writes=day_counters.get("modbus_shadow_writes", 0),
+                modbus_errors=day_counters.get("modbus_errors", 0),
                 bms_glitches=day_counters.get("bms_glitches", 0),
                 p1_stale_seconds=day_counters.get("p1_stale_seconds", 0),
                 tz_name=self.settings.location.timezone,
@@ -2503,9 +2582,82 @@ class VenusPilotEngine:
                 else None,
                 "days_since_balance": days_since_bal,
             },
+            "modbus_health": self._build_modbus_health_dict(now_utc=now_utc),
             "savings_today_eur": today_summary["savings_eur"],
             "tomorrow_prices_available": self._tomorrow_available,
             "timezone": self.settings.location.timezone,
+        }
+
+    def _build_modbus_health_dict(self, *, now_utc: datetime) -> dict[str, Any]:
+        """Build live + persisted Modbus write endurance (RAM vs. EEPROM vs. shadow) & error time-series."""
+        local_day = self._harvest_operational_counters(now_utc)
+        bucket = self._ensure_counter_bucket(local_day)
+
+        # 1. Last 24h per 15-minute quarter (SQLite + live in-memory current quarter)
+        q_rows = self.storage.get_recent_modbus_quarters(hours=24, now_utc=now_utc)
+        by_slot: dict[str, dict[str, Any]] = {r["slot_start"]: dict(r) for r in q_rows}
+        if self._accumulator is not None:
+            cur_key = self._accumulator.slot_start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            cur = by_slot.get(
+                cur_key,
+                {
+                    "slot_start": cur_key,
+                    "writes": 0,
+                    "eeprom_writes": 0,
+                    "shadow_writes": 0,
+                    "errors": 0,
+                },
+            )
+            cur["writes"] = int(cur["writes"]) + int(self._accumulator.modbus_writes)
+            cur["eeprom_writes"] = int(cur["eeprom_writes"]) + int(self._accumulator.modbus_eeprom_writes)
+            cur["shadow_writes"] = int(cur["shadow_writes"]) + int(self._accumulator.modbus_shadow_writes)
+            cur["errors"] = int(cur["errors"]) + int(self._accumulator.modbus_errors)
+            by_slot[cur_key] = cur
+        quarters_24h = [by_slot[k] for k in sorted(by_slot.keys())[-96:]]
+
+        # 2. Last 14 days (SQLite daily_summary + live today)
+        summaries = self.storage.get_recent_daily_summaries(days=14)
+        by_day: dict[str, dict[str, Any]] = {
+            s.day: {
+                "day": s.day,
+                "writes": int(s.modbus_writes),
+                "eeprom_writes": int(s.modbus_eeprom_writes),
+                "shadow_writes": int(s.modbus_shadow_writes),
+                "errors": int(s.modbus_errors),
+                "bms_glitches": int(s.bms_glitches),
+                "uptime_pct": float(s.modbus_uptime_pct),
+            }
+            for s in summaries
+        }
+        by_day[local_day] = {
+            "day": local_day,
+            "writes": int(bucket["modbus_writes"]),
+            "eeprom_writes": int(bucket["modbus_eeprom_writes"]),
+            "shadow_writes": int(bucket["modbus_shadow_writes"]),
+            "errors": int(bucket["modbus_errors"]),
+            "bms_glitches": int(bucket["bms_glitches"]),
+            "uptime_pct": float(self.battery.uptime_pct),
+        }
+        days_14d = [by_day[k] for k in sorted(by_day.keys())[-14:]]
+
+        return {
+            "today": {
+                "writes": int(bucket["modbus_writes"]),
+                "eeprom_writes": int(bucket["modbus_eeprom_writes"]),
+                "ram_writes": int(bucket["modbus_ram_writes"]),
+                "shadow_writes": int(bucket["modbus_shadow_writes"]),
+                "errors": int(bucket["modbus_errors"]),
+                "poll_errors": int(bucket["poll_errors"]),
+                "write_errors": int(bucket["write_errors"]),
+                "readback_errors": int(bucket["readback_errors"]),
+                "drift_events": int(bucket["drift_events"]),
+                "bms_glitches": int(bucket["bms_glitches"]),
+                "uptime_pct": float(self.battery.uptime_pct),
+                "circuit_breaker_open": bool(self.battery.drift_circuit_open),
+                "ota_active": bool(getattr(self.battery, "ota_active", False)),
+            },
+            "quarters_24h": quarters_24h,
+            "days_14d": days_14d,
         }
 
     def _restore_override_state_sync(self, *, now_utc: datetime | None = None) -> None:
