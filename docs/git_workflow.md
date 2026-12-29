@@ -162,11 +162,11 @@ Use the included [`scripts/deploy.sh`](../scripts/deploy.sh) helper (or run the 
 
 ```bash
 # Standard RC / release deploy (builds venuspilot with --pull for Python security patches & verifies /health)
-./scripts/deploy.sh v0.1.0-rc.29
+./scripts/deploy.sh v0.1.0-rc.31
 
 # Recommended monthly or on-RC sidecar refresh (also pulls latest epexpredictor / astrameter / uni-meter
 # for your active COMPOSE_PROFILES, restarts only changed containers, verifies /health, and prunes old images)
-./scripts/deploy.sh v0.1.0-rc.29 --pull-sidecars
+./scripts/deploy.sh v0.1.0-rc.31 --pull-sidecars
 
 # Confirm the running version inside the container
 docker compose run --rm venuspilot python -m venuspilot.cli --version
@@ -176,7 +176,7 @@ Manual equivalent:
 
 ```bash
 git fetch --tags origin
-git checkout v0.1.0-rc.29
+git checkout v0.1.0-rc.31
 docker compose pull --ignore-buildable   # optional: update active sidecars (epexpredictor, astrameter, ...)
 docker compose build --pull venuspilot
 docker compose up -d
