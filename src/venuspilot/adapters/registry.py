@@ -44,6 +44,7 @@ _BUILTIN_MODULES: tuple[str, ...] = (
     "venuspilot.adapters.batteries.marstek_venus_e3",
     "venuspilot.adapters.batteries.simulator",
     "venuspilot.adapters.prices.energyzero_nl",
+    "venuspilot.adapters.prices.entsoe",
     "venuspilot.adapters.prices.epex_predictor",
     "venuspilot.adapters.solar.open_meteo",
     "venuspilot.adapters.solar.none",
@@ -142,19 +143,35 @@ def create_battery_driver(settings: Settings, **kwargs: Any) -> Any:
 
 
 def create_price_provider(settings: Settings, **kwargs: Any) -> Any:
-    meta = _resolve("price", settings.prices.type)
-    primary = meta.factory(settings, **kwargs)
-    if settings.prices.forecast.enabled and settings.prices.type.strip().lower() != "epex_predictor":
+    primary_name = settings.prices.type.strip().lower()
+    meta = _resolve("price", primary_name)
+    provider = meta.factory(settings, **kwargs)
+
+    fallback_name = (settings.prices.fallback_type or "").strip().lower()
+    if fallback_name and fallback_name != primary_name:
+        from venuspilot.adapters.prices.fallback import FallbackPriceProvider
+
+        fb_meta = _resolve("price", fallback_name)
+        fb_provider = fb_meta.factory(settings, **kwargs)
+        provider = FallbackPriceProvider(
+            provider,
+            fb_provider,
+            primary_name=primary_name,
+            fallback_name=fallback_name,
+            tz_name=settings.location.timezone,
+        )
+
+    if settings.prices.forecast.enabled and primary_name != "epex_predictor":
         from venuspilot.adapters.prices.epex_predictor.provider import ForecastTailPriceProvider
 
         return ForecastTailPriceProvider(
-            primary,
+            provider,
             settings.prices.forecast,
             settings.tariff,
             latitude=settings.location.latitude,
             longitude=settings.location.longitude,
         )
-    return primary
+    return provider
 
 
 def create_solar_provider(settings: Settings, **kwargs: Any) -> Any:

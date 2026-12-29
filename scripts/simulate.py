@@ -438,8 +438,8 @@ class RunConfig:
     forecast_noise_std: float = 0.12
     # Optional EpexPredictor forecast-tail simulation (appends noisy ML prices after official EPEX)
     use_price_forecast_tail: bool = False
-    forecast_tail_days: int = 3
-    forecast_uncertainty_eur_kwh: float = 0.015
+    forecast_tail_days: int = 2
+    forecast_uncertainty_eur_kwh: float = 0.0
     forecast_spot_noise_std: float = 0.021  # ~1.68 ct/kWh 1d MAE (Gaussian std = MAE * sqrt(pi/2))
     # Warm-start vs cold-start calibration
     warm_start_calibration: bool = True
@@ -1586,11 +1586,11 @@ def build_suite_b_sensitivities() -> list[RunConfig]:
         ),
         RunConfig(
             key="sens_epex_predictor",
-            title="EpexPredictor Forecast Tail (3d, ~1.7 ct MAE)",
-            description="Appends 3-day ML price forecast tail (NL MAE ~1.7–2.0 ct/kWh, 1.5 ct LP uncertainty margin) after official EPEX.",
+            title="EpexPredictor Forecast Tail (72h, ~1.7 ct MAE)",
+            description="Appends 72h ML price forecast tail (NL MAE ~1.7–1.9 ct/kWh, 0.0 ct uncertainty) after official EPEX.",
             use_price_forecast_tail=True,
-            forecast_tail_days=3,
-            forecast_uncertainty_eur_kwh=0.015,
+            forecast_tail_days=2,
+            forecast_uncertainty_eur_kwh=0.0,
         ),
         RunConfig(
             key="sens_fixed_2027",

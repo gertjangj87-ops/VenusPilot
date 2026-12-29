@@ -169,15 +169,16 @@ class PriceForecastConfig(BaseModel):
     type: Literal["epex_predictor"] = "epex_predictor"
     url: str = "http://epexpredictor"
     region: str = "NL"
-    hours: int = Field(default=168, ge=24, le=168)
-    uncertainty_eur_kwh: float = Field(default=0.015, ge=0.0, le=0.20)
+    hours: int = Field(default=72, ge=24, le=168)
+    uncertainty_eur_kwh: float = Field(default=0.0, ge=0.0, le=0.20)
     timeout_s: float = Field(default=10.0, gt=1.0, le=60.0)
 
 
 class PricesConfig(BaseModel):
-    """Modular price provider selection + tariff configuration."""
+    """Modular price provider selection + optional fallback + tariff + ML forecast tail."""
 
     type: str = "energyzero_nl"
+    fallback_type: str | None = None
     options: dict[str, Any] = Field(default_factory=dict)
     tariff: TariffConfig = Field(default_factory=TariffConfig)
     forecast: PriceForecastConfig = Field(default_factory=PriceForecastConfig)
@@ -561,6 +562,10 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         settings.battery.type = v.strip()
     if v := os.getenv("PRICES_TYPE"):
         settings.prices.type = v.strip()
+    if v := os.getenv("PRICES_FALLBACK_TYPE"):
+        settings.prices.fallback_type = v.strip() or None
+    if v := (os.getenv("ENTSOE_API_KEY") or os.getenv("EPEXPREDICTOR_ENTSOE_API_KEY")):
+        settings.prices.options.setdefault("api_key", v.strip())
     if v := os.getenv("SOLAR_TYPE"):
         settings.solar.type = v.strip()
     if v := os.getenv("METER_TYPE"):

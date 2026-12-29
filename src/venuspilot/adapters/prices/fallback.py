@@ -1,0 +1,110 @@
+"""Composite `FallbackPriceProvider` for resilient primary + backup official price feeds."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import logging
+from zoneinfo import ZoneInfo
+
+import httpx
+
+from venuspilot.adapters.prices.base import PriceProvider
+from venuspilot.core.models import PriceSlot
+
+logger = logging.getLogger("venuspilot.adapters.prices.fallback")
+
+
+class FallbackPriceProvider:
+    """Try `primary` official price provider first; fall back to `fallback` on failure or missing tomorrow.
+
+    - If `primary` raises or returns empty slots, calls `fallback`.
+    - If `primary` succeeds for today but does not yet have tomorrow after `13:05` local time,
+      queries `fallback` and uses it if `fallback` already has tomorrow's official slots.
+    """
+
+    def __init__(
+        self,
+        primary: PriceProvider,
+        fallback: PriceProvider,
+        *,
+        primary_name: str = "primary",
+        fallback_name: str = "fallback",
+        tz_name: str = "Europe/Amsterdam",
+    ) -> None:
+        self.primary = primary
+        self.fallback = fallback
+        self.primary_name = primary_name
+        self.fallback_name = fallback_name
+        self.tz = ZoneInfo(tz_name)
+
+    async def fetch_prices(
+        self,
+        *,
+        now_utc: datetime | None = None,
+        include_past_today: bool = False,
+        client: httpx.AsyncClient | None = None,
+    ) -> tuple[list[PriceSlot], bool]:
+        ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        local_now = ts_now.astimezone(self.tz)
+        after_pub = local_now.hour > 13 or (local_now.hour == 13 and local_now.minute >= 5)
+
+        primary_slots: list[PriceSlot] = []
+        primary_tmrw = False
+        primary_err: Exception | None = None
+
+        try:
+            primary_slots, primary_tmrw = await self.primary.fetch_prices(
+                now_utc=ts_now,
+                include_past_today=include_past_today,
+                client=client,
+            )
+        except Exception as exc:
+            primary_err = exc
+            logger.warning(
+                "Primary price provider %r failed (%s); trying fallback %r",
+                self.primary_name,
+                exc,
+                self.fallback_name,
+            )
+
+        if primary_slots and (primary_tmrw or not after_pub):
+            return primary_slots, primary_tmrw
+
+        if primary_slots and after_pub and not primary_tmrw:
+            logger.info(
+                "Primary price provider %r has no tomorrow slots after 13:05; checking fallback %r",
+                self.primary_name,
+                self.fallback_name,
+            )
+
+        try:
+            fb_slots, fb_tmrw = await self.fallback.fetch_prices(
+                now_utc=ts_now,
+                include_past_today=include_past_today,
+                client=client,
+            )
+            if fb_slots and (not primary_slots or (fb_tmrw and not primary_tmrw)):
+                logger.info(
+                    "Using fallback price provider %r (%d slots, tomorrow_available=%s)",
+                    self.fallback_name,
+                    len(fb_slots),
+                    fb_tmrw,
+                )
+                return fb_slots, fb_tmrw
+        except Exception as fb_exc:
+            if primary_slots:
+                logger.warning(
+                    "Fallback price provider %r failed (%s); keeping %d slots from %r",
+                    self.fallback_name,
+                    fb_exc,
+                    len(primary_slots),
+                    self.primary_name,
+                )
+                return primary_slots, primary_tmrw
+            raise RuntimeError(
+                f"Both primary ({self.primary_name}: {primary_err}) and fallback ({self.fallback_name}: {fb_exc}) price providers failed"
+            ) from fb_exc
+
+        if primary_slots:
+            return primary_slots, primary_tmrw
+        raise RuntimeError(f"Primary ({self.primary_name}) and fallback ({self.fallback_name}) returned zero price slots")
