@@ -114,7 +114,7 @@ meter:
   # Options for the standalone `p1-bridge` container (DSMR WebSocket -> HTTP JSON)
   options:
     source_type: "homey_dongle_ws"
-    dongle_ws_url: "ws://192.168.1.60/ws"
+    dongle_ws_url: ""            # e.g. "ws://192.168.1.60/ws" (or set P1_DONGLE_WS_URL in .env)
     listen_host: "0.0.0.0"
     listen_port: 8081
     stale_after_s: 15.0

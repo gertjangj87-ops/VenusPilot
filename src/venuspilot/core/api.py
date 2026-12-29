@@ -194,22 +194,22 @@ class OverridePayload(BaseModel):
     charge_power_w: int | None = Field(
         default=None,
         ge=0,
-        le=10000,
+        le=20000,
         description="Optional grid-charge power in Watts for `CHARGE` (defaults to configured `max_charge_w`; 0 is rejected).",
         examples=[800],
     )
     discharge_power_w: int | None = Field(
         default=None,
         ge=0,
-        le=10000,
+        le=20000,
         description="Optional force-discharge power in Watts for `EXPORT` (defaults to configured `max_discharge_w`; 0 is rejected).",
         examples=[800],
     )
     target_soc_pct: int | None = Field(
         default=None,
-        ge=10,
+        ge=0,
         le=100,
-        description="Optional hardware stop-SoC target (`42011 TARGET_SOC`) in percent (10–100).",
+        description="Optional hardware stop-SoC target (`42011 TARGET_SOC`) in percent (0–100).",
         examples=[95],
     )
     force: bool = Field(
@@ -671,7 +671,7 @@ def create_app(
                 "note": (
                     "Docker stdout/stderr logs are not read via the Docker socket for security reasons. "
                     "Inspect rotated container logs on the Docker host with: "
-                    "docker compose logs --tail=200 venuspilot p1-bridge astrameter"
+                    "docker compose logs --tail=200 venuspilot"
                 ),
             }
 

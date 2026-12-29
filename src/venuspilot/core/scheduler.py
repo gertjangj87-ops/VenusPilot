@@ -30,6 +30,7 @@ import httpx
 from venuspilot.adapters.batteries.base import BatteryDriver
 from venuspilot.adapters.meters.base import MeterProvider
 from venuspilot.adapters.prices.base import PriceProvider
+from venuspilot.adapters.prices.tariffs import is_daylight_utc
 from venuspilot.adapters.registry import (
     create_battery_driver,
     create_meter_provider,
@@ -51,8 +52,6 @@ from venuspilot.core.calibration import (
 )
 from venuspilot.core.config import Settings
 from venuspilot.core.logging_utils import (
-    EVENT_LOG_MAX_ROWS,
-    EVENT_LOG_RETENTION_DAYS,
     RingBufferLogHandler,
     attach_ring_buffer_handler,
     detach_ring_buffer_handler,
@@ -128,11 +127,12 @@ def compute_grid_avg_w_from_counters(
     *,
     elapsed_s: float = 900.0,
     max_elapsed_s: float = 960.0,
+    max_delta_kwh: float = 10.0,
 ) -> float | None:
     """Compute exact quarter-hour average grid power (W) from DSMR kWh counter delta.
 
     Uses `delta_kwh * 3_600_000 / elapsed_s` ONLY when counters span a valid quarter
-    (`720 <= elapsed_s <= 960`) and `|delta_kwh| <= 10.0`; otherwise falls back cleanly to 30s samples.
+    (`720 <= elapsed_s <= 960`) and `|delta_kwh| <= max_delta_kwh`; otherwise falls back cleanly to 30s samples.
     """
     if (
         start_net_kwh is not None
@@ -140,7 +140,7 @@ def compute_grid_avg_w_from_counters(
         and 720.0 <= elapsed_s <= max_elapsed_s
     ):
         delta_kwh = end_net_kwh - start_net_kwh
-        if abs(delta_kwh) <= 10.0:
+        if abs(delta_kwh) <= max_delta_kwh:
             return round(delta_kwh * 3_600_000.0 / elapsed_s, 1)
         logger.warning(
             "Implausible DSMR counter delta (%.3f kWh); falling back to 30s sample average",
@@ -229,6 +229,8 @@ class QuarterAccumulator:
         closing_net_meter_kwh: float | None = None,
         closing_ts: datetime | None = None,
         closing_mono: float | None = None,
+        max_plausible_power_w: float = 30000.0,
+        poll_interval_s: float = 30.0,
     ) -> None:
         if (
             not self.grid_samples
@@ -241,17 +243,19 @@ class QuarterAccumulator:
             and self.modbus_errors == 0
         ):
             return
+        max_boundary_skew_s = max(90.0, 2.5 * float(poll_interval_s))
         if final:
             expected_end = self.slot_start + timedelta(minutes=15)
             use_closing = closing_net_meter_kwh is not None
             if use_closing and closing_ts is not None:
-                # Outage guard: closing meter reading MUST lie within ±90s of quarter boundary!
-                if abs((closing_ts - expected_end).total_seconds()) > 90.0:
+                # Outage guard: closing meter reading MUST lie within ±max_boundary_skew_s of quarter boundary!
+                if abs((closing_ts - expected_end).total_seconds()) > max_boundary_skew_s:
                     logger.warning(
-                        "Discarding post-outage closing meter reading for %s (closing_ts=%s >90s from %s); "
-                        "falling back to 30s samples",
+                        "Discarding post-outage closing meter reading for %s (closing_ts=%s >%.0fs from %s); "
+                        "falling back to poll samples",
                         self.slot_start.isoformat(),
                         closing_ts.isoformat(),
+                        max_boundary_skew_s,
                         expected_end.isoformat(),
                     )
                     use_closing = False
@@ -265,20 +269,25 @@ class QuarterAccumulator:
                 elapsed_s = (end_ts - self.start_meter_ts).total_seconds()
             else:
                 elapsed_s = 0.0
+            max_delta_kwh = max(10.0, (max_plausible_power_w * 0.25 / 1000.0) * 1.25)
             grid_avg_w = compute_grid_avg_w_from_counters(
                 self.start_net_meter_kwh,
                 end_kwh,
                 self.grid_samples,
                 elapsed_s=elapsed_s,
+                max_elapsed_s=900.0 + max_boundary_skew_s,
+                max_delta_kwh=max_delta_kwh,
             )
         else:
             grid_avg_w = self._avg(self.grid_samples)
 
         batt_ac_avg_w = self._avg(self.batt_ac_samples)
+        expected_polls = max(2, int(round(900.0 / max(1.0, float(poll_interval_s)))))
+        min_grid_samples = max(2, int(round(0.2 * expected_polls)))
         if (
             final
             and batt_ac_avg_w is not None
-            and len(self.grid_samples) >= 6
+            and len(self.grid_samples) >= min_grid_samples
             and len(self.batt_ac_samples) < 0.5 * len(self.grid_samples)
         ):
             logger.warning(
@@ -349,7 +358,7 @@ class VenusPilotEngine:
         self.log_handler.register_secrets(settings.api.webhook_secret)
         self.log_handler.attach_storage(self.storage)
         attach_ring_buffer_handler(self.log_handler, logger_name="venuspilot")
-        self._http = http_client or httpx.AsyncClient(timeout=15.0)
+        self._http = http_client or httpx.AsyncClient(timeout=settings.http_timeout_s)
         self._owns_http = http_client is None
         self.battery: BatteryDriver = battery or modbus or create_battery_driver(settings)
         self.prices: PriceProvider = prices or create_price_provider(settings)
@@ -389,11 +398,11 @@ class VenusPilotEngine:
         self.ev_power_w: float = 0.0
         self.override: ManualOverride | None = None
 
-        # Live PV push state (via POST /api/pv; considered fresh for 120s)
+        # Live PV push state (via POST /api/pv; staleness TTL from solar.live_pv_stale_after_s)
         self.latest_pv_w: float | None = None
         self.latest_pv_updated_at: datetime | None = None
         self._latest_pv_mono: float | None = None
-        self._pv_stale_after_s: float = 120.0
+        self._pv_stale_after_s: float = settings.solar.live_pv_stale_after_s
 
         # Structured operational alarm flags (exposed via GET /api/status)
         self._alarm_battery_unreachable: bool = False
@@ -438,7 +447,10 @@ class VenusPilotEngine:
         self.last_plan_at: datetime | None = None
         self._last_plan_at_mono: float | None = None
         self._unhealthy_since_mono: float | None = None
-        self._watchdog_restart_after_s: float = 300.0
+        self._watchdog_restart_after_s: float = max(
+            float(settings.watchdog_restart_after_s),
+            6.0 * float(settings.modbus.poll_interval_s),
+        )
         self._fetch_lock = asyncio.Lock()
         self._plan_lock = asyncio.Lock()
         self._ev_release_task: asyncio.Task[None] | None = None
@@ -1314,6 +1326,8 @@ class VenusPilotEngine:
                         closing_net_meter_kwh=None if is_sim else net_meter_kwh,
                         closing_ts=now_utc,
                         closing_mono=now_mono,
+                        max_plausible_power_w=self.settings.p1_bridge.max_plausible_power_w,
+                        poll_interval_s=float(self.settings.modbus.poll_interval_s),
                     )
                     await asyncio.to_thread(
                         self.storage.save_daily_counters,
@@ -1355,7 +1369,8 @@ class VenusPilotEngine:
                     if carry_mono is not None
                     else ((now_utc - carry_ts).total_seconds() if carry_ts is not None else 999.0)
                 )
-                if carry_kwh is not None and carry_ts is not None and 0.0 <= carry_age_s <= 120.0:
+                max_carry_age_s = max(120.0, 3.5 * float(self.settings.modbus.poll_interval_s))
+                if carry_kwh is not None and carry_ts is not None and 0.0 <= carry_age_s <= max_carry_age_s:
                     self._accumulator.start_net_meter_kwh = carry_kwh
                     self._accumulator.start_meter_ts = carry_ts
                     self._accumulator.start_meter_mono = carry_mono
@@ -1426,9 +1441,11 @@ class VenusPilotEngine:
                         self.active_mode in {BatteryMode.HOLD, BatteryMode.DISCHARGE}
                         and pv_surplus_w > 100.0
                     )
-                    # Track coulomb-expected SoC during balance charge to measure BMS drift at 100%
+                    # Track coulomb-expected SoC during balance charge to measure BMS drift at max_soc
                     if (soft_bal or hard_bal) and is_charging_ctx:
-                        if self._bms_drift_anchor_soc is None and telemetry.soc_filtered_pct < 96.0:
+                        if self._bms_drift_anchor_soc is None and telemetry.soc_filtered_pct < (
+                            self.settings.battery.max_soc_pct - 4.0
+                        ):
                             self._bms_drift_anchor_soc = telemetry.soc_filtered_pct
                             self._bms_drift_anchor_chg_kwh = telemetry.total_charge_kwh
                     elif not (soft_bal or hard_bal):
@@ -1487,6 +1504,7 @@ class VenusPilotEngine:
                             self.storage,
                             cal.rte_anchor_ts,
                             now_utc,
+                            idle_threshold_w=self.settings.calibration.battery_idle_threshold_w,
                         )
                     await asyncio.to_thread(
                         calibrate_measured_rte,
@@ -1552,7 +1570,8 @@ class VenusPilotEngine:
             self._p1_stale_since_mono = now_mono
             self._last_p1_stale_tick_mono = now_mono
         elif self._last_p1_stale_tick_mono is not None:
-            dt_s = max(0.0, min(120.0, now_mono - self._last_p1_stale_tick_mono))
+            max_tick_s = max(120.0, 4.0 * float(self.settings.modbus.poll_interval_s))
+            dt_s = max(0.0, min(max_tick_s, now_mono - self._last_p1_stale_tick_mono))
             self._last_p1_stale_tick_mono = now_mono
             ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
             local_day = ts_now.astimezone(self.tz).strftime("%Y-%m-%d")
@@ -1595,9 +1614,11 @@ class VenusPilotEngine:
             now_utc = datetime.now(timezone.utc)
             local_now = now_utc.astimezone(self.tz)
 
-            # Refresh EPEX if forced, empty, >60m old, after 13:05 CET when tomorrow is missing,
+            # Refresh EPEX if forced, empty, >60m old, after configured publish time when tomorrow is missing,
             # or after 2m when prices.forecast.enabled is on but the predicted tail is still missing.
-            after_epex_pub = local_now.hour > 13 or (local_now.hour == 13 and local_now.minute >= 5)
+            pub_h = self.settings.prices.day_ahead_publish_hour
+            pub_m = self.settings.prices.day_ahead_publish_minute
+            after_epex_pub = local_now.hour > pub_h or (local_now.hour == pub_h and local_now.minute >= pub_m)
             missing_forecast_tail = (
                 self.settings.prices.forecast.enabled
                 and not any(s.is_predicted for s in self._price_slots)
@@ -1606,8 +1627,13 @@ class VenusPilotEngine:
                 force
                 or not self._price_slots
                 or self._prices_fetched_at is None
-                or (now_utc - self._prices_fetched_at) >= timedelta(minutes=60)
-                or (not self._tomorrow_available and after_epex_pub)
+                or (now_utc - self._prices_fetched_at)
+                >= timedelta(minutes=self.settings.prices.refresh_interval_minutes)
+                or (
+                    not self._tomorrow_available
+                    and after_epex_pub
+                    and (now_utc - self._prices_fetched_at) >= timedelta(minutes=5)
+                )
                 or (missing_forecast_tail and (now_utc - self._prices_fetched_at) >= timedelta(minutes=2))
             )
             if need_epex:
@@ -1660,12 +1686,13 @@ class VenusPilotEngine:
                 except Exception as exc:
                     logger.error("Failed to fetch EPEX prices: %s", exc)
 
-            # Refresh Open-Meteo PV forecast every 60 minutes
+            # Refresh solar PV forecast at configured interval (default 60 minutes)
             need_pv = (
                 force
                 or not self._pv_forecast
                 or self._pv_fetched_at is None
-                or (now_utc - self._pv_fetched_at) >= timedelta(minutes=60)
+                or (now_utc - self._pv_fetched_at)
+                >= timedelta(minutes=self.settings.solar.refresh_interval_minutes)
             )
             if need_pv:
                 try:
@@ -1743,7 +1770,7 @@ class VenusPilotEngine:
             current_soc = (
                 self.latest_telemetry.soc_filtered_pct
                 if self.latest_telemetry is not None
-                else 50.0
+                else (self.settings.battery.min_soc_pct + self.settings.battery.max_soc_pct) / 2.0
             )
             soft_bal, hard_bal = self.battery.balance_monitor.status(
                 cal.last_full_balance_at, now_utc=now_utc
@@ -2008,6 +2035,8 @@ class VenusPilotEngine:
                 self.settings.calibration,
                 max_discharge_w=self.settings.battery.max_discharge_w,
                 tz_name=self.settings.location.timezone,
+                latitude=self.settings.location.latitude,
+                longitude=self.settings.location.longitude,
                 now_utc=now_utc,
             )
             calibrate_usable_capacity_kwh(
@@ -2016,10 +2045,12 @@ class VenusPilotEngine:
                 self.settings.battery,
                 now_utc=now_utc,
             )
+            standby_min_q = 16 if self.settings.modbus.soc_register_mode == "legacy_32104" else 8
             calibrate_standby_loss_w(
                 self.storage,
                 self.settings.calibration,
                 self.settings.battery,
+                min_quarters=standby_min_q,
                 now_utc=now_utc,
             )
             _, pv_pred, pv_actual, pv_error = calibrate_pv_factor_for_day(
@@ -2036,6 +2067,7 @@ class VenusPilotEngine:
                 longitude=self.settings.location.longitude,
                 tz_name=self.settings.location.timezone,
                 pv_planes=self.settings.solar.planes,
+                window_days=self.settings.storage.retention_days,
                 now_utc=now_utc,
             )
             cal_after = self.storage.load_calibration(self.settings.calibration)
@@ -2065,8 +2097,8 @@ class VenusPilotEngine:
             self.storage.save_daily_counters(counter_snapshot, max_days=3, now_utc=counter_ts)
             pruned = self.storage.prune_old_telemetry(self.settings.storage.retention_days, now_utc=now_utc)
             self.storage.prune_event_log(
-                max_rows=EVENT_LOG_MAX_ROWS,
-                retention_days=EVENT_LOG_RETENTION_DAYS,
+                max_rows=self.settings.storage.event_log_max_rows,
+                retention_days=self.settings.storage.event_log_retention_days,
                 now_utc=now_utc,
             )
             self.storage.wal_checkpoint_truncate()
@@ -2174,7 +2206,11 @@ class VenusPilotEngine:
             if pv_act is not None and math.isfinite(float(pv_act)):
                 pv_eff = max(0.0, float(pv_act))
             elif (pv_raw is not None and math.isfinite(float(pv_raw)) and float(pv_raw) < 20.0) or (
-                0 <= local_hr < 5
+                not is_daylight_utc(
+                    ts,
+                    latitude=self.settings.location.latitude,
+                    longitude=self.settings.location.longitude,
+                )
             ):
                 pv_eff = 0.0
             else:
@@ -2217,7 +2253,10 @@ class VenusPilotEngine:
         never spams the ring buffer or SQLite `event_log`.
         """
         try:
-            reading = await asyncio.wait_for(self.meter.read(client=self._http), timeout=1.0)
+            reading = await asyncio.wait_for(
+                self.meter.read(client=self._http),
+                timeout=self.settings.meter.live_timeout_s,
+            )
             p1_data = {
                 "power_w": reading.power_w,
                 "import_w": reading.import_w,
@@ -2357,8 +2396,12 @@ class VenusPilotEngine:
         if self.latest_plan.current_slot.price_sell_eur >= 0.0:
             return False
         eff_grid_w = (grid_w + batt_ac_w) if (is_sim and grid_w is not None) else grid_w
-        full_battery = soc_pct is not None and soc_pct >= (self.settings.battery.max_soc_pct - 2.0)
-        exporting_overflow = eff_grid_w is not None and eff_grid_w < -100.0
+        full_battery = soc_pct is not None and soc_pct >= (
+            self.settings.battery.max_soc_pct - self.settings.planner.curtail_full_soc_margin_pct
+        )
+        exporting_overflow = (
+            eff_grid_w is not None and eff_grid_w < -self.settings.planner.curtail_export_threshold_w
+        )
         return bool(full_battery or exporting_overflow)
 
     def _battery_status_dict(self, *, now_utc: datetime | None = None) -> dict[str, Any]:
@@ -2849,13 +2892,14 @@ class VenusPilotEngine:
                 and (ts_now - self._started_at).total_seconds() < 120.0
             )
 
+        max_poll_age_s = max(120.0, 4.0 * float(self.settings.modbus.poll_interval_s))
         if self._started_at is not None or self._started_mono is not None or self._tasks:
-            poll_ok = (poll_age_s is not None and 0.0 <= poll_age_s < 120.0) or in_grace
+            poll_ok = (poll_age_s is not None and 0.0 <= poll_age_s < max_poll_age_s) or in_grace
             plan_ok = (plan_age_s is not None and 0.0 <= plan_age_s < 1500.0) or in_grace
         else:
             # Lifecycle not started (e.g. unit tests with manage_lifecycle=False):
             # still fail if explicit stale timestamps were recorded.
-            poll_ok = poll_age_s is None or (0.0 <= poll_age_s < 120.0)
+            poll_ok = poll_age_s is None or (0.0 <= poll_age_s < max_poll_age_s)
             plan_ok = plan_age_s is None or (0.0 <= plan_age_s < 1500.0)
 
         healthy = tasks_ok and poll_ok and plan_ok
@@ -2965,8 +3009,13 @@ class VenusPilotEngine:
                 local_now = datetime.now(self.tz)
                 today_key = local_now.strftime("%Y-%m-%d")
 
-                past_0315 = local_now.hour > 3 or (local_now.hour == 3 and local_now.minute >= 15)
-                if past_0315 and self._last_calibration_day != today_key:
+                cal_min_of_day = (
+                    self.settings.storage.daily_maintenance_hour * 60
+                    + self.settings.storage.daily_maintenance_minute
+                )
+                now_min_of_day = local_now.hour * 60 + local_now.minute
+                past_cal = now_min_of_day >= cal_min_of_day
+                if past_cal and self._last_calibration_day != today_key:
                     if await self._safe_run("daily_calibration", self.run_daily_calibration):
                         self._last_calibration_day = today_key
                         try:
@@ -2976,8 +3025,8 @@ class VenusPilotEngine:
                         except sqlite3.Error as exc:
                             logger.error("SQLite error saving last_calibration_day: %s", exc)
 
-                past_0320 = local_now.hour > 3 or (local_now.hour == 3 and local_now.minute >= 20)
-                if past_0320 and self._last_backup_day != today_key:
+                past_backup = now_min_of_day >= min(23 * 60 + 59, cal_min_of_day + 5)
+                if past_backup and self._last_backup_day != today_key:
                     if await self._safe_run(
                         "daily_backup",
                         lambda day=today_key: self.run_daily_backup(day_str=day),

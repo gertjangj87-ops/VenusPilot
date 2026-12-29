@@ -127,8 +127,13 @@ class MarstekModbusDriver:
         self.soc_filter = SocGlitchFilter(
             max_jump_pct=modbus_cfg.soc_glitch_max_jump_pct,
             confirm_reads=modbus_cfg.soc_glitch_confirm_reads,
+            confirm_band_pct=max(2.0, min(5.0, 2.0 * float(modbus_cfg.poll_interval_s) / 30.0)),
         )
-        self.balance_monitor = BalanceMonitor(modbus_cfg)
+        self.balance_monitor = BalanceMonitor(modbus_cfg, max_soc_pct=battery_cfg.max_soc_pct)
+        self._max_plausible_power_w: int = max(
+            _MAX_PLAUSIBLE_AC_POWER_W,
+            2 * max(int(battery_cfg.max_charge_w), int(battery_cfg.max_discharge_w)),
+        )
         self._last_applied: ModeCommand | None = None
         self._last_attempted: ModeCommand | None = None
         self._last_verified_registers: dict[int, int] = {}
@@ -398,8 +403,8 @@ class MarstekModbusDriver:
 
         # Plausibility sentinel guard (DRV-06: rejects dead BMS 0.0V, >100V, DC/AC int16 sentinels, >350V AC, zeroed counters)
         if (
-            abs(ac_w) > _MAX_PLAUSIBLE_AC_POWER_W
-            or abs(batt_dc_w) > _MAX_PLAUSIBLE_AC_POWER_W
+            abs(ac_w) > self._max_plausible_power_w
+            or abs(batt_dc_w) > self._max_plausible_power_w
             or not (_MIN_PLAUSIBLE_BATT_VOLTAGE_V <= batt_v <= _MAX_PLAUSIBLE_BATT_VOLTAGE_V)
             or not (0.0 <= ac_v <= _MAX_PLAUSIBLE_AC_VOLTAGE_V)
             or counter_drop_glitch
@@ -487,7 +492,8 @@ class MarstekModbusDriver:
             and self._last_applied is not None
             and self._last_applied.mode == BatteryMode.CHARGE
             and force_block[0] == FORCE_MODE_STOP
-            and soc_filtered >= 98.0
+            and soc_filtered
+            >= (min(float(self._last_applied.target_soc_pct), self.battery_cfg.max_soc_pct) - 2.0)
         )
 
         return BatteryTelemetry(
@@ -588,13 +594,14 @@ class MarstekModbusDriver:
         self._last_verified_registers.clear()
         if self._drift_circuit_open:
             opened = self._drift_circuit_opened_mono or 0.0
-            if (ts_mono - opened) >= _DRIFT_CIRCUIT_COOLDOWN_S:
-                # Auto-probe after 60m cooldown for ONE fresh attempt (e.g. BMS fault recovered)
+            cooldown_s = float(self.cfg.drift_circuit_cooldown_s)
+            if (ts_mono - opened) >= cooldown_s:
+                # Auto-probe after cooldown for ONE fresh attempt (e.g. BMS fault recovered)
                 self._drift_circuit_opened_mono = ts_mono
                 self._drift_circuit_probe_allowed = True
                 self._drift_detected = True
                 logger.warning(
-                    "Modbus drift circuit breaker 60m cooldown elapsed (mode=%s: %s); allowing 1 recovery probe",
+                    "Modbus drift circuit breaker cooldown elapsed (mode=%s: %s); allowing 1 recovery probe",
                     cmd.mode.value,
                     ", ".join(mismatches),
                 )
@@ -602,7 +609,7 @@ class MarstekModbusDriver:
                 logger.debug(
                     "Suppressing Modbus drift recovery while circuit breaker OPEN (mode=%s, %.0fs left)",
                     cmd.mode.value,
-                    _DRIFT_CIRCUIT_COOLDOWN_S - (ts_mono - opened),
+                    cooldown_s - (ts_mono - opened),
                 )
             return
 
@@ -954,15 +961,16 @@ class MarstekModbusDriver:
         self._drift_consecutive_failures += 1
         backoff_idx = min(self._drift_consecutive_failures - 1, len(_DRIFT_BACKOFF_STEPS_S) - 1)
         self._drift_next_retry_mono = ts_mono + _DRIFT_BACKOFF_STEPS_S[backoff_idx]
-        if self._drift_consecutive_failures >= _DRIFT_CIRCUIT_BREAKER_FAILURES:
+        if self._drift_consecutive_failures >= self.cfg.drift_circuit_breaker_failures:
             if not self._drift_circuit_open:
                 self._drift_circuit_alert_pending = True
                 logger.critical(
                     "Modbus drift circuit breaker OPEN after %d consecutive apply failures for %s "
-                    "(%s); halting recovery writes for 60m to protect flash/EEPROM",
+                    "(%s); halting recovery writes for %.0fs to protect flash/EEPROM",
                     self._drift_consecutive_failures,
                     cmd.mode.value,
                     detail,
+                    float(self.cfg.drift_circuit_cooldown_s),
                 )
             self._drift_circuit_open = True
             self._drift_circuit_opened_mono = ts_mono
@@ -1018,7 +1026,8 @@ class MarstekModbusDriver:
         ts_mono = now_mono if now_mono is not None else time.monotonic()
         if not force and self._drift_circuit_open:
             opened = self._drift_circuit_opened_mono or 0.0
-            cooldown_elapsed = (ts_mono - opened) >= _DRIFT_CIRCUIT_COOLDOWN_S
+            cooldown_s = float(self.cfg.drift_circuit_cooldown_s)
+            cooldown_elapsed = (ts_mono - opened) >= cooldown_s
             if self._drift_circuit_probe_allowed or cooldown_elapsed:
                 self._drift_circuit_probe_allowed = False
                 self._drift_circuit_opened_mono = ts_mono
@@ -1026,7 +1035,7 @@ class MarstekModbusDriver:
                 logger.warning(
                     "Suppressing Modbus apply_mode(%s) while drift circuit breaker OPEN (%.0fs left)",
                     cmd.mode.value,
-                    max(0.0, _DRIFT_CIRCUIT_COOLDOWN_S - (ts_mono - opened)),
+                    max(0.0, cooldown_s - (ts_mono - opened)),
                 )
                 return False, False
 

@@ -1849,6 +1849,156 @@ async def test_modbus_stats_persistence_and_status_api_timeseries(tmp_path) -> N
         live_html = client.get("/live")
         assert live_html.status_code == 200
         assert "modbus-svg" in live_html.text
+        assert "svgEl(" not in live_html.text
         assert "innerHTML" not in live_html.text
     finally:
         await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_hardcoded_audit_fixes_config_consistency_and_adapter_options() -> None:
+    """Verify H1-H10 & adapter options wiring from the hardcoded-variables audit."""
+    from venuspilot.adapters.batteries.marstek_venus_e3.driver import MarstekModbusDriver
+    from venuspilot.adapters.batteries.simulator.driver import SimulatedBatteryDriver
+    from venuspilot.adapters.registry import (
+        create_meter_provider,
+        create_price_provider,
+        create_solar_provider,
+    )
+    from venuspilot.core.api import OverridePayload
+    from venuspilot.core.config import NeutralStrategy, P1BridgeConfig
+
+    # H8: No hardcoded private LAN IP default
+    assert P1BridgeConfig().dongle_ws_url == ""
+
+    # H5: OverridePayload aligns with BatteryConfig (up to 20 kW, target_soc >= 0%)
+    ov = OverridePayload(mode="CHARGE", charge_power_w=15000, target_soc_pct=5)
+    assert ov.charge_power_w == 15000 and ov.target_soc_pct == 5
+
+    # H1: health_check poll_age_s threshold scales with modbus.poll_interval_s
+    settings = Settings()
+    settings.modbus.poll_interval_s = 120
+    engine = _seed_engine(settings)
+    try:
+        now = datetime.now(timezone.utc)
+        engine.last_poll_attempt_at = now - timedelta(seconds=200)
+        engine.last_plan_attempt_at = now - timedelta(seconds=60)
+        healthy, info = engine.health_check(now_utc=now)
+        assert healthy is True and info["poll_age_s"] == pytest.approx(200.0, abs=1.0)
+    finally:
+        await engine.stop()
+
+    # H4: MarstekModbusDriver scales plausible power bound with BatteryConfig
+    s_big = Settings()
+    s_big.battery.max_charge_w = 10000
+    drv = MarstekModbusDriver(s_big.modbus, s_big.battery)
+    assert drv._max_plausible_power_w == 20000
+
+    # H7: SimulatedBatteryDriver derives absorbs_pv_in_hold from neutral_strategy & honors ac_voltage_v
+    s_sim = Settings()
+    s_sim.modbus.neutral_strategy = NeutralStrategy.FORCE_STANDBY
+    sim = SimulatedBatteryDriver(s_sim.battery, balance_cfg=s_sim.modbus, ac_voltage_v=240.0)
+    assert sim.capabilities.absorbs_pv_in_hold is False
+    tel = await sim.poll()
+    assert tel.ac_voltage_v == 240.0
+
+    # 2.2: Adapter options (timeout_s, url, api_key, publish_hour/minute) are honored
+    s_opts = Settings()
+    s_opts.prices.type = "energyzero_nl"
+    s_opts.prices.fallback_type = "entsoe"
+    s_opts.prices.day_ahead_publish_hour = 14
+    s_opts.prices.day_ahead_publish_minute = 10
+    s_opts.prices.options = {"timeout_s": 22.0, "url": "https://example.invalid/prices", "api_key": "k"}
+    s_opts.solar.options = {"timeout_s": 19.0, "url": "https://example.invalid/solar", "api_key": "sk"}
+    s_opts.meter.options = {"timeout_s": 8.5}
+
+    price_prov = create_price_provider(s_opts)
+    assert price_prov.publish_hour == 14 and price_prov.publish_minute == 10
+    assert price_prov.primary.timeout_s == 22.0
+    assert price_prov.primary.public_url == "https://example.invalid/prices"
+    assert price_prov.fallback.api_url == "https://example.invalid/prices"
+
+    solar_prov = create_solar_provider(s_opts)
+    assert solar_prov.timeout_s == 19.0
+    assert solar_prov.api_url == "https://example.invalid/solar"
+    assert solar_prov.api_key == "sk"
+
+    meter_prov = create_meter_provider(s_opts)
+    assert meter_prov.timeout_s == 8.5
+
+
+def test_group_a_b_c_dynamic_calibration_planner_and_safety_fixes() -> None:
+    """Verify Group A/B/C fixes: winter min_soc usable capacity, standby min_quarters, soft-balance small PV, glitch band."""
+    from venuspilot.core.calibration import calibrate_standby_loss_w, calibrate_usable_capacity_kwh
+    from venuspilot.core.config import BatteryConfig, CalibrationConfig
+    from venuspilot.core.planner import _pick_soft_balance_slot
+    from venuspilot.core.safety import SocGlitchFilter
+
+    # A1: calibrate_usable_capacity_kwh works with winter min_soc_pct=25% (usable 3.20 kWh < 0.65 * 5.12!)
+    st = Storage(":memory:")
+    try:
+        batt_winter = BatteryConfig(nominal_capacity_kwh=5.12, usable_capacity_kwh=3.20, min_soc_pct=25.0, max_soc_pct=100.0)
+        cal_cfg = CalibrationConfig()
+        t0 = datetime(2026, 12, 20, 16, 0, tzinfo=timezone.utc)
+        # 10 quarters discharging 3.10 kWh across 75% SoC swing (100% -> 25%) -> implied 3.10 kWh
+        for i in range(10):
+            s0 = 100.0 - i * 7.5
+            s1 = 100.0 - (i + 1) * 7.5
+            st.upsert_telemetry_15m(
+                t0 + timedelta(minutes=15 * i),
+                grid_avg_w=100.0,
+                batt_ac_avg_w=-1240.0,
+                soc_start_pct=s0,
+                soc_end_pct=s1,
+            )
+        val, updated = calibrate_usable_capacity_kwh(st, cal_cfg, batt_winter, now_utc=t0 + timedelta(hours=3))
+        assert updated is True and val is not None and 3.0 <= val <= 3.3
+
+        # A3: calibrate_standby_loss_w requires >= 8 quarters (2h) by default, ignoring 4-quarter (1h) noisy runs
+        st_sb = Storage(":memory:")
+        try:
+            for i in range(4):
+                st_sb.upsert_telemetry_15m(
+                    t0 + timedelta(minutes=15 * i),
+                    grid_avg_w=300.0,
+                    batt_ac_avg_w=0.0,
+                    soc_start_pct=60.0 - i * 0.1,
+                    soc_end_pct=60.0 - (i + 1) * 0.1,
+                )
+            _, upd_short = calibrate_standby_loss_w(st_sb, cal_cfg, batt_winter, now_utc=t0 + timedelta(hours=2))
+            assert upd_short is False
+            for i in range(4, 8):
+                st_sb.upsert_telemetry_15m(
+                    t0 + timedelta(minutes=15 * i),
+                    grid_avg_w=300.0,
+                    batt_ac_avg_w=0.0,
+                    soc_start_pct=60.0 - i * 0.1,
+                    soc_end_pct=60.0 - (i + 1) * 0.1,
+                )
+            loss_w, upd_long = calibrate_standby_loss_w(st_sb, cal_cfg, batt_winter, now_utc=t0 + timedelta(hours=3))
+            assert upd_long is True and loss_w is not None and loss_w > 0.0
+        finally:
+            st_sb.close()
+    finally:
+        st.close()
+
+    # A6: _pick_soft_balance_slot uses 0.20 kWh PV surplus when battery only needs 0.16 kWh to reach 100%
+    idx = _pick_soft_balance_slot(
+        buy_prices=[0.10] * 4 + [0.25] * 4,
+        sell_prices=[0.05] * 8,
+        pv_surpluses_kwh=[0.0, 0.0, 0.0, 0.0, 0.10, 0.10, 0.0, 0.0],
+        e_init=3.94,
+        e_max=4.10,
+        max_chg_kwh=0.20,
+        rte=0.80,
+    )
+    assert idx == 5
+
+    # A9: SocGlitchFilter with wider confirm_band_pct accepts real fast-charging jump across 3 polls
+    gf = SocGlitchFilter(max_jump_pct=15.0, confirm_reads=3, confirm_band_pct=3.5)
+    assert gf.filter(50.0) == 50.0
+    assert gf.filter(72.0) == 50.0
+    assert gf.filter(74.5) == 50.0
+    assert gf.filter(77.0) == 77.0
+
+

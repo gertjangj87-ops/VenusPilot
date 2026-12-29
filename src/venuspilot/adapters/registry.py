@@ -159,6 +159,8 @@ def create_price_provider(settings: Settings, **kwargs: Any) -> Any:
             primary_name=primary_name,
             fallback_name=fallback_name,
             tz_name=settings.location.timezone,
+            publish_hour=settings.prices.day_ahead_publish_hour,
+            publish_minute=settings.prices.day_ahead_publish_minute,
         )
 
     if settings.prices.forecast.enabled and primary_name != "epex_predictor":

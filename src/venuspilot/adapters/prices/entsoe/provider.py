@@ -126,6 +126,13 @@ def parse_entsoe_day_ahead_xml(
     skipped = 0
 
     for ts_elem in _find_children(root, "TimeSeries"):
+        curr_el = _find_child(ts_elem, "currency_Unit.name")
+        curr_name = (curr_el.text or "EUR").strip().upper() if curr_el is not None else "EUR"
+        if curr_name != "EUR":
+            logger.warning(
+                "ENTSO-E TimeSeries currency is %r (expected 'EUR'); prices will be interpreted as EUR/kWh",
+                curr_name,
+            )
         unit_el = _find_child(ts_elem, "price_Measure_Unit.name")
         unit_name = (unit_el.text or "MWH").strip().upper() if unit_el is not None else "MWH"
         divisor = 1000.0 if unit_name == "MWH" else 1.0
@@ -239,6 +246,7 @@ async def fetch_entsoe_prices(
     longitude: float = 5.10,
     include_past_today: bool = False,
     timeout_s: float = 45.0,
+    api_url: str = ENTSOE_API_URL,
     client: httpx.AsyncClient | None = None,
 ) -> tuple[list[PriceSlot], bool]:
     """Fetch official Day-Ahead prices for today + tomorrow from ENTSO-E Transparency Platform."""
@@ -273,7 +281,7 @@ async def fetch_entsoe_prices(
     owns_client = client is None
     http = client or httpx.AsyncClient(timeout=timeout_s)
     try:
-        resp = await http.get(ENTSOE_API_URL, params=params, timeout=timeout_s)
+        resp = await http.get(api_url, params=params, timeout=timeout_s)
         if resp.status_code != 200:
             # Never include `resp.request.url` (which contains securityToken) in error messages
             raise RuntimeError(f"ENTSO-E HTTP {resp.status_code} for zone {bidding_zone}")
@@ -310,6 +318,7 @@ class EntsoePriceProvider:
         latitude: float = 52.10,
         longitude: float = 5.10,
         timeout_s: float = 45.0,
+        api_url: str = ENTSOE_API_URL,
     ) -> None:
         self.api_key = api_key
         self.tariff = tariff
@@ -318,6 +327,7 @@ class EntsoePriceProvider:
         self.latitude = latitude
         self.longitude = longitude
         self.timeout_s = timeout_s
+        self.api_url = api_url
 
     async def fetch_prices(
         self,
@@ -336,6 +346,7 @@ class EntsoePriceProvider:
             longitude=self.longitude,
             include_past_today=include_past_today,
             timeout_s=self.timeout_s,
+            api_url=self.api_url,
             client=client,
         )
 
@@ -355,4 +366,5 @@ def _build_entsoe_provider(settings: Settings) -> EntsoePriceProvider:
         latitude=settings.location.latitude,
         longitude=settings.location.longitude,
         timeout_s=float(opts.get("timeout_s", 45.0)),
+        api_url=str(opts.get("url", ENTSOE_API_URL)),
     )

@@ -87,4 +87,8 @@ class P1BridgeHttpMeterProvider:
     tier="core",
 )
 def _build_p1_bridge_http(settings: Settings) -> P1BridgeHttpMeterProvider:
-    return P1BridgeHttpMeterProvider(url=settings.p1_bridge.venuspilot_p1_url)
+    opts = settings.meter.options or {}
+    return P1BridgeHttpMeterProvider(
+        url=settings.p1_bridge.venuspilot_p1_url,
+        timeout_s=float(opts.get("timeout_s", 5.0)),
+    )
