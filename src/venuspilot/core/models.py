@@ -204,7 +204,15 @@ class CalibrationSnapshot:
     measured_rte: float
     load_profile_w: dict[str, float] = field(default_factory=dict)
     load_profile_quantiles: dict[str, dict[str, float]] = field(default_factory=dict)
+    load_profile_coverable_w: dict[str, float] | None = None
+    load_profile_hourly_w: dict[str, list[float]] | None = None
+    load_profile_hourly_coverable_w: dict[str, list[float]] | None = None
+    away_base_load_w: float | None = None
     pv_multiplane: dict[str, Any] | None = None
+    measured_usable_kwh: float | None = None
+    measured_standby_loss_w: float | None = None
+    last_bms_drift_pct: float | None = None
+    last_bms_drift_at: datetime | None = None
     last_full_balance_at: datetime | None = None
     rte_anchor_ts: datetime | None = None
     rte_anchor_soc: float | None = None

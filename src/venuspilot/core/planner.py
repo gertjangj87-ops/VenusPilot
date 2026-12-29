@@ -662,10 +662,22 @@ def build_plan(
     buy_prices = [s.buy_eur_kwh for s in slots]
     sell_prices = [s.sell_eur_kwh for s in slots]
 
+    if (
+        calibration.measured_usable_kwh is not None
+        and math.isfinite(calibration.measured_usable_kwh)
+        and 0.5 <= calibration.measured_usable_kwh <= battery_cfg.nominal_capacity_kwh
+    ):
+        battery_cfg = battery_cfg.model_copy(
+            update={"usable_capacity_kwh": float(calibration.measured_usable_kwh)}
+        )
+
     tz = ZoneInfo(tz_name)
     cal_cfg = calibration_cfg or CalibrationConfig()
     use_profile = bool(calibration.load_profile_w)
     quantiles_map = calibration.load_profile_quantiles or {}
+    coverable_map = calibration.load_profile_coverable_w or {}
+    hourly_map = calibration.load_profile_hourly_w or {}
+    hourly_cov_map = calibration.load_profile_hourly_coverable_w or {}
     slot_load_w_list: list[float] = []
     slot_load_p75_w_list: list[float] = []
     pv_pred_w_list: list[float] = []
@@ -683,11 +695,32 @@ def build_plan(
     if use_multiplane:
         from venuspilot.core.calibration import predict_pv_multiplane_w
     for s in slots:
-        if use_profile:
-            slot_away = away_mode and (away_until is None or s.start_utc < away_until)
-            blk = night_blk if slot_away else cal_cfg.block_for_hour(s.start_utc.astimezone(tz).hour)
+        dt_loc = s.start_utc.astimezone(tz)
+        local_hr = dt_loc.hour
+        slot_away = away_mode and (away_until is None or s.start_utc < away_until)
+        if slot_away and calibration.away_base_load_w is not None and math.isfinite(calibration.away_base_load_w):
+            slot_load_w = float(calibration.away_base_load_w)
+            slot_coverable_w = slot_load_w
+            slot_load_p75_w = slot_load_w
+        elif use_profile:
+            blk = night_blk if slot_away else cal_cfg.block_for_hour(local_hr)
+            day_key = "weekend" if dt_loc.weekday() >= 5 else "weekday"
+            h_arr = None if slot_away else (hourly_map.get(day_key) or hourly_map.get("all"))
+            hc_arr = None if slot_away else (hourly_cov_map.get(day_key) or hourly_cov_map.get("all"))
             q_entry = quantiles_map.get(blk.name)
-            if (
+            if isinstance(h_arr, list) and len(h_arr) == 24 and math.isfinite(float(h_arr[local_hr])):
+                slot_load_w = float(h_arr[local_hr])
+                if isinstance(hc_arr, list) and len(hc_arr) == 24 and math.isfinite(float(hc_arr[local_hr])):
+                    slot_coverable_w = min(slot_load_w, float(hc_arr[local_hr]))
+                else:
+                    slot_coverable_w = slot_load_w
+                p75_blk = (
+                    float(q_entry["p75"])
+                    if isinstance(q_entry, dict) and "p75" in q_entry and math.isfinite(float(q_entry["p75"]))
+                    else slot_load_w
+                )
+                slot_load_p75_w = max(slot_load_w, p75_blk)
+            elif (
                 isinstance(q_entry, dict)
                 and all(k in q_entry and math.isfinite(float(q_entry[k])) for k in ("p25", "p50", "p75"))
             ):
@@ -695,16 +728,30 @@ def build_plan(
                 p50_w = float(q_entry["p50"])
                 p75_w = float(q_entry["p75"])
                 slot_load_w = 0.25 * p25_w + 0.50 * p50_w + 0.25 * p75_w
+                cov_entry = coverable_map.get(blk.name)
+                slot_coverable_w = (
+                    min(slot_load_w, float(cov_entry))
+                    if (cov_entry is not None and math.isfinite(float(cov_entry)))
+                    else slot_load_w
+                )
                 slot_load_p75_w = max(slot_load_w, p75_w)
             else:
                 slot_load_w = float(calibration.load_profile_w.get(blk.name, blk.default_w))
+                cov_entry = coverable_map.get(blk.name)
+                slot_coverable_w = (
+                    min(slot_load_w, float(cov_entry))
+                    if (cov_entry is not None and math.isfinite(float(cov_entry)))
+                    else slot_load_w
+                )
                 slot_load_p75_w = slot_load_w
         else:
             slot_load_w = float(calibration.base_load_w)
+            slot_coverable_w = slot_load_w
             slot_load_p75_w = slot_load_w
         if not math.isfinite(slot_load_w) or slot_load_w < 0.0:
             raise ValueError(f"slot_load_w must be finite and >= 0 (got {slot_load_w!r})")
         slot_load_kwh = (slot_load_w / 1000.0) * _QUARTER_HOURS
+        slot_coverable_kwh = (max(0.0, slot_coverable_w) / 1000.0) * _QUARTER_HOURS
         fc_entry = pv_forecast.get(s.start_utc)
         raw_pv = fc_entry.raw_w if fc_entry is not None else 0.0
         if not math.isfinite(raw_pv):
@@ -735,7 +782,7 @@ def build_plan(
         slot_load_w_list.append(slot_load_w)
         slot_load_p75_w_list.append(slot_load_p75_w)
         pv_pred_w_list.append(pv_w)
-        net_loads_kwh.append(max(0.0, slot_load_kwh - pv_kwh))
+        net_loads_kwh.append(max(0.0, slot_coverable_kwh - pv_kwh))
         pv_surpluses_kwh.append(max(0.0, pv_kwh - slot_load_kwh))
 
     e_max = battery_cfg.usable_capacity_kwh

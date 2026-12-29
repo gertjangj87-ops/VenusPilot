@@ -154,20 +154,33 @@ git branch -d hotfix/modbus-register-fix
 
 ---
 
-## 6. Deploying & Rolling Back on Your Docker Host
+## 6. Deploying, Updating Sidecars & Rolling Back on Your Docker Host
 
-On your Docker host (Linux VM, Raspberry Pi, mini-PC, or NAS), deploy **explicit Git tags** rather than tracking `develop` blindly:
+On your Docker host (Linux VM, Raspberry Pi, mini-PC, or NAS), deploy **explicit Git tags** rather than tracking `develop` blindly — and **do not** use automated background updaters like Watchtower for a live battery controller.
+
+Use the included [`scripts/deploy.sh`](../scripts/deploy.sh) helper (or run the equivalent `docker compose` commands manually):
 
 ```bash
-# Deploy a specific Release Candidate or release tag
-git fetch --tags origin
-git checkout v0.1.0-rc.3
-docker compose build venuspilot
-docker compose up -d
-# (Append --profile p1-bridge --profile astrameter if you use those sidecars)
+# Standard RC / release deploy (builds venuspilot with --pull for Python security patches & verifies /health)
+./scripts/deploy.sh v0.1.0-rc.29
+
+# Recommended monthly or on-RC sidecar refresh (also pulls latest epexpredictor / astrameter / uni-meter
+# for your active COMPOSE_PROFILES, restarts only changed containers, verifies /health, and prunes old images)
+./scripts/deploy.sh v0.1.0-rc.29 --pull-sidecars
 
 # Confirm the running version inside the container
 docker compose run --rm venuspilot python -m venuspilot.cli --version
+```
+
+Manual equivalent:
+
+```bash
+git fetch --tags origin
+git checkout v0.1.0-rc.29
+docker compose pull --ignore-buildable   # optional: update active sidecars (epexpredictor, astrameter, ...)
+docker compose build --pull venuspilot
+docker compose up -d
+docker image prune -f                    # reclaim SSD space from superseded images
 ```
 
 ### Instant Rollback
