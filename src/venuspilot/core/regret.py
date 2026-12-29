@@ -2,7 +2,7 @@
 
 Compares what VenusPilot achieved (both simulated planned modes — useful already in
 Shadow Mode — and actual metered `batt_ac_avg_w` when running live) against:
-  1. Dumb 24/7 self-consumption (AstraMeter only, always DISCHARGE)
+  1. Dumb 24/7 self-consumption (always DISCHARGE)
   2. Perfect-foresight LP oracle (`_solve_lp` with exact actual house load, actual PV,
      and actual EPEX prices over the full period, respecting EV_PAUSE discharge blocks)
 
@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 
 from venuspilot.core.calibration import _finite_float
+from venuspilot.adapters.prices.tariffs import is_daylight_utc
 from venuspilot.core.config import BatteryConfig, CalibrationConfig, Settings
 from venuspilot.core.models import BatteryMode
 from venuspilot.core.planner import _solve_lp
@@ -94,6 +95,8 @@ def _extract_quarter_points(
     tz: ZoneInfo,
     estimate_pv_from_forecast: bool = False,
     pv_factor: float = 0.85,
+    latitude: float = 52.10,
+    longitude: float = 5.10,
 ) -> tuple[list[_QuarterPoint], int, int]:
     """Reconstruct valid actual house load & PV per quarter grouped by local day.
 
@@ -120,8 +123,10 @@ def _extract_quarter_points(
         pv_raw = _finite_float(row.get("pv_forecast_raw_w"))
         pv_act = _finite_float(row.get("pv_actual_w"))
         if pv_act is None:
-            # Treat missing PV as 0 W at night (00:00-05:00 local or raw forecast < 20 W)
-            if (pv_raw is not None and pv_raw < 20.0) or (0 <= local_hr < 5):
+            # Treat missing PV as 0 W at night (astronomical night or raw forecast < 20 W)
+            if (pv_raw is not None and pv_raw < 20.0) or not is_daylight_utc(
+                dt_utc, latitude=latitude, longitude=longitude
+            ):
                 pv_act_eff = 0.0
             elif estimate_pv_from_forecast and pv_raw is not None:
                 pv_act_eff = max(0.0, pv_raw * pv_factor)
@@ -163,7 +168,12 @@ def _extract_quarter_points(
     days_skipped = 0
     for day in sorted(by_day.keys()):
         pts = sorted(by_day[day], key=lambda p: p.slot_start_utc)
-        if len(pts) >= 72:
+        y, m, d = (int(x) for x in day.split("-"))
+        d_start = datetime(y, m, d, 0, 0, tzinfo=tz).astimezone(timezone.utc)
+        d_end = (datetime(y, m, d, 0, 0, tzinfo=tz) + timedelta(days=1)).astimezone(timezone.utc)
+        expected_q = max(1, int(round((d_end - d_start).total_seconds() / 900.0)))
+        min_day_q = int(0.75 * expected_q)
+        if len(pts) >= min_day_q:
             days_analyzed += 1
             valid_points.extend(pts)
         else:
@@ -188,6 +198,11 @@ def _simulate_modes(
     e = e_init
     max_chg_kwh = (battery_cfg.max_charge_w / 1000.0) * _QUARTER_HOURS
     max_dis_kwh = (battery_cfg.max_discharge_w / 1000.0) * _QUARTER_HOURS
+    chg_low_kwh = min(battery_cfg.charge_low_tier_w, battery_cfg.max_charge_w) / 1000.0 * _QUARTER_HOURS
+    dis_low_kwh = min(battery_cfg.discharge_low_tier_w, battery_cfg.max_discharge_w) / 1000.0 * _QUARTER_HOURS
+    eta_c_low = rte
+    eta_c_high = max(0.50, rte - battery_cfg.charge_high_tier_rte_penalty)
+    dis_high_factor = 1.0 / max(0.50, 1.0 - battery_cfg.discharge_high_tier_rte_penalty)
 
     gross_savings = 0.0
     total_chg = 0.0
@@ -203,29 +218,49 @@ def _simulate_modes(
         c_pv = 0.0
         dis_house = 0.0
         dis_export = 0.0
-        room_ac_in = max(0.0, (e_max - e) / rte)
+        room_e = max(0.0, e_max - e)
+        in_low_cap = min(chg_low_kwh, room_e / eta_c_low)
+        rem_room_e = max(0.0, room_e - in_low_cap * eta_c_low)
+        in_high_cap = min(max(0.0, max_chg_kwh - chg_low_kwh), rem_room_e / eta_c_high)
+        room_ac_in = in_low_cap + in_high_cap
+
+        out_low_cap = min(dis_low_kwh, e)
+        rem_e = max(0.0, e - out_low_cap)
+        out_high_cap = min(max(0.0, max_dis_kwh - dis_low_kwh), rem_e / dis_high_factor)
+        avail_ac_out = out_low_cap + out_high_cap
 
         if mode == BatteryMode.CHARGE:
             total_in = min(max_chg_kwh, room_ac_in)
             c_pv = min(pv_surplus, total_in)
             c_grid = max(0.0, total_in - c_pv)
         elif mode == BatteryMode.EXPORT:
-            total_out = min(max_dis_kwh, e)
+            total_out = min(max_dis_kwh, avail_ac_out)
             dis_house = min(net_load, total_out)
             dis_export = max(0.0, total_out - dis_house)
         elif mode == BatteryMode.DISCHARGE:
             if pv_surplus > 0.0:
                 c_pv = min(pv_surplus, max_chg_kwh, room_ac_in)
             elif net_load > 0.0:
-                dis_house = min(net_load, max_dis_kwh, e)
+                dis_house = min(net_load, max_dis_kwh, avail_ac_out)
         else:
             # HOLD or EV_PAUSE: blocks discharging, still absorbs PV surplus
             if pv_surplus > 0.0:
                 c_pv = min(pv_surplus, max_chg_kwh, room_ac_in)
 
+        chg_tot = c_grid + c_pv
         dis_tot = dis_house + dis_export
-        e = max(0.0, min(e_max, e + rte * (c_grid + c_pv) - dis_tot))
-        total_chg += c_grid + c_pv
+        chg_low = min(chg_tot, chg_low_kwh)
+        chg_high = max(0.0, chg_tot - chg_low)
+        dis_low = min(dis_tot, dis_low_kwh)
+        dis_high = max(0.0, dis_tot - dis_low)
+        e = max(
+            0.0,
+            min(
+                e_max,
+                e + chg_low * eta_c_low + chg_high * eta_c_high - (dis_low + dis_high * dis_high_factor),
+            ),
+        )
+        total_chg += chg_tot
         total_dis += dis_tot
         # Exact bill savings vs no battery (same convention as planner LP objective)
         gross_savings += (
@@ -352,6 +387,8 @@ def run_regret_analysis(
         tz=tz,
         estimate_pv_from_forecast=estimate_pv_from_forecast,
         pv_factor=cal.pv_factor,
+        latitude=settings.location.latitude,
+        longitude=settings.location.longitude,
     )
     if not points:
         return None
@@ -422,6 +459,10 @@ def run_regret_analysis(
             min_arbitrage_margin=0.0,
             tie_breaker=1e-6,
             terminal_value=terminal_value,
+            chg_low_kwh=min(batt.charge_low_tier_w, batt.max_charge_w) / 1000.0 * _QUARTER_HOURS,
+            chg_high_rte_penalty=batt.charge_high_tier_rte_penalty,
+            dis_low_kwh=min(batt.discharge_low_tier_w, batt.max_discharge_w) / 1000.0 * _QUARTER_HOURS,
+            dis_high_rte_penalty=batt.discharge_high_tier_rte_penalty,
             blocked_grid_charge_slots=seg_ev_chg,
             blocked_discharge_slots=seg_ev_dis or None,
             allow_export=settings.planner.allow_grid_export_arbitrage,
@@ -549,7 +590,7 @@ def render_regret_report(report: RegretReport | None, *, days: int = 14) -> str:
             f"{st.charged_kwh:>7.1f} | {st.discharged_kwh:>7.1f} | {st.end_soc_pct:>7.1f}%"
         )
 
-    lines.append(_row("1. AstraMeter only (dumb 24/7)", report.dumb))
+    lines.append(_row("1. Self-consumption only (dumb 24/7)", report.dumb))
     lines.append(_row("2. VenusPilot (planned modes)", report.planned))
     if report.live_actual is not None:
         lines.append(_row("3. VenusPilot (live metered)", report.live_actual))

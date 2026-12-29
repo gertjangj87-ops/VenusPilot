@@ -233,8 +233,8 @@
     </div>
     <svg id="modbus-svg" class="modbus-chart" viewBox="0 0 800 150" preserveAspectRatio="xMidYMid meet"></svg>
     <div class="mb-legend">
-      <span><span class="mb-dot" style="background:#3b82f6"></span>RAM writes (42000–42021)</span>
-      <span><span class="mb-dot" style="background:#f59e0b"></span>EEPROM writes (43000 / 44002 / 44003)</span>
+      <span><span class="mb-dot" style="background:#3b82f6"></span>RAM writes</span>
+      <span><span class="mb-dot" style="background:#f59e0b"></span>EEPROM writes</span>
       <span id="mb-leg-shadow" style="display:none"><span class="mb-dot" style="background:#22d3ee;opacity:0.55"></span>Shadow writes (DRY_RUN)</span>
       <span><span class="mb-dot" style="background:#ef4444"></span>Errors (poll / write / read-back)</span>
     </div>
@@ -297,12 +297,16 @@
 
   <script>
     const NS = "http://www.w3.org/2000/svg";
-    const MAX_POINTS = 400; // ~10 min at 1.5s interval
+    const LIVE_POLL_MS = 1500;
+    const CAL_POLL_MS = 60000;
+    const WINDOW_MINUTES = 10;
+    const MAX_POINTS = Math.round((WINDOW_MINUTES * 60 * 1000) / LIVE_POLL_MS);
     const history = [];
     let pollTimer = null;
     let calTimer = null;
     let lastModbusHealth = null;
-    let lastStatusTz = "Europe/Amsterdam";
+    const BROWSER_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+    let lastStatusTz = BROWSER_TZ;
     let modbusRange = "24h";
 
     function setModbusRange(range) {
@@ -314,8 +318,8 @@
 
     function fmtSlotLabel(isoStr, tz) {
       try {
-        return new Intl.DateTimeFormat("nl-NL", {
-          timeZone: tz, hour: "2-digit", minute: "2-digit", hour12: false
+        return new Intl.DateTimeFormat(undefined, {
+          timeZone: tz || BROWSER_TZ, hour: "2-digit", minute: "2-digit", hour12: false
         }).format(new Date(isoStr));
       } catch (_e) {
         return String(isoStr || "").slice(11, 16);
@@ -326,7 +330,7 @@
       const svg = document.getElementById("modbus-svg");
       svg.replaceChildren();
       if (!mh || typeof mh !== "object") {
-        svg.appendChild(svgEl("text", { x: 400, y: 78, "text-anchor": "middle", fill: "#8b949e", "font-size": 12 }, "No Modbus telemetry recorded yet"));
+        addSvg(svg, "text", { x: 400, y: 78, "text-anchor": "middle", fill: "#8b949e", "font-size": 12 }, "No Modbus telemetry recorded yet");
         return;
       }
       const td = mh.today || {};
@@ -353,7 +357,7 @@
       const showShadow = rows.some(r => Number(r.shadow_writes || 0) > 0 && Number(r.writes || 0) === 0);
       document.getElementById("mb-leg-shadow").style.display = showShadow ? "inline" : "none";
       if (!rows.length) {
-        svg.appendChild(svgEl("text", { x: 400, y: 78, "text-anchor": "middle", fill: "#8b949e", "font-size": 12 }, "Collecting Modbus history..."));
+        addSvg(svg, "text", { x: 400, y: 78, "text-anchor": "middle", fill: "#8b949e", "font-size": 12 }, "Collecting Modbus history...");
         return;
       }
 
@@ -373,8 +377,8 @@
       for (const frac of [0, 0.5, 1]) {
         const val = Math.round(maxVal * frac);
         const y = yOf(val);
-        svg.appendChild(svgEl("line", { x1: padL, y1: y, x2: W - padR, y2: y, stroke: "#21262d", "stroke-width": 1 }));
-        svg.appendChild(svgEl("text", { x: padL - 6, y: y + 3, "text-anchor": "end", fill: "#8b949e", "font-size": 10 }, String(val)));
+        addSvg(svg, "line", { x1: padL, y1: y, x2: W - padR, y2: y, stroke: "#21262d", "stroke-width": 1 });
+        addSvg(svg, "text", { x: padL - 6, y: y + 3, "text-anchor": "end", fill: "#8b949e", "font-size": 10 }, String(val));
       }
 
       const step = plotW / rows.length;
@@ -394,27 +398,27 @@
         // Stacked writes: EEPROM bottom (amber), RAM top (blue)
         if (ee > 0) {
           const yTop = yOf(ee);
-          svg.appendChild(svgEl("rect", { x, y: yTop, width: barW, height: Math.max(2, yOf(0) - yTop), rx: 1.5, fill: "#f59e0b" }));
+          addSvg(svg, "rect", { x, y: yTop, width: barW, height: Math.max(2, yOf(0) - yTop), rx: 1.5, fill: "#f59e0b" });
         }
         if (ram > 0) {
           const yTop = yOf(ee + ram);
           const yBot = yOf(ee);
-          svg.appendChild(svgEl("rect", { x, y: yTop, width: barW, height: Math.max(2, yBot - yTop), rx: 1.5, fill: "#3b82f6" }));
+          addSvg(svg, "rect", { x, y: yTop, width: barW, height: Math.max(2, yBot - yTop), rx: 1.5, fill: "#3b82f6" });
         }
         if (sh > 0) {
           const yTop = yOf(sh);
-          svg.appendChild(svgEl("rect", { x, y: yTop, width: barW, height: Math.max(2, yOf(0) - yTop), rx: 1.5, fill: "#22d3ee", opacity: 0.55 }));
+          addSvg(svg, "rect", { x, y: yTop, width: barW, height: Math.max(2, yOf(0) - yTop), rx: 1.5, fill: "#22d3ee", opacity: 0.55 });
         }
         if (err > 0) {
           const errW = Math.max(2.5, barW * 0.45);
           const yTop = yOf(err);
-          svg.appendChild(svgEl("rect", {
+          addSvg(svg, "rect", {
             x: x + barW - errW, y: yTop, width: errW, height: Math.max(3, yOf(0) - yTop), rx: 1, fill: "#ef4444"
-          }));
+          });
         }
 
         // Invisible hit area for crisp hover/tap tooltip
-        const hit = svgEl("rect", { x: padL + idx * step, y: padT, width: step, height: plotH, fill: "transparent", style: "cursor:pointer" });
+        const hit = addSvg(svg, "rect", { x: padL + idx * step, y: padT, width: step, height: plotH, fill: "transparent", style: "cursor:pointer" });
         const desc = () => {
           const parts = [lbl];
           if (w > 0) parts.push(`${w} writes (${ee} EEPROM, ${ram} RAM)`);
@@ -426,10 +430,9 @@
         };
         hit.addEventListener("mouseenter", desc);
         hit.addEventListener("click", desc);
-        svg.appendChild(hit);
 
         if (idx % labelEvery === 0 || idx === rows.length - 1) {
-          svg.appendChild(svgEl("text", { x: x + barW / 2, y: H - 6, "text-anchor": "middle", fill: "#8b949e", "font-size": 10 }, lbl));
+          addSvg(svg, "text", { x: x + barW / 2, y: H - 6, "text-anchor": "middle", fill: "#8b949e", "font-size": 10 }, lbl);
         }
       });
     }
@@ -565,8 +568,9 @@
         addSvg(svg, "polyline", { points: pvPts.join(" "), fill: "none", stroke: "#fbbf24", "stroke-width": 1.8, "stroke-dasharray": "4,2" });
       }
 
-      const firstT = new Date(history[0].ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
-      const lastT = new Date(history[history.length - 1].ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+      const timeOpts = { timeZone: lastStatusTz, hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false };
+      const firstT = new Date(history[0].ts).toLocaleTimeString([], timeOpts);
+      const lastT = new Date(history[history.length - 1].ts).toLocaleTimeString([], timeOpts);
       addSvg(svg, "text", { x: padL, y: H - 5, fill: "#8b9bb0", "font-size": 10, "text-anchor": "start" }, firstT);
       addSvg(svg, "text", { x: W - padR, y: H - 5, fill: "#8b9bb0", "font-size": 10, "text-anchor": "end" }, lastT);
     }
@@ -704,9 +708,10 @@
         const acc = cal.accuracy || {};
         document.getElementById("cal-acc-24h").textContent = fmtAcc(acc.last_24h);
         document.getElementById("cal-acc-7d").textContent = fmtAcc(acc.last_7d);
-        const modeTxt = cal.hourly_profile_active ? "24h hourly active" : "5-block mode";
-        document.getElementById("cal-acc-summary").textContent = `${calSet.size}/${Object.keys(prof).length} blocks calibrated · ${modeTxt}`;
-        lastStatusTz = st.timezone || "Europe/Amsterdam";
+        const blockCount = Object.keys(prof).length;
+        const modeTxt = cal.hourly_profile_active ? "24h hourly active" : `${blockCount}-block mode`;
+        document.getElementById("cal-acc-summary").textContent = `${calSet.size}/${blockCount} blocks calibrated · ${modeTxt}`;
+        lastStatusTz = st.timezone || BROWSER_TZ;
         lastModbusHealth = st.modbus_health || null;
         renderModbusHealth(lastModbusHealth, lastStatusTz);
       } catch (_err) {
@@ -819,7 +824,8 @@
         if (history.length > MAX_POINTS) history.shift();
         renderRollingChart();
 
-        const nowLabel = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+        const liveTz = d.timezone || lastStatusTz;
+        const nowLabel = new Date().toLocaleTimeString([], { timeZone: liveTz, hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
         document.getElementById("live-status").textContent = `Live · ${nowLabel}`;
       } catch (_err) {
         document.getElementById("live-status").textContent = "Connection error (retrying...)";
@@ -827,8 +833,8 @@
     }
 
     function startPolling() {
-      if (!pollTimer) pollTimer = setInterval(refreshLive, 1500);
-      if (!calTimer) calTimer = setInterval(refreshCalibration, 60000);
+      if (!pollTimer) pollTimer = setInterval(refreshLive, LIVE_POLL_MS);
+      if (!calTimer) calTimer = setInterval(refreshCalibration, CAL_POLL_MS);
     }
 
     function stopPolling() {

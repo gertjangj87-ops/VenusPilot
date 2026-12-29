@@ -179,6 +179,9 @@ class PricesConfig(BaseModel):
 
     type: str = "energyzero_nl"
     fallback_type: str | None = None
+    day_ahead_publish_hour: int = Field(default=13, ge=0, le=23)
+    day_ahead_publish_minute: int = Field(default=5, ge=0, le=59)
+    refresh_interval_minutes: int = Field(default=60, ge=5, le=360)
     options: dict[str, Any] = Field(default_factory=dict)
     tariff: TariffConfig = Field(default_factory=TariffConfig)
     forecast: PriceForecastConfig = Field(default_factory=PriceForecastConfig)
@@ -188,6 +191,8 @@ class SolarConfig(BaseModel):
     """Modular solar forecast provider selection + roof geometry."""
 
     type: str = "open_meteo"
+    live_pv_stale_after_s: float = Field(default=120.0, gt=5.0)
+    refresh_interval_minutes: int = Field(default=60, ge=5, le=360)
     planes: list[PvPlaneConfig] = Field(default_factory=lambda: [PvPlaneConfig()])
     options: dict[str, Any] = Field(default_factory=dict)
 
@@ -198,6 +203,7 @@ class MeterConfig(BaseModel):
     type: str = "p1_bridge_http"
     url: str = "http://p1-bridge:8081/api/p1"
     stale_alert_after_s: float = Field(default=60.0, gt=5.0)
+    live_timeout_s: float = Field(default=1.0, gt=0.1, le=30.0)
     options: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -208,10 +214,13 @@ class PlannerConfig(BaseModel):
     tie_breaker_eur_per_kwh: float = Field(default=0.001, ge=0.0)
     mode_hysteresis_eur: float = Field(default=0.010, ge=0.0, le=0.20)
     min_charge_block_quarters: int = Field(default=2, ge=1, le=8)
+    charge_sawtooth_window_quarters: int = Field(default=4, ge=0, le=12)
     single_quarter_charge_min_spread_eur: float = Field(default=0.05, ge=0.0, le=0.50)
     allow_pv_passthrough_hold: bool = True
     pv_passthrough_min_spread_eur: float = Field(default=0.02, ge=0.0, le=0.20)
     pv_passthrough_min_surplus_ratio: float = Field(default=1.5, ge=1.0, le=5.0)
+    curtail_export_threshold_w: float = Field(default=100.0, ge=0.0)
+    curtail_full_soc_margin_pct: float = Field(default=2.0, ge=0.0, le=20.0)
     ev_release_debounce_s: int = Field(default=45, ge=0, le=300)
     ev_max_pause_hours: float = Field(default=12.0, gt=0.0, le=48.0)
     ev_lookahead_quarters: int = Field(default=8, ge=0, le=24)
@@ -297,6 +306,8 @@ class CalibrationConfig(BaseModel):
     rte_max_days: int = Field(default=21, ge=7, le=90)
 
     # Battery Calibration 2.0: usable capacity EWMA + quiet-HOLD standby drain separation
+    cold_start_max_house_w: float = Field(default=2500.0, gt=500.0)
+    battery_idle_threshold_w: float = Field(default=50.0, ge=0.0, le=500.0)
     usable_capacity_alpha: float = Field(default=0.10, gt=0.0, le=1.0)
     usable_capacity_min_soc_swing_pct: float = Field(default=45.0, ge=20.0, le=85.0)
     usable_capacity_min_ratio: float = Field(default=0.70, gt=0.3, le=1.0)
@@ -385,6 +396,8 @@ class ModbusConfig(BaseModel):
     ac_power_invert_sign: bool = False
     readback_delay_s: float = Field(default=3.0, ge=0.0)
     readback_retries: int = Field(default=3, ge=1)
+    drift_circuit_breaker_failures: int = Field(default=3, ge=1, le=10)
+    drift_circuit_cooldown_s: int = Field(default=3600, ge=60, le=86400)
     outage_alert_after_s: int = Field(default=180, ge=30)
     soc_glitch_max_jump_pct: float = Field(default=15.0, gt=0.0)
     soc_glitch_confirm_reads: int = Field(default=3, ge=1)
@@ -405,7 +418,7 @@ class ModbusConfig(BaseModel):
 
 class P1BridgeConfig(BaseModel):
     source_type: str = "homey_dongle_ws"
-    dongle_ws_url: str = "ws://192.168.1.60/ws"
+    dongle_ws_url: str = ""
     listen_host: str = "0.0.0.0"
     listen_port: int = Field(default=8081, ge=1, le=65535)
     stale_after_s: float = Field(default=15.0, gt=1.0)
@@ -426,10 +439,16 @@ class StorageConfig(BaseModel):
     retention_days: int = Field(default=90, ge=14)
     backup_dir: str = ""
     backup_retention_days: int = Field(default=7, ge=1)
+    event_log_max_rows: int = Field(default=1000, ge=100, le=50000)
+    event_log_retention_days: int = Field(default=30, ge=1, le=365)
+    daily_maintenance_hour: int = Field(default=3, ge=0, le=23)
+    daily_maintenance_minute: int = Field(default=15, ge=0, le=59)
 
 
 class Settings(BaseModel):
     log_level: str = "INFO"
+    http_timeout_s: float = Field(default=15.0, gt=1.0, le=120.0)
+    watchdog_restart_after_s: float = Field(default=300.0, ge=60.0, le=3600.0)
     location: LocationConfig = Field(default_factory=LocationConfig)
     # Modular adapter configuration blocks (primary v0.1+ community layout)
     battery: BatteryConfig = Field(default_factory=BatteryConfig)
@@ -594,7 +613,7 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         settings.modbus.port = int(v)
     if v := os.getenv("MARSTEK_UNIT_ID"):
         settings.modbus.unit_id = int(v)
-    if v := os.getenv("P1_DONGLE_WS_URL"):
+    if v := (os.getenv("P1_DONGLE_WS_URL") or os.getenv("HOMEY_DONGLE_WS_URL")):
         settings.p1_bridge.dongle_ws_url = v
     if v := os.getenv("P1_BRIDGE_URL"):
         settings.p1_bridge.venuspilot_p1_url = v

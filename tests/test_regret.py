@@ -136,7 +136,7 @@ def test_regret_shadow_mode_compares_dumb_planned_and_oracle_and_skips_partial_d
         assert rep_low_deg.oracle.net_savings_eur > rep.oracle.net_savings_eur > rep_high_deg.oracle.net_savings_eur
 
         rendered = render_regret_report(rep, days=7)
-        assert "1. AstraMeter only" in rendered
+        assert "1. Self-consumption only" in rendered
         assert "2. VenusPilot (planned modes)" in rendered
         assert "4. Perfect-foresight LP oracle" in rendered
         assert "3. VenusPilot (live metered)" not in rendered

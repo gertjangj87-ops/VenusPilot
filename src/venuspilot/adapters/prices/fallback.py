@@ -30,12 +30,16 @@ class FallbackPriceProvider:
         primary_name: str = "primary",
         fallback_name: str = "fallback",
         tz_name: str = "Europe/Amsterdam",
+        publish_hour: int = 13,
+        publish_minute: int = 5,
     ) -> None:
         self.primary = primary
         self.fallback = fallback
         self.primary_name = primary_name
         self.fallback_name = fallback_name
         self.tz = ZoneInfo(tz_name)
+        self.publish_hour = int(publish_hour)
+        self.publish_minute = int(publish_minute)
 
     async def fetch_prices(
         self,
@@ -46,7 +50,9 @@ class FallbackPriceProvider:
     ) -> tuple[list[PriceSlot], bool]:
         ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         local_now = ts_now.astimezone(self.tz)
-        after_pub = local_now.hour > 13 or (local_now.hour == 13 and local_now.minute >= 5)
+        after_pub = local_now.hour > self.publish_hour or (
+            local_now.hour == self.publish_hour and local_now.minute >= self.publish_minute
+        )
 
         primary_slots: list[PriceSlot] = []
         primary_tmrw = False

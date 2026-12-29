@@ -9,7 +9,7 @@ import time
 
 from venuspilot.adapters.batteries.base import BatteryCapabilities, empty_modbus_stats
 from venuspilot.adapters.registry import register_battery
-from venuspilot.core.config import BatteryConfig, ModbusConfig, Settings
+from venuspilot.core.config import BatteryConfig, ModbusConfig, NeutralStrategy, Settings
 from venuspilot.core.models import BatteryMode, BatteryTelemetry
 from venuspilot.core.safety import BalanceMonitor, ModeCommand, SocGlitchFilter
 
@@ -62,6 +62,7 @@ class SimulatedBatteryDriver:
         idle_loss_w: float = 10.0,
         taper_start_soc_pct: float = 98.0,
         fallback_load_w: float = 400.0,
+        ac_voltage_v: float = 230.0,
     ) -> None:
         self.battery_cfg = battery_cfg
         self.cfg = (
@@ -72,19 +73,21 @@ class SimulatedBatteryDriver:
         self.capabilities = BatteryCapabilities(
             supports_export=True,
             supports_target_soc_hardware=True,
-            absorbs_pv_in_hold=True,
+            absorbs_pv_in_hold=(self.cfg.neutral_strategy == NeutralStrategy.MAX_DISCHARGE_ZERO),
             min_power_step_w=battery_cfg.power_step_w,
             is_simulated=True,
         )
         self.soc_filter = SocGlitchFilter(
             max_jump_pct=self.cfg.soc_glitch_max_jump_pct,
             confirm_reads=self.cfg.soc_glitch_confirm_reads,
+            confirm_band_pct=max(2.0, min(5.0, 2.0 * float(self.cfg.poll_interval_s) / 30.0)),
         )
-        self.balance_monitor = BalanceMonitor(self.cfg)
+        self.balance_monitor = BalanceMonitor(self.cfg, max_soc_pct=battery_cfg.max_soc_pct)
         self._rte = max(0.50, min(1.0, float(rte)))
         self._idle_loss_w = max(0.0, float(idle_loss_w))
         self._taper_start_soc_pct = max(80.0, min(99.5, float(taper_start_soc_pct)))
         self._fallback_load_w = max(0.0, float(fallback_load_w))
+        self._ac_voltage_v = max(100.0, min(480.0, float(ac_voltage_v)))
 
         self._soc_pct = max(battery_cfg.min_soc_pct, min(battery_cfg.max_soc_pct, float(initial_soc_pct)))
         self._ac_power_w = 0
@@ -324,14 +327,18 @@ class SimulatedBatteryDriver:
             battery_power_dc_w=self._ac_power_w,
             soc_raw_pct=raw_soc,
             soc_filtered_pct=filtered_soc,
-            ac_voltage_v=230.0,
+            ac_voltage_v=self._ac_voltage_v,
             ac_power_w=self._ac_power_w,
             total_charge_kwh=round(self._total_charge_kwh, 3),
             total_discharge_kwh=round(self._total_discharge_kwh, 3),
             inverter_state=inv_state,
             charge_stopped_by_bms=self._charge_stopped_by_bms,
             force_mode_reg=self._force_mode_reg,
-            target_soc_reg=self._last_applied.target_soc_pct if self._last_applied else 100,
+            target_soc_reg=(
+                self._last_applied.target_soc_pct
+                if self._last_applied
+                else int(round(self.battery_cfg.max_soc_pct))
+            ),
             force_charge_power_reg=self._ac_power_w if self._force_mode_reg == 1 else 0,
             force_discharge_power_reg=-self._ac_power_w if self._force_mode_reg == 2 else 0,
             max_charge_reg=self.battery_cfg.max_charge_w,
@@ -392,6 +399,7 @@ def _build_simulator_battery(settings: Settings) -> SimulatedBatteryDriver:
         balance_cfg=settings.modbus,
         rte=float(drv.get("rte", settings.calibration.rte_default)),
         idle_loss_w=float(drv.get("idle_loss_w", 10.0)),
-        taper_start_soc_pct=float(drv.get("taper_start_soc_pct", 98.0)),
-        fallback_load_w=float(drv.get("fallback_load_w", 400.0)),
+        taper_start_soc_pct=float(drv.get("taper_start_soc_pct", max(80.0, settings.battery.max_soc_pct - 2.0))),
+        fallback_load_w=float(drv.get("fallback_load_w", settings.calibration.night_block.default_w)),
+        ac_voltage_v=float(drv.get("ac_voltage_v", 230.0)),
     )

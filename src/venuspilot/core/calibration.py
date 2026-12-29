@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 
+from venuspilot.adapters.prices.tariffs import is_daylight_utc
 from venuspilot.core.config import BatteryConfig, CalibrationConfig
 from venuspilot.core.models import DailySummary
 from venuspilot.core.storage import Storage, _parse_iso
@@ -128,6 +129,8 @@ def calibrate_load_profile_w(
     *,
     max_discharge_w: float | None = None,
     tz_name: str = "Europe/Amsterdam",
+    latitude: float = 52.10,
+    longitude: float = 5.10,
     now_utc: datetime | None = None,
 ) -> dict[str, float]:
     """Calibrate the 5 configurable daily load-profile blocks as P50 of daily block means.
@@ -218,9 +221,12 @@ def calibrate_load_profile_w(
                 pv_fc_f = _finite_float(raw_pv_fc)
                 if pv_fc_f is None or pv_fc_f >= 20.0:
                     continue
-            elif dt_local.hour >= 5:
-                # Fail-closed outside 00:00-05:00 local time when both pv_actual and pv_forecast are missing
-                # (keeps 00:00-05:00 = 20/28 = 71% >= 60% night coverage intact on cold-start Insights).
+            elif (
+                is_daylight_utc(slot_dt, latitude=latitude, longitude=longitude)
+                or is_daylight_utc(slot_dt + timedelta(minutes=30), latitude=latitude, longitude=longitude)
+                or is_daylight_utc(slot_dt - timedelta(minutes=30), latitude=latitude, longitude=longitude)
+            ):
+                # Fail-closed during astronomical daylight and ±30m civil twilight when both pv_actual and pv_forecast are missing.
                 continue
             p_house = grid_w - batt_w
 
@@ -231,7 +237,7 @@ def calibrate_load_profile_w(
         min_quarter_w = -300.0 if pv_active else 50.0
         if not math.isfinite(p_house) or p_house < min_quarter_w:
             continue
-        if raw_batt is None and p_house > 2500.0:
+        if raw_batt is None and p_house > cfg.cold_start_max_house_w:
             continue
 
         day_key = dt_local.strftime("%Y-%m-%d")
@@ -404,6 +410,7 @@ def calibrate_load_profile_w(
         fallback_by_hour: list[float],
         min_samples: int,
         blend_w: float,
+        side_w: float = 0.20,
         cap_w: float | None = None,
     ) -> list[float]:
         raw_24: list[float] = []
@@ -417,13 +424,14 @@ def calibrate_load_profile_w(
                 raw_24.append(blend_w * est + (1.0 - blend_w) * fallback_by_hour[h])
             else:
                 raw_24.append(fallback_by_hour[h])
-        # Circular [0.20, 0.60, 0.20] smoothing preserves hourly shape while damping single-hour jitter
+        # Circular smoothing kernel sharpens from [0.20, 0.60, 0.20] (7d) to [0.10, 0.80, 0.10] (>=14d)
+        center_w = 1.0 - 2.0 * side_w
         smoothed: list[float] = []
         for h in range(24):
             blk = cfg.block_for_hour(h)
             hi = min(blk.max_w, cap_w) if cap_w is not None else blk.max_w
             lo = min(blk.min_w, hi)
-            val_h = 0.20 * raw_24[(h - 1) % 24] + 0.60 * raw_24[h] + 0.20 * raw_24[(h + 1) % 24]
+            val_h = side_w * raw_24[(h - 1) % 24] + center_w * raw_24[h] + side_w * raw_24[(h + 1) % 24]
             smoothed.append(round(_clamp(val_h, lo, hi), 1))
         return smoothed
 
@@ -433,10 +441,17 @@ def calibrate_load_profile_w(
         blk_prior = [profile[cfg.block_for_hour(h).name] for h in range(24)]
         cov_prior = [coverable_profile[cfg.block_for_hour(h).name] for h in range(24)]
         blend_w = _clamp((len(valid_days_all) - cfg.hourly_profile_min_days + 1) / 7.0, 0.25, 1.0)
-        all_24 = _build_smoothed_24h(hour_samples_all, blk_prior, min_samples=3, blend_w=blend_w)
+        side_w = _clamp(0.20 - 0.10 * ((len(valid_days_all) - cfg.hourly_profile_min_days) / 7.0), 0.10, 0.20)
+        min_wd = min(cfg.hourly_profile_min_days, max(2, cfg.weekday_weekend_min_weekdays - 1))
+        min_we = max(2, cfg.weekday_weekend_min_weekend_days)
+        all_24 = _build_smoothed_24h(hour_samples_all, blk_prior, min_samples=min_wd, blend_w=blend_w, side_w=side_w)
         all_cov_24 = [
             round(min(all_24[h], c), 1)
-            for h, c in enumerate(_build_smoothed_24h(hour_cov_all, cov_prior, min_samples=3, blend_w=blend_w, cap_w=cov_cap))
+            for h, c in enumerate(
+                _build_smoothed_24h(
+                    hour_cov_all, cov_prior, min_samples=min_wd, blend_w=blend_w, side_w=side_w, cap_w=cov_cap
+                )
+            )
         ]
         hourly_profile_out = {"all": all_24}
         hourly_coverable_out = {"all": all_cov_24}
@@ -444,22 +459,32 @@ def calibrate_load_profile_w(
             len(valid_days_wd) >= cfg.weekday_weekend_min_weekdays
             and len(valid_days_we) >= cfg.weekday_weekend_min_weekend_days
         ):
-            wd_24 = _build_smoothed_24h(hour_samples_wd, all_24, min_samples=3, blend_w=blend_w)
-            we_24 = _build_smoothed_24h(hour_samples_we, all_24, min_samples=2, blend_w=blend_w)
+            wd_24 = _build_smoothed_24h(hour_samples_wd, all_24, min_samples=min_wd, blend_w=blend_w, side_w=side_w)
+            we_24 = _build_smoothed_24h(hour_samples_we, all_24, min_samples=min_we, blend_w=blend_w, side_w=side_w)
             hourly_profile_out["weekday"] = wd_24
             hourly_profile_out["weekend"] = we_24
             hourly_coverable_out["weekday"] = [
                 round(min(wd_24[h], c), 1)
-                for h, c in enumerate(_build_smoothed_24h(hour_cov_wd, all_cov_24, min_samples=3, blend_w=blend_w, cap_w=cov_cap))
+                for h, c in enumerate(
+                    _build_smoothed_24h(
+                        hour_cov_wd, all_cov_24, min_samples=min_wd, blend_w=blend_w, side_w=side_w, cap_w=cov_cap
+                    )
+                )
             ]
             hourly_coverable_out["weekend"] = [
                 round(min(we_24[h], c), 1)
-                for h, c in enumerate(_build_smoothed_24h(hour_cov_we, all_cov_24, min_samples=2, blend_w=blend_w, cap_w=cov_cap))
+                for h, c in enumerate(
+                    _build_smoothed_24h(
+                        hour_cov_we, all_cov_24, min_samples=min_we, blend_w=blend_w, side_w=side_w, cap_w=cov_cap
+                    )
+                )
             ]
 
     # Pure away floor: recency-weighted P25 of quiet night window (default 04:00-07:00)
     away_base_w: float | None = None
-    if len(away_quiet_samples) >= 12:
+    q_per_night = max(1, (cfg.away_quiet_end_hour - cfg.away_quiet_start_hour) * 4)
+    min_away_samples = max(8, int(round(0.75 * cfg.load_profile_min_days * q_per_night)))
+    if len(away_quiet_samples) >= min_away_samples:
         q_vals = [s[0] for s in away_quiet_samples]
         q_weights = [s[1] for s in away_quiet_samples]
         away_raw = _weighted_quantile(q_vals, q_weights, 0.25)
@@ -565,11 +590,12 @@ def calibrate_pv_factor_for_day(
     pv_error_kwh = round(paired_actual_kwh - paired_raw_kwh * old_factor, 3)
 
     day_forecast_coverage = (forecast_slots / expected_day_slots) if expected_day_slots > 0 else 0.0
-    if day_forecast_coverage < 0.60:
+    if day_forecast_coverage < cfg.load_profile_min_day_coverage:
         logger.warning(
-            "Skipping pv_factor update for %s (partial-day forecast coverage %.0f%% < 60%%; %d/%d slots)",
+            "Skipping pv_factor update for %s (partial-day forecast coverage %.0f%% < %.0f%%; %d/%d slots)",
             day_str,
             day_forecast_coverage * 100.0,
+            cfg.load_profile_min_day_coverage * 100.0,
             forecast_slots,
             expected_day_slots,
         )
@@ -666,10 +692,10 @@ def calibrate_measured_rte(
         )
         return old_rte, False
 
-    # `force_post_balance` bypasses only the |AC| <= 50 W idle check, NEVER `soc_is_clean`.
+    # `force_post_balance` bypasses only the |AC| <= idle threshold check, NEVER `soc_is_clean`.
     # `ac_power_w is None` is NOT treated as calm (fail-closed).
     anchor_ready = soc_is_clean and (
-        force_post_balance or (ac_f is not None and abs(ac_f) <= 50.0)
+        force_post_balance or (ac_f is not None and abs(ac_f) <= cal_cfg.battery_idle_threshold_w)
     )
     if not anchor_ready:
         return old_rte, False
@@ -943,7 +969,6 @@ def calibrate_pv_multiplane(
     from venuspilot.adapters.solar.open_meteo.provider import compute_virtual_plane_irradiances
 
     ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    tz = ZoneInfo(tz_name)
     rows = storage.get_telemetry_range(ts_now - timedelta(days=max(7, window_days)), ts_now)
     prev_state = storage.load_pv_multiplane_state() or {}
     pv_factor = storage.get_state_num("pv_factor", cfg.pv_factor_default)
@@ -976,7 +1001,8 @@ def calibrate_pv_multiplane(
         base_pred_w.append(max(0.0, pv_raw * pv_factor) if pv_raw is not None else 0.0)
         if dni >= 150.0:
             direct_indices.append(idx)
-            if dt_utc.astimezone(tz).hour < 12:
+            # Physical solar-noon split (East plane >= West plane => solar azimuth <= 180°, independent of DST/clock)
+            if g_e >= g_w:
                 morning_direct += 1
             else:
                 afternoon_direct += 1
@@ -1018,7 +1044,9 @@ def calibrate_pv_multiplane(
             y_aug = y_vec
 
         w_raw, _ = nnls(x_aug, y_aug)
-        fit_vec = np.clip(w_raw, 0.0, 50.0)
+        total_cfg_kwp = sum(max(0.0, float(getattr(p, "kwp", 0.0))) for p in (pv_planes or []))
+        max_plane_kwp = max(10.0, 2.5 * total_cfg_kwp) if total_cfg_kwp > 0.0 else 50.0
+        fit_vec = np.clip(w_raw, 0.0, max_plane_kwp)
         pred_mp_w = (x_mat @ fit_vec) * 1000.0
         act_w = y_vec * 1000.0
         shadow_mae_w = round(float(np.mean(np.abs(act_w - pred_mp_w))), 1)
@@ -1144,7 +1172,9 @@ def calibrate_usable_capacity_kwh(
         if dis_kwh <= 0.1:
             return None, None
         implied = dis_kwh / (soc_drop / soc_span)
-        if not math.isfinite(implied) or implied < 0.65 * batt_cfg.nominal_capacity_kwh or implied > 1.05 * batt_cfg.nominal_capacity_kwh:
+        min_plausible = 0.85 * lo_clamp
+        max_plausible = min(batt_cfg.nominal_capacity_kwh * 1.05, 1.15 * hi_clamp)
+        if not math.isfinite(implied) or implied < min_plausible or implied > max_plausible:
             return None, None
         return implied, end_dt
 
@@ -1164,7 +1194,7 @@ def calibrate_usable_capacity_kwh(
             and batt_w is not None
             and s0 is not None
             and s1 is not None
-            and batt_w <= 50.0
+            and batt_w <= cal_cfg.battery_idle_threshold_w
         )
         contiguous = (
             prev_dt is not None
@@ -1225,9 +1255,10 @@ def calibrate_standby_loss_w(
     cal_cfg: CalibrationConfig,
     batt_cfg: BatteryConfig,
     *,
+    min_quarters: int = 8,
     now_utc: datetime | None = None,
 ) -> tuple[float | None, bool]:
-    """Estimate battery-side standby drain (W) from quiet HOLD runs (>= 4 consecutive quarters, |AC| <= 10 W)."""
+    """Estimate battery-side standby drain (W) from quiet HOLD runs (>= min_quarters, |AC| <= 10 W)."""
     ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     last_ts = _parse_iso(storage.get_state_text("standby_loss_last_ts"))
     start_utc = last_ts + timedelta(minutes=15) if last_ts is not None else (ts_now - timedelta(days=7))
@@ -1237,9 +1268,10 @@ def calibrate_standby_loss_w(
     cur_loss = prev_loss
     any_updated = False
     latest_dt: datetime | None = last_ts
+    min_q = max(4, int(min_quarters))
 
     def _eval_hold_run(seg: list[dict[str, Any]]) -> tuple[float | None, datetime | None]:
-        if len(seg) < 4:
+        if len(seg) < min_q:
             return None, None
         s0 = _finite_float(seg[0].get("soc_start_pct"))
         s1 = _finite_float(seg[-1].get("soc_end_pct"))
@@ -1321,13 +1353,15 @@ def count_idle_hours_in_range(
     storage: Storage,
     start_utc: datetime,
     end_utc: datetime,
+    *,
+    idle_threshold_w: float = 50.0,
 ) -> float:
-    """Count total hours in `[start_utc, end_utc)` where battery AC power was idle (`|batt_ac_avg_w| <= 50 W`)."""
+    """Count total hours in `[start_utc, end_utc)` where battery AC power was idle (`|batt_ac_avg_w| <= idle_threshold_w`)."""
     rows = storage.get_telemetry_range(start_utc, end_utc)
     idle_q = 0
     for row in rows:
         bw = _finite_float(row.get("batt_ac_avg_w"))
-        if bw is not None and abs(bw) <= 50.0:
+        if bw is not None and abs(bw) <= idle_threshold_w:
             idle_q += 1
     return idle_q * 0.25
 

@@ -38,9 +38,23 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_DIR"
 
+# Load optional API_PORT / HEALTH_TIMEOUT_S / GIT_REMOTE overrides from .env if present
+if [[ -f ".env" ]]; then
+  ENV_API_PORT="$(grep -E '^API_PORT=' .env | tail -n 1 | cut -d= -f2- | tr -d '[:space:]"'\''')" || true
+  if [[ -n "${ENV_API_PORT:-}" && -z "${API_PORT:-}" ]]; then
+    API_PORT="$ENV_API_PORT"
+  fi
+fi
+
+GIT_REMOTE="${GIT_REMOTE:-origin}"
+API_PORT="${API_PORT:-8080}"
+HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:${API_PORT}/health}"
+HEALTH_TIMEOUT_S="${HEALTH_TIMEOUT_S:-120}"
+HEALTH_RETRIES="$(( (HEALTH_TIMEOUT_S + 1) / 2 ))"
+
 if [[ -n "$TAG" ]]; then
   echo "==> Fetching tags and checking out $TAG..."
-  git fetch --tags origin
+  git fetch --tags "$GIT_REMOTE"
   git checkout "$TAG"
 fi
 
@@ -55,10 +69,10 @@ docker compose build --pull venuspilot
 echo "==> Starting / recreating changed services..."
 docker compose up -d
 
-echo "==> Waiting for http://127.0.0.1:8080/health ..."
+echo "==> Waiting for ${HEALTH_URL} (up to ${HEALTH_TIMEOUT_S}s)..."
 HEALTH_OK=false
-for _ in $(seq 1 30); do
-  if curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1; then
+for _ in $(seq 1 "$HEALTH_RETRIES"); do
+  if curl -fsS "$HEALTH_URL" >/dev/null 2>&1; then
     HEALTH_OK=true
     break
   fi
@@ -66,8 +80,8 @@ for _ in $(seq 1 30); do
 done
 
 if [[ "$HEALTH_OK" != "true" ]]; then
-  echo "ERROR: VenusPilot /health did not respond within 60s. Recent logs:" >&2
-  docker logs --tail 30 venuspilot >&2 || true
+  echo "ERROR: VenusPilot /health did not respond within ${HEALTH_TIMEOUT_S}s. Recent logs:" >&2
+  docker compose logs --tail 30 venuspilot >&2 || true
   exit 1
 fi
 
@@ -76,4 +90,4 @@ docker image prune -f >/dev/null
 
 echo "==> Deployment verified:"
 docker compose ps
-curl -fsS http://127.0.0.1:8080/health && echo ""
+curl -fsS "$HEALTH_URL" && echo ""

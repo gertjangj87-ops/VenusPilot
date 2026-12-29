@@ -190,9 +190,11 @@
       "EV_PAUSE": "#f59e0b"
     };
 
+    const BROWSER_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+
     function fmtTime(iso, tz) {
-      return new Intl.DateTimeFormat("en-GB", {
-        timeZone: tz || "Europe/Amsterdam",
+      return new Intl.DateTimeFormat(undefined, {
+        timeZone: tz || BROWSER_TZ,
         hour: "2-digit",
         minute: "2-digit",
         hour12: false
@@ -200,8 +202,8 @@
     }
 
     function fmtDayTime(iso, tz) {
-      return new Intl.DateTimeFormat("en-GB", {
-        timeZone: tz || "Europe/Amsterdam",
+      return new Intl.DateTimeFormat(undefined, {
+        timeZone: tz || BROWSER_TZ,
         weekday: "short",
         hour: "2-digit",
         minute: "2-digit",
@@ -286,8 +288,10 @@
 
       const prices = slots.map(s => s.price_buy_eur);
       const minP = Math.min(0, ...prices);
-      const maxP = Math.max(0.35, ...prices) * 1.08;
-      const maxPv = Math.max(1000, ...slots.map(s => Number(s.pv_pred_w || 0)));
+      const maxP = Math.max(0.10, ...prices) * 1.08;
+      const maxPv = Math.max(200, ...slots.map(s => Number(s.pv_pred_w || 0)));
+      const spanMs = new Date(slots[n - 1].end_utc).getTime() - new Date(slots[0].start_utc).getTime();
+      const isMultiDay = spanMs > 48 * 3600 * 1000;
       const yPrice = p => padT + plotH - ((p - minP) / Math.max(0.01, maxP - minP)) * plotH;
       const ySoc = soc => padT + plotH - (Math.max(0, Math.min(100, soc)) / 100) * plotH;
       const yPv = w => padT + plotH - (Math.max(0, Number(w) || 0) / maxPv) * plotH * 0.85;
@@ -352,9 +356,9 @@
         // X-axis ticks: every 4h for <=48h horizons, weekday at 00:00 (or 12:00) for multi-day horizons
         const hm = fmtTime(slot.start_utc, tz);
         const hr = parseInt(hm.slice(0, 2), 10);
-        if (n > 192) {
+        if (isMultiDay) {
           if (hm === "00:00") {
-            const dayLbl = new Intl.DateTimeFormat("en-GB", { timeZone: tz || "Europe/Amsterdam", weekday: "short" }).format(new Date(slot.start_utc));
+            const dayLbl = new Intl.DateTimeFormat(undefined, { timeZone: tz || BROWSER_TZ, weekday: "short" }).format(new Date(slot.start_utc));
             const lbl = add("text", { x: cx, y: H - 6, fill: "#8b9bb0", "font-size": 10, "text-anchor": "middle" });
             lbl.textContent = dayLbl;
           }
@@ -440,7 +444,7 @@
         const scResp = await fetch("api/schedule");
         if (!scResp.ok) throw new Error(`HTTP ${scResp.status}`);
         const sched = await scResp.json();
-        const tz = sched.timezone || "Europe/Amsterdam";
+        const tz = sched.timezone || BROWSER_TZ;
 
         const badge = document.getElementById("mode-badge");
         badge.textContent = sched.active_mode || "—";
@@ -509,8 +513,24 @@
       }
     }
 
+    let schedTimer = null;
+    function startSchedPolling() {
+      if (!schedTimer) schedTimer = setInterval(refresh, 60000);
+    }
+    function stopSchedPolling() {
+      if (schedTimer) { clearInterval(schedTimer); schedTimer = null; }
+    }
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        stopSchedPolling();
+      } else {
+        refresh();
+        startSchedPolling();
+      }
+    });
+
     refresh();
-    setInterval(refresh, 60000);
+    startSchedPolling();
   </script>
 </body>
 </html>

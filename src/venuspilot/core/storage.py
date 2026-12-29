@@ -13,6 +13,11 @@ from pathlib import Path
 from typing import Any
 
 from venuspilot.core.config import CalibrationConfig
+from venuspilot.core.logging_utils import (
+    EVENT_LOG_MAX_ROWS,
+    EVENT_LOG_RETENTION_DAYS,
+    RING_BUFFER_MAXLEN,
+)
 from venuspilot.core.models import CalibrationSnapshot, DailySummary, PriceSlot, PvForecastSlot
 
 logger = logging.getLogger("venuspilot.storage")
@@ -1131,8 +1136,8 @@ class Storage:
     def _prune_event_log_locked(
         self,
         *,
-        max_rows: int = 1000,
-        retention_days: int = 30,
+        max_rows: int = EVENT_LOG_MAX_ROWS,
+        retention_days: int = EVENT_LOG_RETENTION_DAYS,
         now_utc: datetime | None = None,
     ) -> int:
         ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -1163,8 +1168,8 @@ class Storage:
     def prune_event_log(
         self,
         *,
-        max_rows: int = 1000,
-        retention_days: int = 30,
+        max_rows: int = EVENT_LOG_MAX_ROWS,
+        retention_days: int = EVENT_LOG_RETENTION_DAYS,
         now_utc: datetime | None = None,
     ) -> int:
         """Enforce hard retention caps on `event_log` (max 1,000 rows and max 30 days)."""
@@ -1188,8 +1193,8 @@ class Storage:
         traceback_text: str | None = None,
         now_utc: datetime | None = None,
         dedup_window_s: float = 300.0,
-        max_rows: int = 1000,
-        retention_days: int = 30,
+        max_rows: int = EVENT_LOG_MAX_ROWS,
+        retention_days: int = EVENT_LOG_RETENTION_DAYS,
     ) -> int:
         """Insert or deduplicate (within 5 min) an event_log entry and enforce hard table bounds."""
         ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -1263,7 +1268,7 @@ class Storage:
             "CRITICAL": 50,
         }
         min_rank = level_ranks.get(min_level.upper(), 30)
-        capped_limit = max(1, min(int(limit), 500))
+        capped_limit = max(1, min(int(limit), RING_BUFFER_MAXLEN))
         comp_clean = component.strip().lower() if component and component.strip() else None
 
         with self._lock:

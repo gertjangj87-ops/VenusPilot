@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import logging
 import math
+import os
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -168,10 +169,11 @@ async def _cmd_probe_modbus(
                     await driver._write_reg(REG_USER_WORK_MODE, WORK_MODE_SELF_CONSUMPTION)
                     await driver._inter_request_pause()
                     await driver._write_reg(REG_MAX_DISCHARGE_W, 0)
-                await asyncio.sleep(3.0)
+                settle_s = max(0.5, float(settings.modbus.readback_delay_s))
+                await asyncio.sleep(settle_s)
                 check = await driver.poll()
                 print(
-                    f"  After 3s: 43000={check.user_work_mode_reg}, 44003={check.max_discharge_reg} W, "
+                    f"  After {settle_s:.1f}s: 43000={check.user_work_mode_reg}, 44003={check.max_discharge_reg} W, "
                     f"AC={check.ac_power_w:+d} W"
                 )
                 await asyncio.sleep(5.0)
@@ -199,9 +201,12 @@ async def _cmd_probe_modbus(
             orig_force = tel.force_mode_reg
             orig_target = tel.target_soc_reg
             orig_chg_w = tel.force_charge_power_reg
-            safe_target_soc = min(100, int(tel.soc_raw_pct) + 2)
+            max_soc_int = int(round(settings.battery.max_soc_pct))
+            safe_target_soc = min(max_soc_int, int(tel.soc_raw_pct) + 2)
+            test_charge_w = max(50, min(100, int(settings.battery.max_charge_w)))
+            settle_s = max(0.5, float(settings.modbus.readback_delay_s))
             print(
-                f"\n=== Live test: CHARGE write sequence (100 W, target_soc={safe_target_soc}%, restored immediately) ==="
+                f"\n=== Live test: CHARGE write sequence ({test_charge_w} W, target_soc={safe_target_soc}%, restored immediately) ==="
             )
             try:
                 # Test A (MOD-05): 42000=0x55AA -> 42020 -> 42011 -> 42010=1 (default: enable_rs485_before_force_mode=true)
@@ -210,12 +215,12 @@ async def _cmd_probe_modbus(
                     await driver._ensure_connected()
                     await driver._write_reg(REG_RS485_CONTROL, RS485_ENABLE)
                     await driver._inter_request_pause()
-                    await driver._write_reg(REG_FORCE_CHARGE_W, 100)
+                    await driver._write_reg(REG_FORCE_CHARGE_W, test_charge_w)
                     await driver._inter_request_pause()
                     await driver._write_reg(REG_TARGET_SOC, safe_target_soc)
                     await driver._inter_request_pause()
                     await driver._write_reg(REG_FORCE_MODE, FORCE_MODE_CHARGE)
-                await asyncio.sleep(3.0)
+                await asyncio.sleep(settle_s)
                 chk_a = await driver.poll()
                 print(
                     f"    Read-back A: 42000={chk_a.rs485_control_reg:#06x}, 42010={chk_a.force_mode_reg}, "
@@ -232,14 +237,14 @@ async def _cmd_probe_modbus(
                         await driver._inter_request_pause()
                         await driver._write_reg(REG_RS485_CONTROL, RS485_DISABLE)
                         await driver._inter_request_pause()
-                        await driver._write_reg(REG_FORCE_CHARGE_W, 100)
+                        await driver._write_reg(REG_FORCE_CHARGE_W, test_charge_w)
                         await driver._inter_request_pause()
                         await driver._write_reg(REG_TARGET_SOC, safe_target_soc)
                         await driver._inter_request_pause()
                         await driver._write_reg(REG_FORCE_MODE, FORCE_MODE_CHARGE)
                         await driver._inter_request_pause()
                         await driver._write_reg(REG_RS485_CONTROL, RS485_ENABLE)
-                    await asyncio.sleep(3.0)
+                    await asyncio.sleep(settle_s)
                     chk_b = await driver.poll()
                     print(
                         f"    Read-back B: 42000={chk_b.rs485_control_reg:#06x}, 42010={chk_b.force_mode_reg}, "
@@ -560,7 +565,8 @@ def main() -> None:
     )
 
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
+    cli_log_level = getattr(logging, os.environ.get("LOG_LEVEL", "INFO").upper(), logging.INFO)
+    logging.basicConfig(level=cli_log_level, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
 
     if args.command == "list-adapters":
         raise SystemExit(_cmd_list_adapters())

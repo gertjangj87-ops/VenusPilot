@@ -7,6 +7,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 import logging
 import math
+from typing import Any
 
 import httpx
 
@@ -119,6 +120,9 @@ async def fetch_pv_forecast(
     pv_planes: list[PvPlaneConfig],
     *,
     forecast_days: int = 3,
+    api_url: str = OPEN_METEO_URL,
+    api_key: str | None = None,
+    timeout_s: float = 15.0,
     client: httpx.AsyncClient | None = None,
 ) -> dict[datetime, PvForecastSlot]:
     """Fetch 15-minute raw PV power forecast from Open-Meteo `global_tilted_irradiance`."""
@@ -127,7 +131,7 @@ async def fetch_pv_forecast(
         return {}
 
     owns_client = client is None
-    http = client or httpx.AsyncClient(timeout=15.0)
+    http = client or httpx.AsyncClient(timeout=timeout_s)
     totals: dict[datetime, float] = defaultdict(float)
     dni_map: dict[datetime, float] = {}
     dhi_map: dict[datetime, float] = {}
@@ -139,7 +143,7 @@ async def fetch_pv_forecast(
                 if idx_plane == 0
                 else "global_tilted_irradiance"
             )
-            params = {
+            params: dict[str, Any] = {
                 "latitude": location.latitude,
                 "longitude": location.longitude,
                 "minutely_15": minutely_fields,
@@ -148,7 +152,9 @@ async def fetch_pv_forecast(
                 "timezone": "UTC",
                 "forecast_days": forecast_days,
             }
-            resp = await http.get(OPEN_METEO_URL, params=params)
+            if api_key:
+                params["apikey"] = api_key
+            resp = await http.get(api_url, params=params, timeout=timeout_s)
             resp.raise_for_status()
             data = resp.json().get("minutely_15") or {}
             times = data.get("time") or []
@@ -206,9 +212,20 @@ async def fetch_pv_forecast(
 class OpenMeteoSolarProvider:
     """`SolarProvider` adapter backed by Open-Meteo `minutely_15` tilted irradiance."""
 
-    def __init__(self, location: LocationConfig, pv_planes: list[PvPlaneConfig]) -> None:
+    def __init__(
+        self,
+        location: LocationConfig,
+        pv_planes: list[PvPlaneConfig],
+        *,
+        api_url: str = OPEN_METEO_URL,
+        api_key: str | None = None,
+        timeout_s: float = 15.0,
+    ) -> None:
         self.location = location
         self.pv_planes = pv_planes
+        self.api_url = api_url
+        self.api_key = api_key
+        self.timeout_s = timeout_s
 
     async def fetch_forecast(
         self,
@@ -220,6 +237,9 @@ class OpenMeteoSolarProvider:
             self.location,
             self.pv_planes,
             forecast_days=forecast_days,
+            api_url=self.api_url,
+            api_key=self.api_key,
+            timeout_s=self.timeout_s,
             client=client,
         )
 
@@ -230,4 +250,13 @@ class OpenMeteoSolarProvider:
     tier="core",
 )
 def _build_open_meteo(settings: Settings) -> OpenMeteoSolarProvider:
-    return OpenMeteoSolarProvider(settings.location, settings.pv_planes)
+    opts = settings.solar.options or {}
+    raw_key = opts.get("api_key")
+    api_key = str(raw_key).strip() if raw_key else None
+    return OpenMeteoSolarProvider(
+        settings.location,
+        settings.pv_planes,
+        api_url=str(opts.get("url", OPEN_METEO_URL)),
+        api_key=api_key,
+        timeout_s=float(opts.get("timeout_s", settings.http_timeout_s)),
+    )

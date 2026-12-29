@@ -201,6 +201,10 @@ async def fetch_epex_prices(
     latitude: float = 52.10,
     longitude: float = 5.10,
     include_past_today: bool = False,
+    timeout_s: float = 15.0,
+    public_url: str = ENERGYZERO_PUBLIC_URL,
+    legacy_url: str = ENERGYZERO_LEGACY_URL,
+    publish_hour: int = 13,
     client: httpx.AsyncClient | None = None,
 ) -> tuple[list[PriceSlot], bool]:
     """Fetch 15-minute Dutch EPEX day-ahead prices from EnergyZero."""
@@ -210,7 +214,7 @@ async def fetch_epex_prices(
     local_tomorrow = local_today + timedelta(days=1)
 
     owns_client = client is None
-    http = client or httpx.AsyncClient(timeout=15.0)
+    http = client or httpx.AsyncClient(timeout=timeout_s)
     try:
         slots: list[PriceSlot] | None = None
         try:
@@ -219,7 +223,7 @@ async def fetch_epex_prices(
                 "date": local_today.strftime("%d-%m-%Y"),
                 "interval": "INTERVAL_QUARTER",
             }
-            resp = await http.get(ENERGYZERO_PUBLIC_URL, params=params)
+            resp = await http.get(public_url, params=params, timeout=timeout_s)
             resp.raise_for_status()
             slots = parse_energyzero_public_response(
                 resp.json(), tariff, latitude=latitude, longitude=longitude
@@ -228,15 +232,16 @@ async def fetch_epex_prices(
             has_tomorrow = (
                 sum(1 for s in slots if s.start_utc.astimezone(tz).strftime("%Y-%m-%d") == tomorrow_key) >= 92
             )
-            if not has_tomorrow and ts_now.astimezone(tz).hour >= 13:
+            if not has_tomorrow and ts_now.astimezone(tz).hour >= publish_hour:
                 try:
                     tmrw_resp = await http.get(
-                        ENERGYZERO_PUBLIC_URL,
+                        public_url,
                         params={
                             "energyType": "ENERGY_TYPE_ELECTRICITY",
                             "date": local_tomorrow.strftime("%d-%m-%Y"),
                             "interval": "INTERVAL_QUARTER",
                         },
+                        timeout=timeout_s,
                     )
                     tmrw_resp.raise_for_status()
                     tmrw_slots = parse_energyzero_public_response(
@@ -262,7 +267,7 @@ async def fetch_epex_prices(
                 local_tomorrow.year, local_tomorrow.month, local_tomorrow.day, 23, 59, 59, tzinfo=tz
             ).astimezone(timezone.utc)
             resp = await http.get(
-                ENERGYZERO_LEGACY_URL,
+                legacy_url,
                 params={
                     "fromDate": from_dt.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
                     "tillDate": till_dt.strftime("%Y-%m-%dT%H:%M:%S.999Z"),
@@ -270,6 +275,7 @@ async def fetch_epex_prices(
                     "usageType": 1,
                     "inclBtw": "false",
                 },
+                timeout=timeout_s,
             )
             resp.raise_for_status()
             slots = parse_energyzero_legacy_response(
@@ -311,11 +317,19 @@ class EnergyZeroNlPriceProvider:
         tz_name: str = "Europe/Amsterdam",
         latitude: float = 52.10,
         longitude: float = 5.10,
+        timeout_s: float = 15.0,
+        public_url: str = ENERGYZERO_PUBLIC_URL,
+        legacy_url: str = ENERGYZERO_LEGACY_URL,
+        publish_hour: int = 13,
     ) -> None:
         self.tariff = tariff
         self.tz_name = tz_name
         self.latitude = latitude
         self.longitude = longitude
+        self.timeout_s = timeout_s
+        self.public_url = public_url
+        self.legacy_url = legacy_url
+        self.publish_hour = publish_hour
 
     async def fetch_prices(
         self,
@@ -331,6 +345,10 @@ class EnergyZeroNlPriceProvider:
             latitude=self.latitude,
             longitude=self.longitude,
             include_past_today=include_past_today,
+            timeout_s=self.timeout_s,
+            public_url=self.public_url,
+            legacy_url=self.legacy_url,
+            publish_hour=self.publish_hour,
             client=client,
         )
 
@@ -341,9 +359,14 @@ class EnergyZeroNlPriceProvider:
     tier="core",
 )
 def _build_energyzero_nl(settings: Settings) -> EnergyZeroNlPriceProvider:
+    opts = settings.prices.options or {}
     return EnergyZeroNlPriceProvider(
         settings.prices.tariff,
         tz_name=settings.location.timezone,
         latitude=settings.location.latitude,
         longitude=settings.location.longitude,
+        timeout_s=float(opts.get("timeout_s", settings.http_timeout_s)),
+        public_url=str(opts.get("url", opts.get("public_url", ENERGYZERO_PUBLIC_URL))),
+        legacy_url=str(opts.get("legacy_url", ENERGYZERO_LEGACY_URL)),
+        publish_hour=settings.prices.day_ahead_publish_hour,
     )

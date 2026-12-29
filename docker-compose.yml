@@ -19,7 +19,7 @@ services:
       - path: .env
         required: false
     ports:
-      - "8080:8080"             # Local LAN API (/api/*, /docs) + /live & /schedule dashboards
+      - "${API_PORT:-8080}:${API_PORT:-8080}"  # Local LAN API (/api/*, /docs) + /live & /schedule dashboards
     volumes:
       - ./config:/app/config:ro
       - venuspilot-data:/data   # SQLite WAL database (/data/venuspilot.db) & daily backups
@@ -29,7 +29,7 @@ services:
           "CMD",
           "python",
           "-c",
-          "import urllib.request, sys; r = urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=5); sys.exit(0 if r.status == 200 else 1)",
+          "import os, urllib.request, sys; p = os.environ.get('API_PORT', '8080'); r = urllib.request.urlopen(f'http://127.0.0.1:{p}/health', timeout=5); sys.exit(0 if r.status == 200 else 1)",
         ]
       interval: 30s
       timeout: 5s
@@ -52,24 +52,24 @@ services:
     command: ["python", "-m", "venuspilot.p1_bridge"]
     restart: unless-stopped
     environment:
-      - TZ=${TZ:-Europe/Amsterdam}
+      - TZ=${TZ:-UTC}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
-      - CONFIG_PATH=/app/config/config.yaml
-      - P1_LISTEN_HOST=0.0.0.0
-      - P1_LISTEN_PORT=8081
+      - CONFIG_PATH=${CONFIG_PATH:-/app/config/config.yaml}
+      - P1_LISTEN_HOST=${P1_LISTEN_HOST:-0.0.0.0}
+      - P1_LISTEN_PORT=${P1_LISTEN_PORT:-8081}
       - P1_DONGLE_WS_URL=${P1_DONGLE_WS_URL:-}
       - P1_STALE_HTTP_MODE=${P1_STALE_HTTP_MODE:-503}
     volumes:
       - ./config:/app/config:ro
     ports:
-      - "127.0.0.1:8081:8081"   # Host loopback only for host-network virtual meters
+      - "127.0.0.1:${P1_LISTEN_PORT:-8081}:${P1_LISTEN_PORT:-8081}"   # Host loopback only for host-network virtual meters
     healthcheck:
       test:
         [
           "CMD",
           "python",
           "-c",
-          "import urllib.request, sys; r = urllib.request.urlopen('http://127.0.0.1:8081/health', timeout=5); sys.exit(0 if r.status == 200 else 1)",
+          "import os, urllib.request, sys; p = os.environ.get('P1_LISTEN_PORT', '8081'); r = urllib.request.urlopen(f'http://127.0.0.1:{p}/health', timeout=5); sys.exit(0 if r.status == 200 else 1)",
         ]
       interval: 30s
       timeout: 5s
@@ -87,7 +87,7 @@ services:
   astrameter:
     profiles: ["astrameter"]
     # Tip: pin to a fixed tag or digest instead of :latest once verified
-    image: ghcr.io/tomquist/astrameter:latest
+    image: ${ASTRAMETER_IMAGE:-ghcr.io/tomquist/astrameter:latest}
     container_name: astrameter
     command: ["astrameter", "-c", "/config/config.ini"]
     restart: unless-stopped
@@ -106,7 +106,7 @@ services:
   uni-meter:
     profiles: ["uni-meter"]
     # Tip: pin to a fixed tag or digest instead of :latest once verified
-    image: ghcr.io/sdeigm/uni-meter:latest
+    image: ${UNIMETER_IMAGE:-ghcr.io/sdeigm/uni-meter:latest}
     container_name: uni-meter
     restart: unless-stopped
     network_mode: host
@@ -125,7 +125,7 @@ services:
   # Requires ~1 GB RAM during/after LightGBM training; enable via COMPOSE_PROFILES=...,predictor
   epexpredictor:
     profiles: ["predictor"]
-    image: ghcr.io/b3nn0/epexpredictor:main
+    image: ${EPEXPREDICTOR_IMAGE:-ghcr.io/b3nn0/epexpredictor:main}
     container_name: epexpredictor
     restart: unless-stopped
     environment:
