@@ -107,9 +107,10 @@ def _solve_lp(
     pred_set = predicted_slots or set()
     unc_margin = max(0.0, float(forecast_uncertainty_eur_kwh)) if math.isfinite(forecast_uncertainty_eur_kwh) else 0.0
 
+    time_step = min(1e-5, 1e-3 / max(1, n))
     for t in range(n):
         idx = stride * t
-        time_eps = 1e-5 * t
+        time_eps = time_step * t
         unc = unc_margin if t in pred_set else 0.0
         c_grid_coef = buy_prices[t] + min_arbitrage_margin + unc + tie_breaker + time_eps
         c_pv_coef = sell_prices[t] + tie_breaker + time_eps
@@ -609,6 +610,7 @@ def build_plan(
     prev_mode: BatteryMode | None = None,
     ev_charging: bool = False,
     home_state: str = "home",
+    home_state_until_utc: datetime | None = None,
     balancing_soft: bool = False,
     balancing_hard: bool = False,
     tomorrow_available: bool = True,
@@ -671,13 +673,19 @@ def build_plan(
     pv_surpluses_kwh: list[float] = []
 
     away_mode = home_state == "away"
+    away_until = (
+        home_state_until_utc.astimezone(timezone.utc)
+        if home_state_until_utc is not None
+        else None
+    )
     night_blk = cal_cfg.night_block
     use_multiplane = bool(cal_cfg.pv_multiplane_enabled and calibration.pv_multiplane is not None)
     if use_multiplane:
         from venuspilot.core.calibration import predict_pv_multiplane_w
     for s in slots:
         if use_profile:
-            blk = night_blk if away_mode else cal_cfg.block_for_hour(s.start_utc.astimezone(tz).hour)
+            slot_away = away_mode and (away_until is None or s.start_utc < away_until)
+            blk = night_blk if slot_away else cal_cfg.block_for_hour(s.start_utc.astimezone(tz).hour)
             q_entry = quantiles_map.get(blk.name)
             if (
                 isinstance(q_entry, dict)

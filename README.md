@@ -16,7 +16,7 @@ Instead of blindly discharging a battery 24/7 or relying on an opaque vendor clo
 ### Two Clean Control Speeds
 
 - **Sub-second zero-export (optional fast layer):** A physical CT clamp or a lightweight sidecar (such as AstraMeter or `uni-meter`) mirrors your net smart-meter power so the battery reacts to appliances and passing clouds within ~1 second.
-- **15-minute strategic planning (`venuspilot`):** Every quarter-hour, the planner optimizes across up to 36 hours of real quarter-hour electricity prices and solar forecasts, choosing one of **five modes**:
+- **15-minute strategic planning (`venuspilot`):** Every quarter-hour, the planner optimizes across up to 36 hours of official quarter-hour electricity prices (or 72 hours to 7 days with the optional `epex_predictor` forecast tail) and multi-day solar forecasts, choosing one of **five modes**:
   - **`CHARGE`** — Grid-charge during cheap or negative hours, sized to leave room for expected solar surplus.
   - **`DISCHARGE`** — Run normal self-consumption during high-price periods (while still absorbing unexpected PV surplus).
   - **`EXPORT`** — Actively feed stored energy back to the grid when export prices genuinely beat charge/opportunity cost, efficiency loss, wear, and safety margin (automatically disabled if a battery driver does not support export).
@@ -27,7 +27,7 @@ Instead of blindly discharging a battery 24/7 or relying on an opaque vendor clo
 
 - **No manual schedules:** VenusPilot learns your household consumption across five daily blocks (`night`, `morning`, `afternoon`, `evening_peak`, `late_evening`) using recency-weighted `P25`/`P50`/`P75` quantiles over the past week, alongside real solar yield (`pv_factor`) and real round-trip efficiency (`measured_rte`).
 - **Safe by default:** Starts in **Shadow Mode (`DRY_RUN=true`)** with zero battery writes. Uses write-on-change, read-back verification, a drift circuit breaker, BMS glitch filtering, hardware target-SoC stop limits, and periodic 7–14 day 100% LFP cell balancing that pauses automatically during price peaks.
-- **Pure API & built-in dashboards:** Works completely standalone with its built-in `/live` real-time energy flow + calibration view, `/schedule` 36-hour chart, and interactive Swagger UI (`/docs`). External smart-home hubs (such as a dedicated Homey SDK 3 app or Home Assistant) connect cleanly over the local REST API.
+- **Pure API & built-in dashboards:** Works completely standalone with its built-in `/live` real-time energy flow + calibration view, `/schedule` strategic chart, and interactive Swagger UI (`/docs`). External smart-home hubs (such as a dedicated Homey SDK 3 app or Home Assistant) connect cleanly over the local REST API.
 
 ---
 
@@ -38,7 +38,7 @@ Everything hardware-, market-, or hub-specific lives in its own adapter folder u
 | Building Block | Built-in Options | Folder & Guide |
 | :--- | :--- | :--- |
 | **Home Battery** | `marstek_venus_e3`, `simulator` | [adapters/batteries/](src/venuspilot/adapters/batteries/README.md) |
-| **Prices & Tariffs** | `energyzero_nl` (`nl_dynamic_2027`, `fixed`, `passthrough`) | [adapters/prices/](src/venuspilot/adapters/prices/README.md) |
+| **Prices & Tariffs** | `energyzero_nl`, `entsoe` (pan-EU A44 + `fallback_type`), `epex_predictor` tail (`nl_dynamic_2027`, `fixed`, `passthrough`) | [adapters/prices/](src/venuspilot/adapters/prices/README.md) |
 | **Solar Forecast** | `open_meteo`, `none` (no PV) | [adapters/solar/](src/venuspilot/adapters/solar/README.md) |
 | **Smart Meter / P1** | `p1_bridge_http`, `dsmr_bridge` (`homey_dongle_ws`) | [adapters/meters/](src/venuspilot/adapters/meters/README.md) |
 | **1s Real-Time Meter** | Compose profiles: `astrameter`, `uni-meter`, or physical CT | [deploy/realtime_meter/](deploy/realtime_meter/README.md) |
@@ -85,9 +85,9 @@ VenusPilot exposes a local LAN API on port `8080` with interactive Swagger UI at
 | `GET /health` | No | Process & scheduler liveness (`200` / `503`) |
 | `GET /api/live` | No | Real-time 1s grid meter, derived home load & RAM-cached battery (zero extra Modbus polls) |
 | `GET /api/status` | No | Battery, meter, calibration (`P25`/`P50`/`P75` + 24h/7d accuracy), EV, override & structured `alarms` |
-| `GET /api/schedule` | No | Current 36-hour plan and status snapshot (single request) |
+| `GET /api/schedule` | No | Current strategic LP plan (36h–7d, incl. `is_predicted` flags) and status snapshot |
 | `GET /live` | No | Self-contained real-time energy flow, 10m rolling chart & calibration dashboard |
-| `GET /schedule` | No | Self-contained 36-hour HTML/SVG schedule dashboard (iframe-ready) |
+| `GET /schedule` | No | Self-contained HTML/SVG strategic schedule dashboard (iframe-ready) |
 | `GET /api/logs` | Yes | Bounded in-memory & SQLite event logs with secret masking |
 | `POST /api/ev` | Yes | EV charging start (`EV_PAUSE` `< 1 s`) / stop (debounced) webhook |
 | `POST /api/pv` | Yes | Optional live solar power push (`power_w`) or 15m PV history backfill (`slots`) |

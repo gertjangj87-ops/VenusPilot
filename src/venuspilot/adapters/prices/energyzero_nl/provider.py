@@ -168,8 +168,14 @@ def parse_energyzero_legacy_response(
     return _expand_to_quarters(raw_slots, tariff, latitude=latitude, longitude=longitude)
 
 
-def validate_daily_quarter_counts(slots: list[PriceSlot], tz_name: str = "Europe/Amsterdam") -> dict[str, int]:
+def validate_daily_quarter_counts(
+    slots: list[PriceSlot],
+    tz_name: str = "Europe/Amsterdam",
+    *,
+    log: logging.Logger | None = None,
+) -> dict[str, int]:
     """Log received quarter-hourly slot counts per local day and warn if != 96 (excl. DST 92/100)."""
+    active_log = log or logger
     tz = ZoneInfo(tz_name)
     counts: dict[str, int] = defaultdict(int)
     for slot in slots:
@@ -178,11 +184,11 @@ def validate_daily_quarter_counts(slots: list[PriceSlot], tz_name: str = "Europe
 
     if counts:
         summary = ", ".join(f"{day}={count}" for day, count in sorted(counts.items()))
-        logger.info("EPEX quarter-hour validation: %s", summary)
+        active_log.info("EPEX quarter-hour validation: %s", summary)
 
     for day, count in sorted(counts.items()):
         if count not in {92, 96, 100}:
-            logger.warning("EPEX slot count for %s is %d (expected 96; DST 92/100)", day, count)
+            active_log.warning("EPEX slot count for %s is %d (expected 96; DST 92/100)", day, count)
 
     return dict(counts)
 

@@ -21,11 +21,13 @@ VenusPilot uses three clear support tiers so users know what is field-verified a
 
 | Adapter (`prices.type`) | Region / Market | Resolution | Tier | Maintainer |
 | :--- | :--- | :---: | :---: | :--- |
-| `energyzero_nl` | Netherlands (EPEX SPOT NL, public v1 + legacy fallback) | 15 min | **Core** | `@gertjangj87-ops` |
+| `energyzero_nl` | Netherlands (EPEX SPOT NL, zero-config, public v1 + legacy fallback) | 15 min | **Core** | `@gertjangj87-ops` |
+| `entsoe` | Pan-European official ENTSO-E A44 (`NL`, `DE_LU`, `BE`, `FR`, `AT`, `DK`, `SE`, `ES`, `PT`, `NO`, `PL`, `CZ`; requires `ENTSOE_API_KEY`; supports `fallback_type`) | 15 min / 60 min | **Core** | `@gertjangj87-ops` |
+| `epex_predictor` | Optional `b3nn0/EpexPredictor` ML forecast tail appended strictly after official EPEX (`prices.forecast.enabled`, Compose profile `predictor`) | 15 min (72h–7d) | **Community** | `@gertjangj87-ops` |
 
 Built-in tariff models (`prices.tariff.type`): `nl_dynamic_2027`, `fixed`, `passthrough`.
 
-*Community opportunities:* ENTSO-E (pan-European), Nord Pool, Tibber, Frank Energie, aWATTar, Octopus Energy UK. See [prices/README.md](../src/venuspilot/adapters/prices/README.md).
+*Community opportunities:* Nord Pool, Tibber, Frank Energie, aWATTar, Octopus Energy UK. See [prices/README.md](../src/venuspilot/adapters/prices/README.md).
 
 ## 3. Solar Forecasts (`adapters/solar/`)
 
@@ -56,3 +58,4 @@ VenusPilot intentionally keeps smart-home hub logic **outside** the core control
 | `p1-bridge,astrameter` | Standalone P1-Bridge + AstraMeter (virtual CT002 / Shelly) | **Core** | Default for Marstek without physical CT |
 | `p1-bridge,uni-meter` | Standalone P1-Bridge + `uni-meter` | **Experimental** | Community alternative for Shelly/EcoTracker emulation |
 | `p1-bridge` or *(empty)* | Physical CT clamp (CT002/CT003, Shelly Pro 3EM) or built-in P1 | **Core** | No virtual meter container needed |
+| `...,predictor` | `b3nn0/EpexPredictor` local LightGBM sidecar (`ghcr.io/b3nn0/epexpredictor:main`) | **Community** | Optional 72h–7d ML price tail (~0.6–1.0 GB RAM; recommended >= 3–4 GB VM) |

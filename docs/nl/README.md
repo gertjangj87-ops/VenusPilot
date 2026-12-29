@@ -4,7 +4,7 @@
 
 **VenusPilot** is een open-source, 100% lokale optimizer voor thuisbatterijen — ontstaan voor de Marstek Venus E 3.0 en opgezet als een modulair **Core + Adapters**-platform met een schone lokale REST API en ingebouwde dashboards (`/live` en `/schedule`), zodat elk domoticasysteem (zoals een losse Homey SDK 3-app, Home Assistant of Node-RED) kan koppelen zonder domotica-code in de kern.
 
-In plaats van de batterij blind 24/7 te laten ontladen of afhankelijk te zijn van een gesloten cloud-app, plant VenusPilot tot 36 uur vooruit met deterministische wiskunde (Linear Programming). De accu laadt op eigen zonoverschot of goedkope/negatieve stroom, ontlaadt tijdens de duurste kwartieren, levert alleen actief terug aan het net als dat echt uit kan, en blijft stil staan wanneer het prijsverschil de kosten niet goedmaakt.
+In plaats van de batterij blind 24/7 te laten ontladen of afhankelijk te zijn van een gesloten cloud-app, plant VenusPilot 36 uur vooruit op officiële kwartierprijzen (of tot 72 uur / 7 dagen met de optionele `epex_predictor`-voorspellingsstaart) met deterministische wiskunde (Linear Programming). De accu laadt op eigen zonoverschot of goedkope/negatieve stroom, ontlaadt tijdens de duurste kwartieren, levert alleen actief terug aan het net als dat echt uit kan, en blijft stil staan wanneer het prijsverschil de kosten niet goedmaakt.
 
 > [!NOTE]
 > **Standaardinstellingen gericht op Nederland:** Standaard is VenusPilot ingericht voor Nederland (2027 dynamische tarieven zonder saldering, EnergyZero NL 15-minuten EPEX SPOT, DSMR P1-slimme meter, `Europe/Amsterdam`). Omdat energiebelasting, btw, terugleverregels, net-/capaciteitstarieven en biedzones per land verschillen, **kunnen kosten en opbrengsten buiten Nederland afwijken** — pas `config.yaml` aan of gebruik/bouw een passende adapter in `adapters/prices/`.
@@ -16,7 +16,7 @@ In plaats van de batterij blind 24/7 te laten ontladen of afhankelijk te zijn va
 ### Twee gescheiden snelheden
 
 - **Sub-seconde nul-op-de-meter (optionele snelle laag):** Een fysieke CT-klem of een lichte sidecar-container (zoals AstraMeter of `uni-meter`) geeft het actuele netto metervermogen door, zodat de batterij binnen ~1 seconde reageert op apparaten en wolken.
-- **15-minuten strategische planning (`venuspilot`):** Elk kwartier rekent de planner tot 36 uur vooruit met echte kwartierprijzen en zonvoorspelling, en kiest één van **vijf standen**:
+- **15-minuten strategische planning (`venuspilot`):** Elk kwartier rekent de planner 36–72+ uur vooruit met echte kwartierprijzen (`entsoe` of `energyzero_nl`, optioneel verlengd met `epex_predictor`) en meerdaagse zonvoorspelling, en kiest één van **vijf standen**:
   - **`CHARGE`** — Goedkope of negatieve netstroom laden, begrensd op wat naast de verwachte zon nog past.
   - **`DISCHARGE`** — Normale zelfconsumptie tijdens de duurste kwartieren (en zonoverschot ondertussen automatisch opvangen).
   - **`EXPORT`** — Opgeslagen stroom actief terugleveren aan het net wanneer de terugleverprijs hoger is dan laad-/alternatieve kosten, omzettingsverlies, slijtage en marge (wordt automatisch uitgeschakeld als een accu dit niet ondersteunt).
@@ -27,7 +27,7 @@ In plaats van de batterij blind 24/7 te laten ontladen of afhankelijk te zijn va
 
 - **Geen handmatige schema's:** VenusPilot leert je verbruik over vijf dagdelen (`night`, `morning`, `afternoon`, `evening_peak`, `late_evening`) met recentheidsgewogen `P25`/`P50`/`P75`-kwantielen over de afgelopen week, plus de echte opbrengst van je panelen (`pv_factor`) en het werkelijke rendement van de accu (`measured_rte`).
 - **Veilig als standaard:** Start altijd in **Shadow Mode (`DRY_RUN=true`)** zonder iets naar de accu te schrijven. Met write-on-change, terugleescontrole, een drift circuit breaker, BMS-glitchfilter, hardware stop-SoC en periodieke 7–14-daagse 100%-celbalancering die tijdens prijspieken pauzeert.
-- **Pure API & ingebouwde dashboards:** Draait volledig zelfstandig met het ingebouwde `/live`-dashboard (energiestroom, 10m-grafiek en kalibratie), het 36-uurs `/schedule`-dashboard en Swagger UI (`/docs`). Externe domoticasystemen (zoals een aparte Homey SDK 3-app of Home Assistant) praten rechtstreeks met de lokale REST API.
+- **Pure API & ingebouwde dashboards:** Draait volledig zelfstandig met het ingebouwde `/live`-dashboard (energiestroom, 10m-grafiek en kalibratie), het strategische `/schedule`-dashboard en Swagger UI (`/docs`). Externe domoticasystemen (zoals een aparte Homey SDK 3-app of Home Assistant) praten rechtstreeks met de lokale REST API.
 
 ---
 
@@ -38,7 +38,7 @@ Alles wat specifiek is voor een merk, land of domoticasysteem staat in een eigen
 | Bouwsteen | Ingebouwde opties | Map & handleiding |
 | :--- | :--- | :--- |
 | **Thuisbatterij** | `marstek_venus_e3`, `simulator` | [adapters/batteries/](../../src/venuspilot/adapters/batteries/README.md) |
-| **Prijzen & tarieven** | `energyzero_nl` (`nl_dynamic_2027`, `fixed`, `passthrough`) | [adapters/prices/](../../src/venuspilot/adapters/prices/README.md) |
+| **Prijzen & tarieven** | `energyzero_nl`, `entsoe` (EU A44 + `fallback_type`), `epex_predictor` (`nl_dynamic_2027`, `fixed`, `passthrough`) | [adapters/prices/](../../src/venuspilot/adapters/prices/README.md) |
 | **Zonvoorspelling** | `open_meteo`, `none` (geen PV) | [adapters/solar/](../../src/venuspilot/adapters/solar/README.md) |
 | **Slimme meter / P1** | `p1_bridge_http`, `dsmr_bridge` (`homey_dongle_ws`) | [adapters/meters/](../../src/venuspilot/adapters/meters/README.md) |
 | **1s virtuele meter** | Compose-profielen: `astrameter`, `uni-meter`, of fysieke CT | [deploy/realtime_meter/](../../deploy/realtime_meter/README.md) |

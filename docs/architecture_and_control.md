@@ -10,7 +10,7 @@ This document explains *how* VenusPilot makes decisions, *why* the architecture 
 
 Controlling a home battery reliably involves two very different timescales:
 1. **Fast zero-export (~1 second):** Reacting to a kettle turning on or a cloud passing over solar panels.
-2. **Strategic planning (15 minutes, 36-hour lookahead):** Deciding *when* to charge from the grid, *when* to save stored energy for a pricier evening peak, *when* to export back to the grid, and *when* to pause for an EV.
+2. **Strategic planning (15 minutes, 36h–72h+ lookahead):** Deciding *when* to charge from the grid, *when* to save stored energy for a pricier evening peak, *when* to export back to the grid, and *when* to pause for an EV — using official Day-Ahead prices (`entsoe` / `energyzero_nl` with optional automatic fallback) plus an optional multi-day ML forecast tail (`b3nn0/EpexPredictor`, recommended `72h` / `288` quarters) that is seamlessly replaced as soon as official prices publish around `13:05 CET`.
 
 VenusPilot deliberately **separates** those two layers so strategic restarts or software updates never interrupt sub-second balancing, and encapsulates every external dependency behind a small, swappable **adapter**:
 
