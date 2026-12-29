@@ -331,7 +331,7 @@ def test_pv_factor_ewma_alpha_010_and_daily_summary_pv_columns() -> None:
 def test_measured_rte_fixed_anchor_requires_both_7d_and_15kwh() -> None:
     storage = Storage(":memory:")
     cal_cfg = CalibrationConfig()  # start=0.80, alpha=0.05, min_days=7, min_chg=15.0, clamp [0.74, 0.86]
-    batt_cfg = BatteryConfig()     # usable=4.70 across 12..100 (88%)
+    batt_cfg = BatteryConfig(usable_capacity_kwh=4.70, min_soc_pct=12.0)  # usable=4.70 across 12..100 (88%)
     t0 = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
 
     # 1. Initialize anchor at t0, SoC=50%, chg=100, dis=80 (idle ac_power_w=0)
