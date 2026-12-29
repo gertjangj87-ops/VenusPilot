@@ -422,6 +422,7 @@ class VenusPilotEngine:
         self._fetch_lock = asyncio.Lock()
         self._plan_lock = asyncio.Lock()
         self._ev_release_task: asyncio.Task[None] | None = None
+        self._forecast_retry_task: asyncio.Task[None] | None = None
         self._accumulator = QuarterAccumulator(slot_start=floor_quarter(datetime.now(timezone.utc)))
         self._p1_stale_since_mono: float | None = None
         self._last_p1_stale_tick_mono: float | None = None
@@ -585,6 +586,14 @@ class VenusPilotEngine:
         await self._safe_run("startup_poll", self.poll_once)
         await self._safe_run("startup_plan", lambda: self.replan_and_apply(force_fetch=True))
 
+        # If the optional EpexPredictor sidecar was still booting (e.g. after VM/Docker reboot),
+        # retry in the background every 25s (up to 4x) without delaying startup or blocking /health.
+        if self.settings.prices.forecast.enabled and not any(s.is_predicted for s in self._price_slots):
+            self._forecast_retry_task = asyncio.create_task(
+                self._retry_startup_forecast_tail(),
+                name="vp-forecast-boot-retry",
+            )
+
         self._tasks = [
             asyncio.create_task(self._poll_loop(), name="vp-poll-loop"),
             asyncio.create_task(self._quarter_planner_loop(), name="vp-planner-loop"),
@@ -619,11 +628,14 @@ class VenusPilotEngine:
         to_cancel = list(self._tasks)
         if self._ev_release_task and not self._ev_release_task.done():
             to_cancel.append(self._ev_release_task)
+        if self._forecast_retry_task and not self._forecast_retry_task.done():
+            to_cancel.append(self._forecast_retry_task)
         for task in to_cancel:
             task.cancel()
         if to_cancel:
             await asyncio.gather(*to_cancel, return_exceptions=True)
         self._ev_release_task = None
+        self._forecast_retry_task = None
         self._tasks.clear()
         try:
             self._persist_balance_progress_if_changed(force=True)
@@ -1446,6 +1458,26 @@ class VenusPilotEngine:
                 extra={"event": "p1_stale"},
             )
 
+    async def _retry_startup_forecast_tail(self, *, delay_s: float = 25.0, max_attempts: int = 4) -> None:
+        """Retry fetching the optional ML forecast tail shortly after boot (e.g. after VM/Docker restart)."""
+        for attempt in range(1, max_attempts + 1):
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=delay_s)
+                return  # Engine stopping
+            except asyncio.TimeoutError:
+                pass
+            if any(s.is_predicted for s in self._price_slots):
+                return
+            logger.info(
+                "Retrying EpexPredictor forecast-tail fetch after boot (attempt %d/%d)",
+                attempt,
+                max_attempts,
+            )
+            await self._safe_run("forecast_boot_retry", lambda: self.replan_and_apply(force_fetch=True))
+            if any(s.is_predicted for s in self._price_slots):
+                logger.info("EpexPredictor forecast-tail active after boot retry %d/%d", attempt, max_attempts)
+                return
+
     # ------------------------------------------------------------------
     # Planning & execution
     # ------------------------------------------------------------------
@@ -1454,14 +1486,20 @@ class VenusPilotEngine:
             now_utc = datetime.now(timezone.utc)
             local_now = now_utc.astimezone(self.tz)
 
-            # Refresh EPEX if forced, empty, >60m old, or after 13:05 CET when tomorrow is still missing
+            # Refresh EPEX if forced, empty, >60m old, after 13:05 CET when tomorrow is missing,
+            # or after 2m when prices.forecast.enabled is on but the predicted tail is still missing.
             after_epex_pub = local_now.hour > 13 or (local_now.hour == 13 and local_now.minute >= 5)
+            missing_forecast_tail = (
+                self.settings.prices.forecast.enabled
+                and not any(s.is_predicted for s in self._price_slots)
+            )
             need_epex = (
                 force
                 or not self._price_slots
                 or self._prices_fetched_at is None
                 or (now_utc - self._prices_fetched_at) >= timedelta(minutes=60)
                 or (not self._tomorrow_available and after_epex_pub)
+                or (missing_forecast_tail and (now_utc - self._prices_fetched_at) >= timedelta(minutes=2))
             )
             if need_epex:
                 try:
