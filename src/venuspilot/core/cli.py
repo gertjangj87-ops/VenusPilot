@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import math
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -262,7 +263,11 @@ async def _cmd_plan_once(
     )
     current_q = floor_quarter(now_utc)
     active_prices = [s for s in all_prices if s.start_utc >= current_q]
-    pv = await solar_provider.fetch_forecast()
+    pv_days = min(7, max(3, math.ceil(settings.planner.horizon_quarters / 96) + 1))
+    try:
+        pv = await solar_provider.fetch_forecast(forecast_days=pv_days)
+    except TypeError:
+        pv = await solar_provider.fetch_forecast()
 
     balancing_soft = False
     balancing_hard = False
@@ -299,20 +304,27 @@ async def _cmd_plan_once(
         balancing_soft=balancing_soft,
         balancing_hard=balancing_hard,
         tomorrow_available=tomorrow_ok,
+        forecast_uncertainty_eur_kwh=(
+            settings.prices.forecast.uncertainty_eur_kwh
+            if settings.prices.forecast.enabled
+            else 0.0
+        ),
         tz_name=settings.location.timezone,
         now_utc=now_utc,
     )
+    pred_suffix = f", predicted={plan.predicted_quarters}q" if plan.predicted_quarters else ""
     print(
-        f"Plan ({plan.horizon_quarters} quarters, tomorrow={plan.tomorrow_available}, "
+        f"Plan ({plan.horizon_quarters} quarters{pred_suffix}, tomorrow={plan.tomorrow_available}, "
         f"v_end=€{plan.terminal_value_eur_kwh:.3f}/kWh, balancing={plan.balancing_active}, start SoC={soc_pct:.0f}%):"
     )
     print(f"{'Time (local)':<17} {'Mode':<10} {'Buy':>8} {'Sell':>8} {'PV(W)':>6} {'SoC%':>6} {'Reason'}")
     shown = plan.slots if show_all else plan.slots[: max(1, limit)]
     for s in shown:
         t_str = s.start_utc.astimezone(tz).strftime("%a %H:%M")
+        pred_tag = " [pred]" if s.is_predicted else ""
         print(
             f"{t_str:<17} {s.mode.value:<10} {s.price_buy_eur:>8.4f} {s.price_sell_eur:>8.4f} "
-            f"{s.pv_pred_w:>6.0f} {s.expected_soc_pct:>6.1f} {s.reason}"
+            f"{s.pv_pred_w:>6.0f} {s.expected_soc_pct:>6.1f} {s.reason}{pred_tag}"
         )
     if len(plan.slots) > len(shown):
         print(f"... (+{len(plan.slots) - len(shown)} more quarters; pass --all or --limit N to view more)")

@@ -680,6 +680,7 @@ class Storage:
                 round(float(s.spot_eur_kwh), 5),
                 round(float(s.buy_eur_kwh), 5),
                 round(float(s.sell_eur_kwh), 5),
+                1 if s.is_predicted else 0,
             ]
             for s in slots
             if math.isfinite(s.spot_eur_kwh)
@@ -704,13 +705,14 @@ class Storage:
             return []
         slots: list[PriceSlot] = []
         for item in parsed:
-            if not isinstance(item, list) or len(item) != 4:
+            if not isinstance(item, list) or len(item) not in (4, 5):
                 continue
             try:
                 start_dt = _parse_iso(str(item[0]))
                 spot = float(item[1])
                 buy = float(item[2])
                 sell = float(item[3])
+                is_pred = bool(item[4]) if len(item) == 5 else False
             except (TypeError, ValueError):
                 continue
             if start_dt is None or not (math.isfinite(spot) and math.isfinite(buy) and math.isfinite(sell)):
@@ -722,6 +724,7 @@ class Storage:
                     spot_eur_kwh=spot,
                     buy_eur_kwh=buy,
                     sell_eur_kwh=sell,
+                    is_predicted=is_pred,
                 )
             )
         return slots

@@ -81,6 +81,16 @@ prices:
     sell_bonus_multiplier: 1.10  # Zonnebonus +10% daylight multiplier
     sell_bonus_daylight_only: true   # Only between astronomical sunrise & sunset
     sell_bonus_positive_only: true   # Disabled when `spot + sell_bonus_eur_kwh <= 0`
+  # Optional ML forecast tail (b3nn0/EpexPredictor) appended strictly after official EPEX slots.
+  # Enable `COMPOSE_PROFILES=...,predictor` in `.env` and set `planner.horizon_quarters: 672` for full 7d range.
+  forecast:
+    enabled: false
+    type: "epex_predictor"
+    url: "http://epexpredictor"      # Internal Docker Compose port 80
+    region: "NL"
+    hours: 168                       # Up to 7 days (672 quarters)
+    uncertainty_eur_kwh: 0.015       # Extra LP margin on predicted slots (~1x NL MAE)
+    timeout_s: 10.0
 
 # 3. Solar Forecast Provider (`adapters/solar/`)
 # Azimuth convention (Open-Meteo): 0 = South, -90 = East, +90 = West, ±180 = North.
@@ -110,7 +120,7 @@ meter:
 
 # 5. Strategic LP Planner & EV Safety
 planner:
-  horizon_quarters: 144          # Up to 36 hours
+  horizon_quarters: 144          # Up to 36h official EPEX (set up to 672 = 7d with prices.forecast.enabled)
   mode_threshold_kwh: 0.025      # Min. 25 Wh per 15 min (~100 W avg)
   min_arbitrage_margin_eur: 0.01 # Extra safety margin on grid charging & EXPORT (not PV)
   tie_breaker_eur_per_kwh: 0.001

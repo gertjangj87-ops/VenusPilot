@@ -57,6 +57,8 @@ def _solve_lp(
     blocked_grid_charge_slots: set[int] | None = None,
     blocked_discharge_slots: set[int] | None = None,
     blocked_export_slots: set[int] | None = None,
+    predicted_slots: set[int] | None = None,
+    forecast_uncertainty_eur_kwh: float = 0.0,
     allow_export: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Solve the quarter-hourly battery dispatch LP via SciPy HiGHS (with optional 2-tier efficiency).
@@ -102,14 +104,17 @@ def _solve_lp(
     blocked_chg = blocked_grid_charge_slots or set()
     blocked_dis = blocked_discharge_slots or set()
     blocked_exp = blocked_export_slots or set()
+    pred_set = predicted_slots or set()
+    unc_margin = max(0.0, float(forecast_uncertainty_eur_kwh)) if math.isfinite(forecast_uncertainty_eur_kwh) else 0.0
 
     for t in range(n):
         idx = stride * t
         time_eps = 1e-5 * t
-        c_grid_coef = buy_prices[t] + min_arbitrage_margin + tie_breaker + time_eps
+        unc = unc_margin if t in pred_set else 0.0
+        c_grid_coef = buy_prices[t] + min_arbitrage_margin + unc + tie_breaker + time_eps
         c_pv_coef = sell_prices[t] + tie_breaker + time_eps
-        c_house_coef = degradation - buy_prices[t] + tie_breaker + time_eps
-        c_export_coef = degradation + min_arbitrage_margin - sell_prices[t] + tie_breaker + time_eps
+        c_house_coef = degradation + unc - buy_prices[t] + tie_breaker + time_eps
+        c_export_coef = degradation + min_arbitrage_margin + unc - sell_prices[t] + tie_breaker + time_eps
 
         c[idx + 0] = c_grid_coef
         c[idx + 1] = c_grid_coef
@@ -311,12 +316,21 @@ def _pick_soft_balance_slot(
     blocked = blocked_grid_charge_slots or set()
     peaks = peak_slots or set()
 
+    # On multi-day forecast horizons (3-7 days), keep soft balancing within today + tomorrow
+    # so 7-day LFP balancing is never postponed to day 6 of a predicted tail.
+    search_end = n
+    if local_days is not None and len(local_days) == n:
+        max_day = local_days[0] + timedelta(days=1)
+        near_indices = [t for t in range(n) if local_days[t] <= max_day]
+        if near_indices and sum(1 for k in near_indices if k not in blocked) >= min_slots:
+            search_end = near_indices[-1] + 1
+
     # Prefer the end of forecasted PV surplus on the CURRENT local day first (PLAN-1: no 13:05 procrastination),
     # counting only non-blocked slots and requiring meaningful total PV surplus (>= 0.25 kWh) so one tiny
     # 100 W morning quarter cannot pin the whole balance target.
     pv_candidates = [
         t
-        for t in range(n)
+        for t in range(search_end)
         if t not in blocked and t not in peaks and pv_surpluses_kwh[t] >= pv_threshold_kwh
     ]
     if pv_candidates:
@@ -336,7 +350,7 @@ def _pick_soft_balance_slot(
             return last_pv_idx
 
     effective_costs: list[tuple[float, int]] = []
-    for t in range(n):
+    for t in range(search_end):
         if t in blocked:
             continue
         pv_frac = min(1.0, max(0.0, pv_surpluses_kwh[t]) / max_chg_kwh) if max_chg_kwh > 0.0 else 0.0
@@ -523,6 +537,7 @@ def _normalize_contiguous_slots(
             spot_eur_kwh=s.spot_eur_kwh,
             buy_eur_kwh=s.buy_eur_kwh,
             sell_eur_kwh=s.sell_eur_kwh,
+            is_predicted=s.is_predicted,
         )
 
     ordered = [dedup[k] for k in sorted(dedup.keys())]
@@ -562,6 +577,7 @@ def _normalize_contiguous_slots(
                         spot_eur_kwh=prev.spot_eur_kwh,
                         buy_eur_kwh=prev.buy_eur_kwh,
                         sell_eur_kwh=prev.sell_eur_kwh,
+                        is_predicted=prev.is_predicted or cur.is_predicted,
                     )
                 )
             if len(normalized) < max_quarters:
@@ -596,6 +612,7 @@ def build_plan(
     balancing_soft: bool = False,
     balancing_hard: bool = False,
     tomorrow_available: bool = True,
+    forecast_uncertainty_eur_kwh: float = 0.0,
     absorbs_pv_in_hold: bool = True,
     supports_pv_block_in_hold: bool = True,
     tz_name: str = "Europe/Amsterdam",
@@ -804,11 +821,20 @@ def build_plan(
     dis_high_factor = (1.0 / max(0.50, 1.0 - dis_high_pen)) if two_tier_dis else 1.0
     p_dis_low_sim = dis_low_kwh if two_tier_dis else max_dis_kwh
 
+    predicted_indices = {t for t, s in enumerate(slots) if s.is_predicted}
+    eff_forecast_unc = (
+        max(0.0, float(forecast_uncertainty_eur_kwh))
+        if math.isfinite(forecast_uncertainty_eur_kwh)
+        else 0.0
+    )
+
     lp_tier_kwargs = {
         "chg_low_kwh": chg_low_kwh,
         "chg_high_rte_penalty": chg_high_pen,
         "dis_low_kwh": dis_low_kwh,
         "dis_high_rte_penalty": dis_high_pen,
+        "predicted_slots": predicted_indices or None,
+        "forecast_uncertainty_eur_kwh": eff_forecast_unc,
     }
 
     # Solve unconstrained base LP first
@@ -1585,6 +1611,7 @@ def build_plan(
                 export_kwh=sim_d_export[t],
                 block_pv_charge=(t in block_pv_charge_slots),
                 marginal_energy_value_eur_kwh=marginal_values[t],
+                is_predicted=slot.is_predicted,
                 reason=reason,
             )
         )
@@ -1600,6 +1627,7 @@ def build_plan(
         generated_at=ts_now,
         current_soc_pct=current_soc_pct,
         horizon_quarters=n,
+        predicted_quarters=len(predicted_indices),
         tomorrow_available=tomorrow_available,
         terminal_value_eur_kwh=terminal_value,
         balancing_active=balancing_active,

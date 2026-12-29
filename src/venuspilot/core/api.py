@@ -413,6 +413,7 @@ class PlannedSlotModel(BaseModel):
     export_kwh: float = Field(default=0.0, description="Planned AC energy force-discharged to grid for trading (kWh).")
     block_pv_charge: bool = Field(default=False, description="True when HOLD blocks PV absorption via RAM Standby to export solar now and save headroom.")
     marginal_energy_value_eur_kwh: float | None = Field(default=None, description="LP shadow price (lambda_t) of 1 kWh AC-out stored in the battery at this quarter (€/kWh).")
+    is_predicted: bool = Field(default=False, description="True when this quarter's price comes from an ML forecast tail (e.g. EpexPredictor) rather than official EPEX Day-Ahead.")
     reason: str = Field(..., description="Human-readable explanation shown in the `/schedule` dashboard.")
 
 
@@ -421,7 +422,8 @@ class ScheduleResponse(BaseModel):
 
     generated_at: str | None = Field(default=None, description="Plan generation timestamp (ISO-8601 UTC).")
     current_soc_pct: float | None = Field(default=None, description="Battery SoC (%) used as initial LP state.")
-    horizon_quarters: int | None = Field(default=None, description="Number of 15-minute quarters planned (up to 144).")
+    horizon_quarters: int | None = Field(default=None, description="Number of 15-minute quarters planned (up to 672).")
+    predicted_quarters: int = Field(default=0, description="Number of tail quarters sourced from an ML price forecast.")
     tomorrow_available: bool | None = Field(default=None, description="True if tomorrow's EPEX prices were included.")
     terminal_value_eur_kwh: float | None = Field(default=None, description="Conservative terminal energy value `v_end` (€/kWh).")
     marginal_energy_value_eur_kwh: float | None = Field(default=None, description="LP shadow price (lambda_0) of 1 kWh AC-out stored in the battery right now (€/kWh).")

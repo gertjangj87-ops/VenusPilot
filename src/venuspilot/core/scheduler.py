@@ -465,12 +465,15 @@ class VenusPilotEngine:
             past_raw = [s for s in recent_prices if s.start_utc < current_q]
             active_raw = [s for s in recent_prices if s.start_utc >= current_q]
             past_clean = _dedup_finite_reference_slots(past_raw)
-            active_clean, _ = _normalize_contiguous_slots(active_raw, max_quarters=200)
+            active_clean, _ = _normalize_contiguous_slots(
+                active_raw, max_quarters=max(200, self.settings.planner.horizon_quarters)
+            )
             combined = past_clean + active_clean
             if combined:
                 self._price_slots = combined
                 self._tomorrow_available = any(
-                    s.start_utc.astimezone(self.tz).date() > local_today for s in active_clean
+                    (not s.is_predicted) and (s.start_utc.astimezone(self.tz).date() > local_today)
+                    for s in active_clean
                 )
                 logger.info(
                     "Restored %d cached EPEX slots from SQLite (past=%d, active=%d, tomorrow_available=%s)",
@@ -1478,17 +1481,26 @@ class VenusPilotEngine:
                             )
                         except sqlite3.Error as db_exc:
                             logger.error("SQLite error caching EPEX price slots: %s", db_exc)
-                        # Cache latest full local calendar day (>=92q) in SQLite for incomplete-day v_end fallback
-                        by_day: dict[str, list[float]] = {}
+                        # Cache latest official full local calendar day (>=92q) in SQLite for incomplete-day v_end fallback
+                        by_day_official: dict[str, list[float]] = {}
+                        by_day_all: dict[str, list[float]] = {}
                         for s in slots:
                             d_key = s.start_utc.astimezone(self.tz).strftime("%Y-%m-%d")
-                            by_day.setdefault(d_key, []).append(s.buy_eur_kwh)
-                        full_days = [d for d in sorted(by_day.keys()) if len(by_day[d]) >= 92]
-                        if full_days:
+                            by_day_all.setdefault(d_key, []).append(s.buy_eur_kwh)
+                            if not s.is_predicted:
+                                by_day_official.setdefault(d_key, []).append(s.buy_eur_kwh)
+                        official_full = [d for d in sorted(by_day_official.keys()) if len(by_day_official[d]) >= 92]
+                        all_full = [d for d in sorted(by_day_all.keys()) if len(by_day_all[d]) >= 92]
+                        chosen_day_prices = (
+                            by_day_official[official_full[-1]]
+                            if official_full
+                            else (by_day_all[all_full[-1]] if all_full else None)
+                        )
+                        if chosen_day_prices:
                             try:
                                 await asyncio.to_thread(
                                     self.storage.save_last_full_day_prices,
-                                    by_day[full_days[-1]],
+                                    chosen_day_prices,
                                     now_utc=now_utc,
                                 )
                             except sqlite3.Error as db_exc:
@@ -1510,7 +1522,11 @@ class VenusPilotEngine:
             )
             if need_pv:
                 try:
-                    fresh_pv = await self.solar.fetch_forecast(client=self._http)
+                    pv_days = min(7, max(3, math.ceil(self.settings.planner.horizon_quarters / 96) + 1))
+                    try:
+                        fresh_pv = await self.solar.fetch_forecast(forecast_days=pv_days, client=self._http)
+                    except TypeError:
+                        fresh_pv = await self.solar.fetch_forecast(client=self._http)
                     if fresh_pv:
                         self._pv_forecast = fresh_pv
                         self._pv_fetched_at = now_utc
@@ -1614,6 +1630,11 @@ class VenusPilotEngine:
                     balancing_soft=soft_bal,
                     balancing_hard=hard_bal,
                     tomorrow_available=self._tomorrow_available,
+                    forecast_uncertainty_eur_kwh=(
+                        self.settings.prices.forecast.uncertainty_eur_kwh
+                        if self.settings.prices.forecast.enabled
+                        else 0.0
+                    ),
                     absorbs_pv_in_hold=(
                         battery_caps.absorbs_pv_in_hold if battery_caps is not None else True
                     ),

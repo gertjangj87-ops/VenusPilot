@@ -3,6 +3,7 @@
 #   - `p1-bridge,astrameter` (default: DSMR P1 bridge + AstraMeter virtual CT002/Shelly)
 #   - `p1-bridge,uni-meter`  (alternative: DSMR P1 bridge + uni-meter emulator)
 #   - `p1-bridge`            (physical CT clamp for 1s loop; p1-bridge only for VenusPilot)
+#   - `predictor`            (add `b3nn0/EpexPredictor` multi-day ML EPEX forecast tail; ~1 GB RAM)
 #   - `` (empty)             (physical CT clamp + direct meter adapter; venuspilot only)
 
 services:
@@ -119,8 +120,30 @@ services:
     depends_on:
       - p1-bridge
 
+  # 4. Optional EpexPredictor sidecar (b3nn0/EpexPredictor multi-day ML EPEX price forecast tail)
+  # Internal HTTP port is 80 (`http://epexpredictor/prices?region=NL&unit=EUR_PER_KWH`).
+  # Requires ~1 GB RAM during/after LightGBM training; enable via COMPOSE_PROFILES=...,predictor
+  epexpredictor:
+    profiles: ["predictor"]
+    image: ghcr.io/b3nn0/epexpredictor:main
+    container_name: epexpredictor
+    restart: unless-stopped
+    environment:
+      - EPEXPREDICTOR_DATADIR=/data/
+      - EPEXPREDICTOR_ENTSOE_API_KEY=${EPEXPREDICTOR_ENTSOE_API_KEY:-}
+    volumes:
+      - epexpredictor-data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - venuspilot-net
+
 networks:
   venuspilot-net:
 
 volumes:
   venuspilot-data:
+  epexpredictor-data:

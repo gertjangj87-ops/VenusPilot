@@ -162,12 +162,25 @@ class TariffConfig(BaseModel):
         )
 
 
+class PriceForecastConfig(BaseModel):
+    """Optional ML price forecast tail (e.g. b3nn0/EpexPredictor) appended strictly after official EPEX slots."""
+
+    enabled: bool = False
+    type: Literal["epex_predictor"] = "epex_predictor"
+    url: str = "http://epexpredictor"
+    region: str = "NL"
+    hours: int = Field(default=168, ge=24, le=168)
+    uncertainty_eur_kwh: float = Field(default=0.015, ge=0.0, le=0.20)
+    timeout_s: float = Field(default=10.0, gt=1.0, le=60.0)
+
+
 class PricesConfig(BaseModel):
     """Modular price provider selection + tariff configuration."""
 
     type: str = "energyzero_nl"
     options: dict[str, Any] = Field(default_factory=dict)
     tariff: TariffConfig = Field(default_factory=TariffConfig)
+    forecast: PriceForecastConfig = Field(default_factory=PriceForecastConfig)
 
 
 class SolarConfig(BaseModel):
@@ -188,7 +201,7 @@ class MeterConfig(BaseModel):
 
 
 class PlannerConfig(BaseModel):
-    horizon_quarters: int = Field(default=144, ge=4, le=192)
+    horizon_quarters: int = Field(default=144, ge=4, le=672)
     mode_threshold_kwh: float = Field(default=0.025, ge=0.0)
     min_arbitrage_margin_eur: float = Field(default=0.01, ge=0.0)
     tie_breaker_eur_per_kwh: float = Field(default=0.001, ge=0.0)
