@@ -61,10 +61,10 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@"),
         r"\1***:***@",
     ),
-    # token=<val>, WEBHOOK_SECRET=<val>, HOMEY_API_KEY=<val>, api_key=<val>, secret=<val>, password=<val>
+    # token=<val>, securityToken=<val>, ENTSOE_API_KEY=<val>, WEBHOOK_SECRET=<val>, api_key=<val>, etc.
     (
         re.compile(
-            r"(?i)(\b(?:webhook_secret|homey_api_key|api_key|token|secret|password|passwd)['\"]?\s*[:=]\s*['\"]?)([^\s'\",;}\]&]+)"
+            r"(?i)(\b(?:webhook_secret|homey_api_key|epexpredictor_entsoe_api_key|entsoe_api_key|securitytoken|api_key|token|secret|password|passwd)['\"]?\s*[:=]\s*['\"]?)([^\s'\",;}\]&]+)"
         ),
         r"\1***",
     ),
