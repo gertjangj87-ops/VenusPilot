@@ -47,15 +47,15 @@ class BatteryConfig(BaseModel):
     """Home battery capacity, power limits, and adapter selection.
 
     `usable_capacity_kwh` represents AC-dischargeable energy over the range
-    `[min_soc_pct, max_soc_pct]` (e.g. 4.70 kWh at 800 W across 12%..100%).
+    `[min_soc_pct, max_soc_pct]` (default 4.10 kWh AC across 15%..100% on a 5.12 kWh LFP pack).
     DoD is NOT applied twice.
     """
 
     type: str = "marstek_venus_e3"
     driver: dict[str, Any] = Field(default_factory=dict)
     nominal_capacity_kwh: float = Field(default=5.12, gt=0.0)
-    usable_capacity_kwh: float = Field(default=4.70, gt=0.0)
-    min_soc_pct: float = Field(default=12.0, ge=0.0, lt=100.0)
+    usable_capacity_kwh: float = Field(default=4.10, gt=0.0)
+    min_soc_pct: float = Field(default=15.0, ge=0.0, lt=100.0)
     max_soc_pct: float = Field(default=100.0, gt=0.0, le=100.0)
     max_charge_w: int = Field(default=800, ge=0, le=20000)
     max_discharge_w: int = Field(default=800, ge=0, le=20000)

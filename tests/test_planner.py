@@ -1294,7 +1294,8 @@ def test_export_arbitrage_only_triggers_when_profitable_respects_ev_and_p75_unma
     export_slots = [s for s in plan_exp.slots[8:16] if s.mode == BatteryMode.EXPORT]
     assert len(export_slots) >= 4
     assert all(s.export_kwh > 0.0 for s in export_slots)
-    assert all(s.target_discharge_w == 800 for s in export_slots)
+    assert any(s.target_discharge_w == 800 for s in export_slots)
+    assert all(0 < s.target_discharge_w <= 800 for s in export_slots)
     assert all("export" in s.reason.lower() for s in export_slots)
 
     # 2. Same lucrative prices with allow_grid_export_arbitrage=False -> NEVER chooses EXPORT
@@ -1399,8 +1400,8 @@ def test_pr3_recalculated_expected_socs_future_peak_reasons_and_fixed_tariff() -
         now_utc=t0,
     )
     assert any(s.mode == BatteryMode.DISCHARGE for s in plan_fixed.slots[:12])
-    # Once battery drains to min_soc (12%), future HOLD slots must say "minimum SoC reached" (not "saving battery")!
-    empty_holds = [s for s in plan_fixed.slots[40:] if s.mode == BatteryMode.HOLD and s.expected_soc_pct <= 12.5]
+    # Once battery drains to min_soc (15%), future HOLD slots must say "minimum SoC reached" (not "saving battery")!
+    empty_holds = [s for s in plan_fixed.slots[40:] if s.mode == BatteryMode.HOLD and s.expected_soc_pct <= 15.5]
     assert empty_holds
     assert all("minimum SoC reached" in s.reason for s in empty_holds)
 

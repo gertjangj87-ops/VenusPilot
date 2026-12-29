@@ -22,8 +22,8 @@ battery:
   type: "marstek_venus_e3"       # Built-in: "marstek_venus_e3" | "simulator"
   # Nameplate vs. usable AC-dischargeable capacity across [min_soc_pct, max_soc_pct]
   nominal_capacity_kwh: 5.12
-  usable_capacity_kwh: 4.70
-  min_soc_pct: 12.0
+  usable_capacity_kwh: 4.10      # AC-dischargeable kWh across [min_soc_pct, max_soc_pct] (~4.10 at 15%; ~3.83 at 20%)
+  min_soc_pct: 15.0              # Recommended 15% indoors (~14h standby buffer above 12% V3 floor); 20% in unheated winter garage
   max_soc_pct: 100.0
   # Separate charge/discharge power limits (Watts, rounded in `power_step_w` steps)
   max_charge_w: 800
