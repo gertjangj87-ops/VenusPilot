@@ -141,6 +141,7 @@
       <span id="mode-badge" class="badge HOLD">—</span>
       <span id="shadow-badge" class="badge shadow" style="display:none">SHADOW MODE</span>
       <span id="ev-badge" class="badge ev-flag" style="display:none">EV_PAUSE</span>
+      <span id="away-badge" class="badge shadow" style="display:none">AWAY</span>
       <span id="override-badge" class="badge override-flag" style="display:none">OVERRIDE</span>
       <span id="secret-badge" class="badge override-flag" style="display:none" title="Set WEBHOOK_SECRET in .env before switching DRY_RUN=false">WEBHOOK_SECRET unset</span>
       <span id="breaker-badge" class="badge breaker-flag" style="display:none">Battery Circuit Breaker OPEN</span>
@@ -173,6 +174,7 @@
       <span class="legend-item"><span class="dot" style="background:var(--price);height:3px"></span>Buy (€/kWh)</span>
       <span class="legend-item"><span class="dot" style="background:var(--soc);height:2px"></span>Expected SoC (%)</span>
       <span class="legend-item"><span class="dot" style="background:#fbbf24;height:2px"></span>PV forecast (W)</span>
+      <span id="legend-pred" class="legend-item" style="display:none"><span class="dot" style="background:transparent;border:1px dashed var(--price);height:2px"></span>Predicted tail</span>
     </div>
     <div id="detail" class="detail">
       <span class="detail-sub">Hover or tap a 15-minute bar to inspect price and reason.</span>
@@ -446,6 +448,7 @@
 
         document.getElementById("shadow-badge").style.display = sched.dry_run ? "inline-block" : "none";
         document.getElementById("ev-badge").style.display = sched.ev_charging ? "inline-block" : "none";
+        document.getElementById("away-badge").style.display = sched.home_state === "away" ? "inline-block" : "none";
         document.getElementById("override-badge").style.display = sched.override_active ? "inline-block" : "none";
         document.getElementById("secret-badge").style.display = sched.webhook_secret_configured === false ? "inline-block" : "none";
         document.getElementById("breaker-badge").style.display = sched.circuit_breaker_open ? "inline-block" : "none";
@@ -459,7 +462,10 @@
         document.getElementById("st-cal").textContent =
           `${Math.round(cal.base_load_w || 0)}W · ${fmtNum(cal.pv_factor || 0, 2)} · ${Math.round(cal.measured_rte_pct || 0)}%`;
 
-        document.getElementById("st-profile").textContent = fmtLoadProfile(sched.load_profile_w || cal.load_profile_w);
+        const profModePrefix = cal.hourly_profile_active ? "24h · " : "";
+        const awaySuffix = cal.away_base_load_w != null ? ` · away ${Math.round(cal.away_base_load_w)}W` : "";
+        document.getElementById("st-profile").textContent =
+          `${profModePrefix}${fmtLoadProfile(cal.load_profile_coverable_w || sched.load_profile_w || cal.load_profile_w)}${awaySuffix}`;
         const pv = sched.pv || {};
         const pvTodayTxt = pv.today_actual_kwh != null
           ? `${fmtNum(pv.today_actual_kwh, 1)} / ${fmtNum(pv.today_pred_kwh, 1)} kWh`
@@ -475,12 +481,24 @@
           if (p > 0 && l < m) return `${l}/${m}W (-${Math.round(p * 100)}%)`;
           return `${m}W`;
         }
+        const socWinTxt = (batt.min_soc_pct != null && batt.max_soc_pct != null)
+          ? `${Math.round(batt.min_soc_pct)}–${Math.round(batt.max_soc_pct)}% · `
+          : "";
+        const usableKwh = cal.measured_usable_kwh != null ? cal.measured_usable_kwh : batt.usable_capacity_kwh;
+        const capWinTxt = usableKwh != null ? `${fmtNum(usableKwh, 2)} kWh · ` : "";
         document.getElementById("st-limits").textContent =
-          `Chg ${fmtTier(batt.max_charge_w, batt.charge_low_tier_w, batt.charge_high_tier_rte_penalty)} · Dis ${fmtTier(batt.max_discharge_w, batt.discharge_low_tier_w, batt.discharge_high_tier_rte_penalty)}`;
-        document.getElementById("st-balance").textContent =
-          sched.days_since_balance != null ? `${fmtNum(sched.days_since_balance, 1)}d ago` : "never";
+          `${socWinTxt}${capWinTxt}Chg ${fmtTier(batt.max_charge_w, batt.charge_low_tier_w, batt.charge_high_tier_rte_penalty)} · Dis ${fmtTier(batt.max_discharge_w, batt.discharge_low_tier_w, batt.discharge_high_tier_rte_penalty)}`;
+        const balParts = [sched.days_since_balance != null ? `${fmtNum(sched.days_since_balance, 1)}d ago` : "never"];
+        if (cal.measured_standby_loss_w != null) balParts.push(`standby ${fmtNum(cal.measured_standby_loss_w, 1)}W`);
+        if (cal.last_bms_drift_pct != null) {
+          const d = Number(cal.last_bms_drift_pct);
+          balParts.push(`drift ${d >= 0 ? "+" : ""}${fmtNum(d, 1)}%`);
+        }
+        document.getElementById("st-balance").textContent = balParts.join(" · ");
 
-        const predInfo = (sched.predicted_quarters || 0) > 0 ? `, +${sched.predicted_quarters} pred` : "";
+        const predQ = sched.predicted_quarters || 0;
+        document.getElementById("legend-pred").style.display = predQ > 0 ? "inline-flex" : "none";
+        const predInfo = predQ > 0 ? `, +${predQ} pred` : "";
         document.getElementById("updated-at").textContent = sched.generated_at
           ? `Plan ${fmtTime(sched.generated_at, tz)} (${sched.horizon_quarters || 0} slots${predInfo})`
           : "Waiting for first plan";

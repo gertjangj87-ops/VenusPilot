@@ -147,6 +147,7 @@
       <span id="mode-badge" class="badge HOLD">—</span>
       <span id="shadow-badge" class="badge shadow" style="display:none">SHADOW MODE</span>
       <span id="ev-badge" class="badge ev-flag" style="display:none">EV_PAUSE</span>
+      <span id="away-badge" class="badge shadow" style="display:none">AWAY</span>
       <span id="override-badge" class="badge override-flag" style="display:none">OVERRIDE</span>
       <span id="secret-badge" class="badge stale-flag" style="display:none" title="Set WEBHOOK_SECRET in .env before switching DRY_RUN=false">WEBHOOK_SECRET unset</span>
       <span id="breaker-badge" class="badge breaker-flag" style="display:none">Battery Circuit Breaker OPEN</span>
@@ -220,6 +221,7 @@
             <th class="num">Default</th>
             <th class="num">P25 / P50 / P75</th>
             <th class="num">LP Trimean</th>
+            <th class="num" title="Battery-coverable load capped at max_discharge_w (used by LP)">Coverable (LP)</th>
           </tr>
         </thead>
         <tbody id="cal-tbody"></tbody>
@@ -227,8 +229,13 @@
     </div>
     <div class="cal-meta">
       <span>Power limits: <strong id="cal-power">—</strong></span>
+      <span>Battery window: <strong id="cal-batt-win">—</strong></span>
+      <span>Away floor: <strong id="cal-away">—</strong></span>
       <span>PV factor: <strong id="cal-pv">—</strong></span>
+      <span>PV multi-plane: <strong id="cal-mp">—</strong></span>
       <span>Measured RTE: <strong id="cal-rte">—</strong></span>
+      <span>Standby loss: <strong id="cal-standby">—</strong></span>
+      <span>BMS drift: <strong id="cal-drift">—</strong></span>
       <span>Last 100% balance: <strong id="cal-bal">—</strong></span>
       <span>24h accuracy: <strong id="cal-acc-24h">—</strong></span>
       <span>7d accuracy: <strong id="cal-acc-7d">—</strong></span>
@@ -432,6 +439,7 @@
         const st = await resp.json();
         const cal = st.calibration || {};
         const prof = cal.load_profile_w || {};
+        const covProf = cal.load_profile_coverable_w || {};
         const quants = cal.load_profile_quantiles || {};
         const defs = cal.block_defaults_w || {};
         const hours = cal.block_hours || {};
@@ -466,10 +474,13 @@
           tdQ.textContent = qText;
           const tdTri = document.createElement("td");
           tdTri.className = "num";
-          tdTri.style.fontWeight = "600";
           tdTri.textContent = `${Math.round(Number(valW) || 0)} W`;
+          const tdCov = document.createElement("td");
+          tdCov.className = "num";
+          tdCov.style.fontWeight = "600";
+          tdCov.textContent = covProf[name] != null ? `${Math.round(Number(covProf[name]))} W` : "—";
 
-          tr.append(tdName, tdHr, tdSt, tdDef, tdQ, tdTri);
+          tr.append(tdName, tdHr, tdSt, tdDef, tdQ, tdTri, tdCov);
           tbody.appendChild(tr);
         }
 
@@ -484,13 +495,45 @@
         }
         document.getElementById("cal-power").textContent =
           `Chg ${fmtTier(batt.max_charge_w, batt.charge_low_tier_w, batt.charge_high_tier_rte_penalty)} · Dis ${fmtTier(batt.max_discharge_w, batt.discharge_low_tier_w, batt.discharge_high_tier_rte_penalty)}`;
+        const socMin = batt.min_soc_pct != null ? Math.round(Number(batt.min_soc_pct)) : null;
+        const socMax = batt.max_soc_pct != null ? Math.round(Number(batt.max_soc_pct)) : null;
+        const cfgKwh = batt.usable_capacity_kwh != null ? Number(batt.usable_capacity_kwh).toFixed(2) : null;
+        const measKwh = cal.measured_usable_kwh != null ? Number(cal.measured_usable_kwh).toFixed(2) : null;
+        const capTxt = measKwh != null ? `${measKwh} kWh learned (cfg ${cfgKwh ?? "—"})` : (cfgKwh != null ? `${cfgKwh} kWh` : "—");
+        document.getElementById("cal-batt-win").textContent =
+          (socMin != null && socMax != null) ? `${socMin}–${socMax}% · ${capTxt}` : capTxt;
+        document.getElementById("cal-away").textContent =
+          cal.away_base_load_w != null ? `${Math.round(Number(cal.away_base_load_w))} W` : "—";
         document.getElementById("cal-pv").textContent = cal.pv_factor != null ? Number(cal.pv_factor).toFixed(3) : "—";
+        const mp = cal.pv_multiplane || null;
+        let mpTxt = "—";
+        if (mp && typeof mp === "object") {
+          const rawSt = mp.status || (mp.enabled ? "shadow" : "disabled");
+          const stName = rawSt.charAt(0).toUpperCase() + rawSt.slice(1);
+          const parts = [stName];
+          if (mp.blend_weight != null && Number(mp.blend_weight) > 0 && Number(mp.blend_weight) < 1) {
+            parts.push(`${Math.round(Number(mp.blend_weight) * 100)}%`);
+          }
+          if (mp.samples != null) parts.push(`${mp.samples}q`);
+          if (mp.shadow_mae_w != null && mp.single_factor_mae_w != null) {
+            parts.push(`MAE ${Math.round(mp.shadow_mae_w)}W vs ${Math.round(mp.single_factor_mae_w)}W`);
+          }
+          mpTxt = parts.join(" · ");
+        }
+        document.getElementById("cal-mp").textContent = mpTxt;
         document.getElementById("cal-rte").textContent = cal.measured_rte_pct != null ? `${Number(cal.measured_rte_pct).toFixed(1)}%` : "—";
+        document.getElementById("cal-standby").textContent =
+          cal.measured_standby_loss_w != null ? `${Number(cal.measured_standby_loss_w).toFixed(1)} W` : "—";
+        document.getElementById("cal-drift").textContent =
+          cal.last_bms_drift_pct != null
+            ? `${Number(cal.last_bms_drift_pct) >= 0 ? "+" : ""}${Number(cal.last_bms_drift_pct).toFixed(1)}%`
+            : "—";
         document.getElementById("cal-bal").textContent = cal.days_since_balance != null ? `${Number(cal.days_since_balance).toFixed(1)}d ago` : "never";
         const acc = cal.accuracy || {};
         document.getElementById("cal-acc-24h").textContent = fmtAcc(acc.last_24h);
         document.getElementById("cal-acc-7d").textContent = fmtAcc(acc.last_7d);
-        document.getElementById("cal-acc-summary").textContent = `${calSet.size}/${Object.keys(prof).length} blocks calibrated`;
+        const modeTxt = cal.hourly_profile_active ? "24h hourly active" : "5-block mode";
+        document.getElementById("cal-acc-summary").textContent = `${calSet.size}/${Object.keys(prof).length} blocks calibrated · ${modeTxt}`;
       } catch (_err) {
         // Keep last rendered calibration table on transient network glitch
       }
@@ -508,6 +551,7 @@
         badge.className = `badge ${d.active_mode || "HOLD"}`;
         document.getElementById("shadow-badge").style.display = d.dry_run ? "inline-block" : "none";
         document.getElementById("ev-badge").style.display = d.ev_charging ? "inline-block" : "none";
+        document.getElementById("away-badge").style.display = d.home_state === "away" ? "inline-block" : "none";
         document.getElementById("override-badge").style.display = d.override_active ? "inline-block" : "none";
         document.getElementById("secret-badge").style.display = d.webhook_secret_configured === false ? "inline-block" : "none";
         document.getElementById("breaker-badge").style.display = d.circuit_breaker_open ? "inline-block" : "none";
