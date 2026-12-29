@@ -10,7 +10,7 @@ Dit document legt op hoofdlijnen uit *hoe* VenusPilot keuzes maakt, *waarom* de 
 
 Een thuisbatterij goed aansturen vraagt om twee heel verschillende ritmes:
 1. **Snelle nul-op-de-meter (~1 seconde):** Direct meebewegen met een waterkoker of een wolk voor de zonnepanelen.
-2. **Strategische planning (elk kwartier, tot 36 uur vooruit):** Bepalen *wanneer* netladen loont, *wanneer* lading bewaard moet worden voor een duurdere avondpiek, *wanneer* terugleveren aan het net loont en *wanneer* de batterij moet pauzeren voor de EV.
+2. **Strategische planning (elk kwartier, 36–72+ uur vooruit):** Bepalen *wanneer* netladen loont, *wanneer* lading bewaard moet worden voor een duurdere avondpiek, *wanneer* terugleveren aan het net loont en *wanneer* de batterij moet pauzeren voor de EV — op officiële Day-Ahead prijzen (`entsoe` / `energyzero_nl` met optionele automatische fallback) en optioneel verlengd met `b3nn0/EpexPredictor` (aanbevolen `72u` / `288` kwartieren; na `13:05 CET` direct overschreven door officiële prijzen).
 
 VenusPilot **scheidt** die twee lagen bewust zodat updates of herstarts van de planner de 1-seconde-regeling nooit onderbreken, en kapselt elke externe koppeling in achter een kleine, verwisselbare **adapter**:
 
@@ -49,7 +49,7 @@ flowchart LR
 
 ## 2. Hoe de strategische optimizer denkt
 
-Elk kwartier (en direct bij EV- of override-events) lost VenusPilot een deterministisch **Linear Program (LP)** op met SciPy HiGHS over alle beschikbare kwartieren (tot 36 uur vooruit, rekentijd enkele milliseconden).
+Elk kwartier (en direct bij EV- of override-events) lost VenusPilot een deterministisch **Linear Program (LP)** op met SciPy HiGHS over alle beschikbare kwartieren (tot 36 uur officieel, of 72 uur tot 7 dagen met `epex_predictor`; rekentijd ~10–50 ms).
 
 ### 2.1 Aparte inkoop- en terugleverprijzen (inclusief negatieve prijzen)
 

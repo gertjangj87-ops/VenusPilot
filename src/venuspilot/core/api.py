@@ -40,7 +40,7 @@ _API_DESCRIPTION = (
 _OPENAPI_TAGS = [
     {
         "name": "Monitoring",
-        "description": "Liveness health check, live battery/calibration status, and the 36-hour strategic schedule.",
+        "description": "Liveness health check, live battery/calibration status, and the strategic LP schedule.",
     },
     {
         "name": "Control",
@@ -612,7 +612,7 @@ def create_app(
     @app.get(
         "/api/schedule",
         tags=["Monitoring"],
-        summary="Current 36-hour LP schedule and dashboard status",
+        summary="Current strategic LP schedule and dashboard status",
         description=(
             "Single-request JSON payload backing the `/schedule` widget, containing all planned "
             "15-minute quarters (`slots`), EPEX prices, expected SoC curve, reasons, and status flags."
@@ -837,7 +837,7 @@ def create_app(
     @app.get(
         "/schedule",
         tags=["Dashboard"],
-        summary="Interactive 36-hour schedule HTML/SVG widget",
+        summary="Interactive strategic schedule HTML/SVG widget",
         description="Lightweight, zero-CDN HTML/SVG schedule dashboard page.",
         response_class=HTMLResponse,
     )

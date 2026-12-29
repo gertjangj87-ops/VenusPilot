@@ -1627,6 +1627,7 @@ class VenusPilotEngine:
                     prev_mode=self.active_mode,
                     ev_charging=self.ev_charging,
                     home_state=self.home_state,
+                    home_state_until_utc=self.home_state_until_utc,
                     balancing_soft=soft_bal,
                     balancing_hard=hard_bal,
                     tomorrow_available=self._tomorrow_available,

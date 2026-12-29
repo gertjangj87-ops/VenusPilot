@@ -4,7 +4,9 @@ Every market price feed lives in its own subfolder under `src/venuspilot/adapter
 
 ## Built-in Providers & Tariff Models
 
-- **`energyzero_nl`** *(Core)* — Dutch 15-minute EPEX SPOT day-ahead prices via EnergyZero Public v1 (with hourly legacy fallback).
+- **`energyzero_nl`** *(Core)* — Dutch 15-minute EPEX SPOT day-ahead prices via EnergyZero Public v1 (zero-config, with hourly legacy fallback).
+- **`entsoe`** *(Core)* — Official pan-European Day-Ahead (`A44`) prices from the ENTSO-E Transparency Platform (15-min & 60-min XML with `A03` forward-fill; requires `ENTSOE_API_KEY`). Supports optional `prices.fallback_type: energyzero_nl` for resilience during ENTSO-E timeouts.
+- **`epex_predictor`** *(Community)* — Optional multi-day ML forecast tail via a local `b3nn0/EpexPredictor` sidecar (`prices.forecast.enabled: true`, recommended `72h` / `288` quarters). Official prices always win and overwrite predicted quarters automatically after `13:05 CET`.
 - **Reusable tariff models ([tariffs.py](tariffs.py)):**
   - `nl_dynamic_2027`: `(1 + VAT) * spot + markup + energy_tax` buy, `spot + bonus` export.
   - `fixed`: constant buy and export rates.

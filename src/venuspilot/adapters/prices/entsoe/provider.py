@@ -287,7 +287,7 @@ async def fetch_entsoe_prices(
         if owns_client:
             await http.aclose()
 
-    counts = validate_daily_quarter_counts(slots, tz_name=tz_name)
+    counts = validate_daily_quarter_counts(slots, tz_name=tz_name, log=logger)
     tomorrow_key = local_tomorrow.strftime("%Y-%m-%d")
     tomorrow_available = counts.get(tomorrow_key, 0) >= 92
 
