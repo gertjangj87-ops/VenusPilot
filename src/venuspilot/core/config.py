@@ -259,10 +259,15 @@ def default_load_profile_blocks() -> list[LoadProfileBlockConfig]:
 
 
 class CalibrationConfig(BaseModel):
-    load_profile_window_days: int = Field(default=7, ge=1)
+    load_profile_window_days: int = Field(default=14, ge=1)
     load_profile_recency_half_life_days: float = Field(default=5.0, gt=0.0, le=30.0)
     load_profile_min_day_coverage: float = Field(default=0.60, gt=0.0, le=1.0)
     load_profile_min_days: int = Field(default=3, ge=1)
+    hourly_profile_min_days: int = Field(default=7, ge=3)
+    weekday_weekend_min_weekdays: int = Field(default=4, ge=2)
+    weekday_weekend_min_weekend_days: int = Field(default=2, ge=1)
+    away_quiet_start_hour: int = Field(default=4, ge=0, le=23)
+    away_quiet_end_hour: int = Field(default=7, ge=1, le=24)
     load_profile_blocks: list[LoadProfileBlockConfig] = Field(default_factory=default_load_profile_blocks)
 
     pv_factor_default: float = Field(default=0.85, gt=0.0)
@@ -272,8 +277,8 @@ class CalibrationConfig(BaseModel):
     pv_factor_min_pred_kwh: float = Field(default=1.0, ge=0.0)
     pv_factor_min_coverage: float = Field(default=0.80, gt=0.0, le=1.0)
 
-    # Opt-in 4-plane NNLS PV growth model (East 35°, South 35°, West 35°, Flat 0° from DNI+DHI)
-    pv_multiplane_enabled: bool = False
+    # 4-plane NNLS PV growth model (East 35°, South 35°, West 35°, Flat 0° from DNI+DHI; stays in fallback until gates pass)
+    pv_multiplane_enabled: bool = True
     pv_multiplane_min_samples: int = Field(default=96, ge=24)
     pv_multiplane_min_direct_samples: int = Field(default=32, ge=8)
     pv_multiplane_min_morning_samples: int = Field(default=12, ge=4)
@@ -290,6 +295,13 @@ class CalibrationConfig(BaseModel):
     rte_min_charged_kwh: float = Field(default=15.0, gt=0.0)
     rte_min_days: int = Field(default=7, ge=1)
     rte_max_days: int = Field(default=21, ge=7, le=90)
+
+    # Battery Calibration 2.0: usable capacity EWMA + quiet-HOLD standby drain separation
+    usable_capacity_alpha: float = Field(default=0.10, gt=0.0, le=1.0)
+    usable_capacity_min_soc_swing_pct: float = Field(default=45.0, ge=20.0, le=85.0)
+    usable_capacity_min_ratio: float = Field(default=0.70, gt=0.3, le=1.0)
+    standby_loss_alpha: float = Field(default=0.15, gt=0.0, le=1.0)
+    standby_loss_max_w: float = Field(default=40.0, gt=1.0, le=100.0)
 
     @model_validator(mode="after")
     def _validate_load_profile_blocks(self) -> CalibrationConfig:

@@ -43,7 +43,11 @@ from venuspilot.core.calibration import (
     calibrate_measured_rte,
     calibrate_pv_factor_for_day,
     calibrate_pv_multiplane,
+    calibrate_standby_loss_w,
+    calibrate_usable_capacity_kwh,
     compute_savings_eur,
+    count_idle_hours_in_range,
+    record_bms_drift,
 )
 from venuspilot.core.config import Settings
 from venuspilot.core.logging_utils import (
@@ -423,6 +427,8 @@ class VenusPilotEngine:
         self._plan_lock = asyncio.Lock()
         self._ev_release_task: asyncio.Task[None] | None = None
         self._forecast_retry_task: asyncio.Task[None] | None = None
+        self._bms_drift_anchor_soc: float | None = None
+        self._bms_drift_anchor_chg_kwh: float | None = None
         self._accumulator = QuarterAccumulator(slot_start=floor_quarter(datetime.now(timezone.utc)))
         self._p1_stale_since_mono: float | None = None
         self._last_p1_stale_tick_mono: float | None = None
@@ -1355,6 +1361,15 @@ class VenusPilotEngine:
                         self.active_mode in {BatteryMode.HOLD, BatteryMode.DISCHARGE}
                         and pv_surplus_w > 100.0
                     )
+                    # Track coulomb-expected SoC during balance charge to measure BMS drift at 100%
+                    if (soft_bal or hard_bal) and is_charging_ctx:
+                        if self._bms_drift_anchor_soc is None and telemetry.soc_filtered_pct < 96.0:
+                            self._bms_drift_anchor_soc = telemetry.soc_filtered_pct
+                            self._bms_drift_anchor_chg_kwh = telemetry.total_charge_kwh
+                    elif not (soft_bal or hard_bal):
+                        self._bms_drift_anchor_soc = None
+                        self._bms_drift_anchor_chg_kwh = None
+
                     fw_reset_done = bool(telemetry.charge_stopped_by_bms)
                     just_balanced = False
                     if (soft_bal or hard_bal) and self.battery.balance_monitor.observe(
@@ -1370,6 +1385,24 @@ class VenusPilotEngine:
                             value_text=now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
                             now_utc=now_utc,
                         )
+                        if (
+                            self._bms_drift_anchor_soc is not None
+                            and self._bms_drift_anchor_chg_kwh is not None
+                        ):
+                            d_chg = max(0.0, telemetry.total_charge_kwh - self._bms_drift_anchor_chg_kwh)
+                            eff_usable = cal.measured_usable_kwh or self.settings.battery.usable_capacity_kwh
+                            soc_span = self.settings.battery.soc_span_pct
+                            if eff_usable > 0.0 and soc_span > 0.0:
+                                exp_soc = self._bms_drift_anchor_soc + (d_chg * cal.measured_rte / eff_usable) * soc_span
+                                drift_pct = telemetry.soc_filtered_pct - exp_soc
+                                await asyncio.to_thread(
+                                    record_bms_drift,
+                                    self.storage,
+                                    drift_pct=drift_pct,
+                                    now_utc=now_utc,
+                                )
+                        self._bms_drift_anchor_soc = None
+                        self._bms_drift_anchor_chg_kwh = None
                         self._balanced_local_day = now_utc.astimezone(self.tz).strftime("%Y-%m-%d")
                         just_balanced = True
                         logger.info(
@@ -1381,6 +1414,15 @@ class VenusPilotEngine:
 
                     await asyncio.to_thread(self._persist_balance_progress_if_changed, now_utc=now_utc)
 
+                    standby_w = cal.measured_standby_loss_w or 0.0
+                    idle_h = 0.0
+                    if standby_w > 0.0 and cal.rte_anchor_ts is not None:
+                        idle_h = await asyncio.to_thread(
+                            count_idle_hours_in_range,
+                            self.storage,
+                            cal.rte_anchor_ts,
+                            now_utc,
+                        )
                     await asyncio.to_thread(
                         calibrate_measured_rte,
                         self.storage,
@@ -1395,6 +1437,8 @@ class VenusPilotEngine:
                             and telemetry.soc_raw_pct == telemetry.soc_filtered_pct
                         ),
                         force_post_balance=just_balanced,
+                        standby_loss_w=standby_w,
+                        idle_hours=idle_h,
                         now_utc=now_utc,
                     )
                 except (sqlite3.Error, ValueError) as exc:
@@ -1886,7 +1930,20 @@ class VenusPilotEngine:
             calibrate_load_profile_w(
                 self.storage,
                 self.settings.calibration,
+                max_discharge_w=self.settings.battery.max_discharge_w,
                 tz_name=self.settings.location.timezone,
+                now_utc=now_utc,
+            )
+            calibrate_usable_capacity_kwh(
+                self.storage,
+                self.settings.calibration,
+                self.settings.battery,
+                now_utc=now_utc,
+            )
+            calibrate_standby_loss_w(
+                self.storage,
+                self.settings.calibration,
+                self.settings.battery,
                 now_utc=now_utc,
             )
             _, pv_pred, pv_actual, pv_error = calibrate_pv_factor_for_day(
@@ -2421,7 +2478,10 @@ class VenusPilotEngine:
             "calibration": {
                 "base_load_w": cal.base_load_w,
                 "load_profile_w": cal.load_profile_w,
+                "load_profile_coverable_w": cal.load_profile_coverable_w,
                 "load_profile_quantiles": cal.load_profile_quantiles,
+                "hourly_profile_active": bool(cal.load_profile_hourly_w),
+                "away_base_load_w": cal.away_base_load_w,
                 "block_defaults_w": {b.name: float(b.default_w) for b in cal_cfg.load_profile_blocks},
                 "block_bounds_w": {b.name: [float(b.min_w), float(b.max_w)] for b in cal_cfg.load_profile_blocks},
                 "block_hours": {b.name: [b.start_hour, b.end_hour] for b in cal_cfg.load_profile_blocks},
@@ -2434,6 +2494,10 @@ class VenusPilotEngine:
                 "pv_multiplane": cal.pv_multiplane,
                 "measured_rte": cal.measured_rte,
                 "measured_rte_pct": round(cal.measured_rte * 100.0, 1),
+                "measured_usable_kwh": cal.measured_usable_kwh,
+                "measured_standby_loss_w": cal.measured_standby_loss_w,
+                "last_bms_drift_pct": cal.last_bms_drift_pct,
+                "last_bms_drift_at": cal.last_bms_drift_at.isoformat() if cal.last_bms_drift_at else None,
                 "last_full_balance_at": cal.last_full_balance_at.isoformat()
                 if cal.last_full_balance_at
                 else None,

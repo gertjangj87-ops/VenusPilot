@@ -126,6 +126,7 @@ def calibrate_load_profile_w(
     storage: Storage,
     cfg: CalibrationConfig,
     *,
+    max_discharge_w: float | None = None,
     tz_name: str = "Europe/Amsterdam",
     now_utc: datetime | None = None,
 ) -> dict[str, float]:
@@ -168,6 +169,16 @@ def calibrate_load_profile_w(
     has_modbus = storage.has_any_modbus_telemetry()
 
     grouped: dict[tuple[str, str], list[float]] = defaultdict(list)
+    grouped_cov: dict[tuple[str, str], list[float]] = defaultdict(list)
+    grouped_hour: dict[tuple[str, int], list[float]] = defaultdict(list)
+    grouped_hour_cov: dict[tuple[str, int], list[float]] = defaultdict(list)
+    away_quiet_samples: list[tuple[float, float]] = []  # (p_house, recency_weight)
+    cov_cap = (
+        float(max_discharge_w)
+        if (max_discharge_w is not None and math.isfinite(max_discharge_w) and max_discharge_w > 0.0)
+        else None
+    )
+    half_life = max(0.5, float(cfg.load_profile_recency_half_life_days))
     for row in rows:
         if row.get("ev_charging"):
             continue
@@ -225,10 +236,17 @@ def calibrate_load_profile_w(
 
         day_key = dt_local.strftime("%Y-%m-%d")
         blk = cfg.block_for_hour(dt_local.hour)
+        p_cov = min(p_house, cov_cap) if cov_cap is not None else p_house
         grouped[(day_key, blk.name)].append(p_house)
+        grouped_cov[(day_key, blk.name)].append(p_cov)
+        grouped_hour[(day_key, dt_local.hour)].append(p_house)
+        grouped_hour_cov[(day_key, dt_local.hour)].append(p_cov)
+        if cfg.away_quiet_start_hour <= dt_local.hour < cfg.away_quiet_end_hour and p_house >= 50.0:
+            age_d = max(1, (local_today - dt_local.date()).days)
+            away_quiet_samples.append((p_house, 0.5 ** ((age_d - 1) / half_life)))
 
     daily_means: dict[str, list[tuple[float, float]]] = defaultdict(list)  # blk_name -> [(mean_w, recency_weight)]
-    half_life = max(0.5, float(cfg.load_profile_recency_half_life_days))
+    daily_means_cov: dict[str, list[tuple[float, float]]] = defaultdict(list)
     for (day_key, blk_name), vals in grouped.items():
         expected_q = expected_per_day_block.get((day_key, blk_name), 0)
         if expected_q > 0 and (len(vals) / expected_q) >= cfg.load_profile_min_day_coverage:
@@ -239,6 +257,10 @@ def calibrate_load_profile_w(
             age_days = max(1, (local_today - d_obj).days)
             recency_weight = 0.5 ** ((age_days - 1) / half_life)
             daily_means[blk_name].append((day_mean, recency_weight))
+            cov_vals = grouped_cov.get((day_key, blk_name), vals)
+            cov_mean = float(np.mean(cov_vals))
+            if math.isfinite(cov_mean) and cov_mean >= 50.0:
+                daily_means_cov[blk_name].append((cov_mean, recency_weight))
 
     def _compute_weighted_trimean_and_quantiles(
         samples: list[tuple[float, float]],
@@ -287,6 +309,7 @@ def calibrate_load_profile_w(
         night_calibrated = False
 
     profile: dict[str, float] = {}
+    coverable_profile: dict[str, float] = {}
     quantiles_out: dict[str, dict[str, float]] = {}
     new_calibrated: set[str] = set(prev_calibrated)
     if night_calibrated:
@@ -294,8 +317,16 @@ def calibrate_load_profile_w(
     summary_parts: list[str] = []
     for blk in cfg.load_profile_blocks:
         means = daily_means.get(blk.name, [])
+        cov_means = daily_means_cov.get(blk.name, [])
         if len(means) >= cfg.load_profile_min_days:
             val, q_dict = _compute_weighted_trimean_and_quantiles(means, blk.min_w, blk.max_w)
+            cov_hi = min(blk.max_w, cov_cap) if cov_cap is not None else blk.max_w
+            cov_lo = min(blk.min_w, cov_hi)
+            cov_val, _ = (
+                _compute_weighted_trimean_and_quantiles(cov_means, cov_lo, cov_hi)
+                if len(cov_means) >= cfg.load_profile_min_days
+                else (min(val, cov_hi), {})
+            )
             new_calibrated.add(blk.name)
             src = f"p25/50/75={q_dict['p25']:.0f}/{q_dict['p50']:.0f}/{q_dict['p75']:.0f}({len(means)}d)"
         elif blk.name in prev_calibrated:
@@ -303,6 +334,7 @@ def calibrate_load_profile_w(
             prev_blk_raw = _finite_float(prev_profile.get(blk.name))
             prev_blk = prev_blk_raw if prev_blk_raw is not None else float(blk.default_w)
             val = round(_clamp(prev_blk, blk.min_w, blk.max_w), 1)
+            cov_val = round(min(val, cov_cap) if cov_cap is not None else val, 1)
             q_dict = prev_quantiles.get(blk.name, {"p25": val, "p50": val, "p75": val})
             logger.warning(
                 "Block %r had only %d/%d valid days; preserving previous calibrated value %.1f W",
@@ -314,17 +346,124 @@ def calibrate_load_profile_w(
             src = f"prev({len(means)}d)"
         elif blk.name == night_blk.name:
             val = night_val
+            cov_val = round(min(val, cov_cap) if cov_cap is not None else val, 1)
             q_dict = {"p25": val, "p50": val, "p75": val}
             src = f"default({len(means)}d)"
         else:
             # H5: Uncalibrated daytime/evening blocks retain their configured default_w
             # (e.g. evening_peak=600 W) instead of collapsing to night_val when PV data is absent.
             val = round(float(blk.default_w), 1)
+            cov_val = round(min(val, cov_cap) if cov_cap is not None else val, 1)
             q_dict = {"p25": val, "p50": val, "p75": val}
             src = f"default({len(means)}d)"
         profile[blk.name] = val
+        coverable_profile[blk.name] = round(min(val, cov_val), 1)
         quantiles_out[blk.name] = q_dict
         summary_parts.append(f"{blk.name}={val:.0f}W[{src}]")
+
+    # Load Profile 2.0: 24-hour smoothed growth model (>= hourly_profile_min_days, default 7d)
+    # with automatic weekday/weekend split once >= 4 weekdays and >= 2 weekend days exist.
+    hour_samples_all: dict[int, list[tuple[float, float]]] = defaultdict(list)
+    hour_samples_wd: dict[int, list[tuple[float, float]]] = defaultdict(list)
+    hour_samples_we: dict[int, list[tuple[float, float]]] = defaultdict(list)
+    hour_cov_all: dict[int, list[tuple[float, float]]] = defaultdict(list)
+    hour_cov_wd: dict[int, list[tuple[float, float]]] = defaultdict(list)
+    hour_cov_we: dict[int, list[tuple[float, float]]] = defaultdict(list)
+    valid_days_all: set[str] = set()
+    valid_days_wd: set[str] = set()
+    valid_days_we: set[str] = set()
+
+    for (day_key, hr), vals in grouped_hour.items():
+        if len(vals) < 2:  # require at least 2 quarters (30m) in that hour
+            continue
+        h_mean = float(np.mean(vals))
+        if not math.isfinite(h_mean) or h_mean < 50.0:
+            continue
+        d_obj = date.fromisoformat(day_key)
+        age_days = max(1, (local_today - d_obj).days)
+        w = 0.5 ** ((age_days - 1) / half_life)
+        cov_vals = grouped_hour_cov.get((day_key, hr), vals)
+        h_cov = float(np.mean(cov_vals))
+        if not math.isfinite(h_cov) or h_cov < 50.0:
+            h_cov = h_mean
+
+        hour_samples_all[hr].append((h_mean, w))
+        hour_cov_all[hr].append((h_cov, w))
+        valid_days_all.add(day_key)
+        if d_obj.weekday() >= 5:
+            hour_samples_we[hr].append((h_mean, w))
+            hour_cov_we[hr].append((h_cov, w))
+            valid_days_we.add(day_key)
+        else:
+            hour_samples_wd[hr].append((h_mean, w))
+            hour_cov_wd[hr].append((h_cov, w))
+            valid_days_wd.add(day_key)
+
+    def _build_smoothed_24h(
+        bucket_map: dict[int, list[tuple[float, float]]],
+        fallback_by_hour: list[float],
+        min_samples: int,
+        blend_w: float,
+        cap_w: float | None = None,
+    ) -> list[float]:
+        raw_24: list[float] = []
+        for h in range(24):
+            blk = cfg.block_for_hour(h)
+            hi = min(blk.max_w, cap_w) if cap_w is not None else blk.max_w
+            lo = min(blk.min_w, hi)
+            s_list = bucket_map.get(h, [])
+            if len(s_list) >= min_samples:
+                est, _ = _compute_weighted_trimean_and_quantiles(s_list, lo, hi)
+                raw_24.append(blend_w * est + (1.0 - blend_w) * fallback_by_hour[h])
+            else:
+                raw_24.append(fallback_by_hour[h])
+        # Circular [0.20, 0.60, 0.20] smoothing preserves hourly shape while damping single-hour jitter
+        smoothed: list[float] = []
+        for h in range(24):
+            blk = cfg.block_for_hour(h)
+            hi = min(blk.max_w, cap_w) if cap_w is not None else blk.max_w
+            lo = min(blk.min_w, hi)
+            val_h = 0.20 * raw_24[(h - 1) % 24] + 0.60 * raw_24[h] + 0.20 * raw_24[(h + 1) % 24]
+            smoothed.append(round(_clamp(val_h, lo, hi), 1))
+        return smoothed
+
+    hourly_profile_out: dict[str, list[float]] | None = None
+    hourly_coverable_out: dict[str, list[float]] | None = None
+    if len(valid_days_all) >= cfg.hourly_profile_min_days:
+        blk_prior = [profile[cfg.block_for_hour(h).name] for h in range(24)]
+        cov_prior = [coverable_profile[cfg.block_for_hour(h).name] for h in range(24)]
+        blend_w = _clamp((len(valid_days_all) - cfg.hourly_profile_min_days + 1) / 7.0, 0.25, 1.0)
+        all_24 = _build_smoothed_24h(hour_samples_all, blk_prior, min_samples=3, blend_w=blend_w)
+        all_cov_24 = [
+            round(min(all_24[h], c), 1)
+            for h, c in enumerate(_build_smoothed_24h(hour_cov_all, cov_prior, min_samples=3, blend_w=blend_w, cap_w=cov_cap))
+        ]
+        hourly_profile_out = {"all": all_24}
+        hourly_coverable_out = {"all": all_cov_24}
+        if (
+            len(valid_days_wd) >= cfg.weekday_weekend_min_weekdays
+            and len(valid_days_we) >= cfg.weekday_weekend_min_weekend_days
+        ):
+            wd_24 = _build_smoothed_24h(hour_samples_wd, all_24, min_samples=3, blend_w=blend_w)
+            we_24 = _build_smoothed_24h(hour_samples_we, all_24, min_samples=2, blend_w=blend_w)
+            hourly_profile_out["weekday"] = wd_24
+            hourly_profile_out["weekend"] = we_24
+            hourly_coverable_out["weekday"] = [
+                round(min(wd_24[h], c), 1)
+                for h, c in enumerate(_build_smoothed_24h(hour_cov_wd, all_cov_24, min_samples=3, blend_w=blend_w, cap_w=cov_cap))
+            ]
+            hourly_coverable_out["weekend"] = [
+                round(min(we_24[h], c), 1)
+                for h, c in enumerate(_build_smoothed_24h(hour_cov_we, all_cov_24, min_samples=2, blend_w=blend_w, cap_w=cov_cap))
+            ]
+
+    # Pure away floor: recency-weighted P25 of quiet night window (default 04:00-07:00)
+    away_base_w: float | None = None
+    if len(away_quiet_samples) >= 12:
+        q_vals = [s[0] for s in away_quiet_samples]
+        q_weights = [s[1] for s in away_quiet_samples]
+        away_raw = _weighted_quantile(q_vals, q_weights, 0.25)
+        away_base_w = round(_clamp(away_raw, night_blk.min_w, night_blk.max_w), 1)
 
     # Keep only calibrated names that still exist in current config blocks; persist atomically
     valid_names = {b.name for b in cfg.load_profile_blocks}
@@ -333,10 +472,19 @@ def calibrate_load_profile_w(
         quantiles=quantiles_out,
         calibrated_blocks=sorted(new_calibrated & valid_names),
         base_load_w=profile[night_blk.name] if night_calibrated else None,
+        coverable_profile=coverable_profile,
+        hourly_profile=hourly_profile_out,
+        hourly_coverable_profile=hourly_coverable_out,
+        away_base_load_w=away_base_w,
         now_utc=ts_now,
     )
 
-    logger.info("Calibrated load_profile_w (recency-weighted P25/P50/P75): %s", ", ".join(summary_parts))
+    logger.info(
+        "Calibrated load_profile_w (recency-weighted P25/P50/P75): %s (hourly=%s, away=%.0fW)",
+        ", ".join(summary_parts),
+        "active" if hourly_profile_out else f"wait({len(valid_days_all)}/{cfg.hourly_profile_min_days}d)",
+        away_base_w if away_base_w is not None else profile[night_blk.name],
+    )
     return profile
 
 
@@ -479,6 +627,8 @@ def calibrate_measured_rte(
     ac_power_w: int | None = None,
     soc_is_clean: bool = True,
     force_post_balance: bool = False,
+    standby_loss_w: float = 0.0,
+    idle_hours: float = 0.0,
     now_utc: datetime | None = None,
 ) -> tuple[float, bool]:
     """Update SoC-compensated `measured_rte` using a fixed anchor.
@@ -581,7 +731,12 @@ def calibrate_measured_rte(
         return old_rte, False
 
     delta_soc_kwh = batt_cfg.delta_soc_to_usable_kwh(soc_f - anchor_soc)
-    raw_rte = (delta_dis + delta_soc_kwh) / delta_chg
+    standby_kwh = (
+        max(0.0, float(standby_loss_w)) * max(0.0, float(idle_hours)) / 1000.0
+        if (math.isfinite(standby_loss_w) and math.isfinite(idle_hours))
+        else 0.0
+    )
+    raw_rte = (delta_dis + delta_soc_kwh + standby_kwh) / delta_chg
     if not math.isfinite(raw_rte) or raw_rte < 0.50 or raw_rte > 1.00:
         logger.warning(
             "Implausible window RTE=%.3f outside [0.50, 1.00] (dChg=%.2f, dDis=%.2f, dSoC_kwh=%.3f); "
@@ -923,3 +1078,269 @@ def calibrate_pv_multiplane(
         extra={"event": "calibration"},
     )
     return state
+
+
+# ---------------------------------------------------------------------------
+# Battery Calibration 2.0: usable_capacity_kwh, standby_loss_w & BMS drift
+# ---------------------------------------------------------------------------
+def calibrate_usable_capacity_kwh(
+    storage: Storage,
+    cal_cfg: CalibrationConfig,
+    batt_cfg: BatteryConfig,
+    *,
+    now_utc: datetime | None = None,
+) -> tuple[float | None, bool]:
+    """Self-calibrate AC-dischargeable `usable_capacity_kwh` from deep monotonic discharge swings.
+
+    Scans `telemetry_15m` strictly after `usable_capacity_last_ts` (or last 14 days) for contiguous
+    non-charging discharge runs (`batt_ac_avg_w <= 50 W`) with `soc_start - soc_end >= min_soc_swing_pct`
+    (default 45%). Prefers hardware `dis_kwh_counter` delta when available, falling back to integrated
+    `-batt_ac_avg_w * 0.25 / 1000`. Updates a damped EWMA (`alpha=0.10`) clamped to safe bounds so each
+    swing is processed at most once.
+    """
+    ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    last_ts = _parse_iso(storage.get_state_text("usable_capacity_last_ts"))
+    start_utc = last_ts + timedelta(minutes=15) if last_ts is not None else (ts_now - timedelta(days=14))
+    rows = storage.get_telemetry_range(start_utc, ts_now)
+
+    prev_usable = storage._load_optional_num("measured_usable_kwh")
+    base_usable = prev_usable if prev_usable is not None else float(batt_cfg.usable_capacity_kwh)
+    lo_clamp = round(max(0.5, cal_cfg.usable_capacity_min_ratio * batt_cfg.usable_capacity_kwh), 3)
+    hi_clamp = round(min(batt_cfg.nominal_capacity_kwh, 1.15 * batt_cfg.usable_capacity_kwh), 3)
+    if lo_clamp > hi_clamp:
+        lo_clamp = hi_clamp
+
+    min_swing = float(cal_cfg.usable_capacity_min_soc_swing_pct)
+    soc_span = batt_cfg.soc_span_pct
+    if soc_span <= 0.0:
+        return prev_usable, False
+
+    def _finalize_segment(seg: list[dict[str, Any]]) -> tuple[float | None, datetime | None]:
+        if len(seg) < 2:
+            return None, None
+        s0 = _finite_float(seg[0].get("soc_start_pct"))
+        s1 = _finite_float(seg[-1].get("soc_end_pct"))
+        end_dt = _parse_iso(seg[-1].get("slot_start"))
+        if s0 is None or s1 is None or end_dt is None:
+            return None, None
+        soc_drop = s0 - s1
+        if soc_drop < min_swing:
+            return None, None
+
+        c0 = _finite_float(seg[0].get("dis_kwh_counter"))
+        c1 = _finite_float(seg[-1].get("dis_kwh_counter"))
+        first_dis_w = _finite_float(seg[0].get("batt_ac_avg_w")) or 0.0
+        # Hardware counter is recorded at quarter end -> add first quarter's discharge if using counter delta
+        if c0 is not None and c1 is not None and (c1 - c0) > 0.0:
+            dis_kwh = (c1 - c0) + max(0.0, -first_dis_w) * 0.25 / 1000.0
+        else:
+            dis_kwh = sum(max(0.0, -(_finite_float(r.get("batt_ac_avg_w")) or 0.0)) * 0.25 / 1000.0 for r in seg)
+        if dis_kwh <= 0.1:
+            return None, None
+        implied = dis_kwh / (soc_drop / soc_span)
+        if not math.isfinite(implied) or implied < 0.65 * batt_cfg.nominal_capacity_kwh or implied > 1.05 * batt_cfg.nominal_capacity_kwh:
+            return None, None
+        return implied, end_dt
+
+    updated_val = base_usable
+    any_updated = False
+    latest_processed_dt: datetime | None = last_ts
+    cur_seg: list[dict[str, Any]] = []
+    prev_dt: datetime | None = None
+
+    for row in rows:
+        dt = _parse_iso(row.get("slot_start"))
+        batt_w = _finite_float(row.get("batt_ac_avg_w"))
+        s0 = _finite_float(row.get("soc_start_pct"))
+        s1 = _finite_float(row.get("soc_end_pct"))
+        valid_dis_row = (
+            dt is not None
+            and batt_w is not None
+            and s0 is not None
+            and s1 is not None
+            and batt_w <= 50.0
+        )
+        contiguous = (
+            prev_dt is not None
+            and dt is not None
+            and abs((dt - prev_dt).total_seconds() - 900.0) <= 60.0
+        )
+        if valid_dis_row and (not cur_seg or contiguous):
+            cur_seg.append(row)
+            prev_dt = dt
+        else:
+            implied, end_dt = _finalize_segment(cur_seg)
+            if implied is not None and end_dt is not None:
+                clamped_imp = _clamp(implied, lo_clamp, hi_clamp)
+                updated_val = _clamp(
+                    cal_cfg.usable_capacity_alpha * clamped_imp + (1.0 - cal_cfg.usable_capacity_alpha) * updated_val,
+                    lo_clamp,
+                    hi_clamp,
+                )
+                any_updated = True
+                latest_processed_dt = end_dt
+            cur_seg = [row] if valid_dis_row else []
+            prev_dt = dt if valid_dis_row else None
+
+    implied, end_dt = _finalize_segment(cur_seg)
+    if implied is not None and end_dt is not None:
+        clamped_imp = _clamp(implied, lo_clamp, hi_clamp)
+        updated_val = _clamp(
+            cal_cfg.usable_capacity_alpha * clamped_imp + (1.0 - cal_cfg.usable_capacity_alpha) * updated_val,
+            lo_clamp,
+            hi_clamp,
+        )
+        any_updated = True
+        latest_processed_dt = end_dt
+
+    if any_updated and latest_processed_dt is not None:
+        rounded = round(updated_val, 3)
+        storage.set_states_atomic(
+            [
+                ("measured_usable_kwh", rounded, None),
+                ("usable_capacity_last_ts", None, latest_processed_dt.strftime("%Y-%m-%dT%H:%M:%SZ")),
+            ],
+            now_utc=ts_now,
+        )
+        logger.info(
+            "Calibrated measured_usable_kwh=%.3f kWh (config=%.2f kWh, bounds=[%.2f, %.2f])",
+            rounded,
+            batt_cfg.usable_capacity_kwh,
+            lo_clamp,
+            hi_clamp,
+            extra={"event": "calibration"},
+        )
+        return rounded, True
+    return prev_usable, False
+
+
+def calibrate_standby_loss_w(
+    storage: Storage,
+    cal_cfg: CalibrationConfig,
+    batt_cfg: BatteryConfig,
+    *,
+    now_utc: datetime | None = None,
+) -> tuple[float | None, bool]:
+    """Estimate battery-side standby drain (W) from quiet HOLD runs (>= 4 consecutive quarters, |AC| <= 10 W)."""
+    ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    last_ts = _parse_iso(storage.get_state_text("standby_loss_last_ts"))
+    start_utc = last_ts + timedelta(minutes=15) if last_ts is not None else (ts_now - timedelta(days=7))
+    rows = storage.get_telemetry_range(start_utc, ts_now)
+
+    prev_loss = storage._load_optional_num("measured_standby_loss_w")
+    cur_loss = prev_loss
+    any_updated = False
+    latest_dt: datetime | None = last_ts
+
+    def _eval_hold_run(seg: list[dict[str, Any]]) -> tuple[float | None, datetime | None]:
+        if len(seg) < 4:
+            return None, None
+        s0 = _finite_float(seg[0].get("soc_start_pct"))
+        s1 = _finite_float(seg[-1].get("soc_end_pct"))
+        end_dt = _parse_iso(seg[-1].get("slot_start"))
+        if s0 is None or s1 is None or end_dt is None:
+            return None, None
+        soc_drop = s0 - s1
+        if soc_drop < 0.0:
+            return None, None
+        hours = len(seg) * 0.25
+        loss_kwh = batt_cfg.delta_soc_to_usable_kwh(soc_drop)
+        loss_w = (loss_kwh / hours) * 1000.0
+        if not math.isfinite(loss_w) or loss_w > cal_cfg.standby_loss_max_w:
+            return None, None
+        return loss_w, end_dt
+
+    cur_seg: list[dict[str, Any]] = []
+    prev_dt: datetime | None = None
+    for row in rows:
+        dt = _parse_iso(row.get("slot_start"))
+        batt_w = _finite_float(row.get("batt_ac_avg_w"))
+        s0 = _finite_float(row.get("soc_start_pct"))
+        s1 = _finite_float(row.get("soc_end_pct"))
+        is_quiet = (
+            dt is not None
+            and batt_w is not None
+            and s0 is not None
+            and s1 is not None
+            and abs(batt_w) <= 10.0
+            and s0 > batt_cfg.min_soc_pct + 5.0
+            and s1 < batt_cfg.max_soc_pct - 2.0
+        )
+        contiguous = (
+            prev_dt is not None
+            and dt is not None
+            and abs((dt - prev_dt).total_seconds() - 900.0) <= 60.0
+        )
+        if is_quiet and (not cur_seg or contiguous):
+            cur_seg.append(row)
+            prev_dt = dt
+        else:
+            est_w, end_dt = _eval_hold_run(cur_seg)
+            if est_w is not None and end_dt is not None:
+                cur_loss = (
+                    est_w
+                    if cur_loss is None
+                    else (cal_cfg.standby_loss_alpha * est_w + (1.0 - cal_cfg.standby_loss_alpha) * cur_loss)
+                )
+                any_updated = True
+                latest_dt = end_dt
+            cur_seg = [row] if is_quiet else []
+            prev_dt = dt if is_quiet else None
+
+    est_w, end_dt = _eval_hold_run(cur_seg)
+    if est_w is not None and end_dt is not None:
+        cur_loss = (
+            est_w
+            if cur_loss is None
+            else (cal_cfg.standby_loss_alpha * est_w + (1.0 - cal_cfg.standby_loss_alpha) * cur_loss)
+        )
+        any_updated = True
+        latest_dt = end_dt
+
+    if any_updated and cur_loss is not None and latest_dt is not None:
+        rounded = round(_clamp(cur_loss, 0.0, cal_cfg.standby_loss_max_w), 2)
+        storage.set_states_atomic(
+            [
+                ("measured_standby_loss_w", rounded, None),
+                ("standby_loss_last_ts", None, latest_dt.strftime("%Y-%m-%dT%H:%M:%SZ")),
+            ],
+            now_utc=ts_now,
+        )
+        logger.info("Calibrated measured_standby_loss_w=%.2f W", rounded, extra={"event": "calibration"})
+        return rounded, True
+    return prev_loss, False
+
+
+def count_idle_hours_in_range(
+    storage: Storage,
+    start_utc: datetime,
+    end_utc: datetime,
+) -> float:
+    """Count total hours in `[start_utc, end_utc)` where battery AC power was idle (`|batt_ac_avg_w| <= 50 W`)."""
+    rows = storage.get_telemetry_range(start_utc, end_utc)
+    idle_q = 0
+    for row in rows:
+        bw = _finite_float(row.get("batt_ac_avg_w"))
+        if bw is not None and abs(bw) <= 50.0:
+            idle_q += 1
+    return idle_q * 0.25
+
+
+def record_bms_drift(
+    storage: Storage,
+    *,
+    drift_pct: float,
+    now_utc: datetime | None = None,
+) -> float:
+    """Persist observed BMS SoC drift (%) upon completing a 100% LFP cell balance."""
+    ts_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    safe_drift = round(_clamp(float(drift_pct), -30.0, 30.0), 2)
+    storage.set_states_atomic(
+        [
+            ("last_bms_drift_pct", safe_drift, None),
+            ("last_bms_drift_at", None, ts_now.strftime("%Y-%m-%dT%H:%M:%SZ")),
+        ],
+        now_utc=ts_now,
+    )
+    logger.info("Recorded BMS SoC drift at 100%% balance: %+.2f%%", safe_drift, extra={"event": "calibration"})
+    return safe_drift

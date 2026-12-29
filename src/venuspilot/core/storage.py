@@ -460,6 +460,10 @@ class Storage:
         quantiles: dict[str, dict[str, float]] | None = None,
         calibrated_blocks: list[str] | None = None,
         base_load_w: float | None = None,
+        coverable_profile: dict[str, float] | None = None,
+        hourly_profile: dict[str, list[float]] | None = None,
+        hourly_coverable_profile: dict[str, list[float]] | None = None,
+        away_base_load_w: float | None = None,
         now_utc: datetime | None = None,
     ) -> None:
         items: list[tuple[str, float | None, str | None]] = [
@@ -471,6 +475,14 @@ class Storage:
             items.append(("load_profile_calibrated_blocks", None, json.dumps(sorted(set(calibrated_blocks)))))
         if base_load_w is not None:
             items.append(("base_load_w", float(base_load_w), None))
+        if coverable_profile is not None:
+            items.append(("load_profile_coverable_w", None, json.dumps(coverable_profile)))
+        if hourly_profile is not None:
+            items.append(("load_profile_hourly_w", None, json.dumps(hourly_profile)))
+        if hourly_coverable_profile is not None:
+            items.append(("load_profile_hourly_coverable_w", None, json.dumps(hourly_coverable_profile)))
+        if away_base_load_w is not None:
+            items.append(("away_base_load_w", float(away_base_load_w), None))
         self.set_states_atomic(items, now_utc=now_utc)
 
     def load_calibrated_block_names(self) -> set[str]:
@@ -560,6 +572,49 @@ class Storage:
     ) -> None:
         self.set_state("pv_multiplane_state_json", value_text=json.dumps(state), now_utc=now_utc)
 
+    def _load_optional_float_dict(self, key: str) -> dict[str, float] | None:
+        raw = self.get_state_text(key)
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                return None
+            out: dict[str, float] = {}
+            for k, v in parsed.items():
+                if v is not None:
+                    fv = float(v)
+                    if math.isfinite(fv) and fv >= 0.0:
+                        out[str(k)] = round(fv, 1)
+            return out or None
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return None
+
+    def _load_optional_hourly_dict(self, key: str) -> dict[str, list[float]] | None:
+        raw = self.get_state_text(key)
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                return None
+            out: dict[str, list[float]] = {}
+            for k, arr in parsed.items():
+                if isinstance(arr, list) and len(arr) == 24:
+                    vals = [float(x) for x in arr]
+                    if all(math.isfinite(v) and v >= 0.0 for v in vals):
+                        out[str(k)] = [round(v, 1) for v in vals]
+            return out or None
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return None
+
+    def _load_optional_num(self, key: str) -> float | None:
+        row = self.get_state_row(key)
+        if row is None or row["value_num"] is None:
+            return None
+        v = float(row["value_num"])
+        return v if math.isfinite(v) else None
+
     def load_calibration(self, cfg: CalibrationConfig) -> CalibrationSnapshot:
         profile = self.load_load_profile(cfg)
         quantiles = self.load_load_profile_quantiles(cfg, profile)
@@ -615,7 +670,15 @@ class Storage:
             measured_rte=measured_rte,
             load_profile_w=profile,
             load_profile_quantiles=quantiles,
+            load_profile_coverable_w=self._load_optional_float_dict("load_profile_coverable_w"),
+            load_profile_hourly_w=self._load_optional_hourly_dict("load_profile_hourly_w"),
+            load_profile_hourly_coverable_w=self._load_optional_hourly_dict("load_profile_hourly_coverable_w"),
+            away_base_load_w=self._load_optional_num("away_base_load_w"),
             pv_multiplane=self.load_pv_multiplane_state(),
+            measured_usable_kwh=self._load_optional_num("measured_usable_kwh"),
+            measured_standby_loss_w=self._load_optional_num("measured_standby_loss_w"),
+            last_bms_drift_pct=self._load_optional_num("last_bms_drift_pct"),
+            last_bms_drift_at=_parse_iso(self.get_state_text("last_bms_drift_at")),
             last_full_balance_at=_parse_iso(self.get_state_text("last_full_balance_at")),
             rte_anchor_ts=_parse_iso(self.get_state_text("rte_anchor_ts")),
             rte_anchor_soc=float(anchor_soc_row["value_num"])
