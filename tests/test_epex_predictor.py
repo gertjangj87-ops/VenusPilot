@@ -421,3 +421,48 @@ def test_temporary_away_home_state_until_utc_scopes_only_until_expiry() -> None:
     # Next day's evening_peak (slots 96..111) is NOT flattened to night load!
     assert all(s.base_load_w == pytest.approx(950.0) for s in plan.slots[96:112])
 
+
+@pytest.mark.asyncio
+async def test_scheduler_auto_retries_missing_forecast_tail_after_boot(tmp_path) -> None:
+    """When prices.forecast.enabled=True and boot missed the sidecar, scheduler retries in background."""
+    from venuspilot.core.scheduler import VenusPilotEngine
+
+    start = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    official_only = _make_slots(start, [0.12] * 24, is_predicted=False)
+    with_tail = official_only + _make_slots(start + timedelta(hours=6), [0.10] * 24, is_predicted=True)
+
+    class _FlakyTailProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def fetch_prices(self, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                return official_only, False  # Sidecar still booting
+            return with_tail, False
+
+    class _NoopSolar:
+        async def fetch_forecast(self, **kwargs):
+            return {}
+
+    settings = Settings(
+        battery={"type": "simulator"},
+        prices={"type": "energyzero_nl", "forecast": {"enabled": True}},
+        storage={"db_path": str(tmp_path / "vp.db")},
+    )
+    prov = _FlakyTailProvider()
+    engine = VenusPilotEngine(settings, prices=prov, solar=_NoopSolar())
+    try:
+        # First fetch returns official-only (no predicted slots)
+        await engine._refresh_external_forecasts(force=True)
+        assert prov.calls == 1
+        assert not any(s.is_predicted for s in engine._price_slots)
+
+        # Boot retry helper picks up the predicted tail automatically without waiting 60 min
+        await engine._retry_startup_forecast_tail(delay_s=0.01, max_attempts=3)
+        assert prov.calls == 2
+        assert any(s.is_predicted for s in engine._price_slots)
+    finally:
+        await engine.stop()
+
+
