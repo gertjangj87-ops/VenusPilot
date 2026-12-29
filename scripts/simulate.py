@@ -436,6 +436,11 @@ class RunConfig:
     standby_w_override: float | None = None
     true_pv_factor: float = 0.90
     forecast_noise_std: float = 0.12
+    # Optional EpexPredictor forecast-tail simulation (appends noisy ML prices after official EPEX)
+    use_price_forecast_tail: bool = False
+    forecast_tail_days: int = 3
+    forecast_uncertainty_eur_kwh: float = 0.015
+    forecast_spot_noise_std: float = 0.021  # ~1.68 ct/kWh 1d MAE (Gaussian std = MAE * sqrt(pi/2))
     # Warm-start vs cold-start calibration
     warm_start_calibration: bool = True
     # Single-period overrides (used for Suite C 30-day stress tests)
@@ -479,7 +484,7 @@ def generate_world(cfg: RunConfig, climate: SeasonClimate, days: int) -> Synthet
     pv_setup = PV_SETUPS[cfg.pv_key]
     tariff = _make_tariff(cfg)
 
-    total_days = days + 2
+    total_days = days + (max(2, cfg.forecast_tail_days + 1) if cfg.use_price_forecast_tail else 2)
     y, m, d = climate.start_date_local
     local_start = datetime(y, m, d, 0, 0, tzinfo=TZ)
 
@@ -1048,16 +1053,40 @@ def simulate_period(
             calibrate_pv_factor_for_day(storage, cal_cfg, yesterday_str, tz_name="Europe/Amsterdam", now_utc=ts_utc)
             cal = storage.load_calibration(cal_cfg)
 
-        # Realistic 13:15 CET day-ahead publication horizon
+        # Realistic 13:15 CET day-ahead publication horizon (+ optional EpexPredictor forecast tail)
         tomorrow_avail = (ts_local.hour > 13) or (ts_local.hour == 13 and ts_local.minute >= 15)
         if tomorrow_avail:
             end_horizon_idx = world.day_start_indices[min(len(world.day_start_indices) - 1, day_idx + 2)]
         else:
             end_horizon_idx = next_day_start_idx
-        avail_slots = world.slots[i:end_horizon_idx]
+        avail_slots = list(world.slots[i:end_horizon_idx])
+        if cfg.use_price_forecast_tail:
+            tail_end_day = min(len(world.day_start_indices) - 1, day_idx + 1 + cfg.forecast_tail_days)
+            tail_end_idx = world.day_start_indices[tail_end_day]
+            pred_rng = random.Random(climate.seed * 10007 + day_idx * 31)
+            for k in range(end_horizon_idx, tail_end_idx):
+                base_s = world.slots[k]
+                lead_days = max(1, (k - i) // 96)
+                noise_std = cfg.forecast_spot_noise_std * (1.0 + 0.10 * (lead_days - 1))
+                pred_spot = base_s.spot_eur_kwh + pred_rng.gauss(0.0, noise_std)
+                avail_slots.append(
+                    PriceSlot(
+                        start_utc=base_s.start_utc,
+                        end_utc=base_s.end_utc,
+                        spot_eur_kwh=pred_spot,
+                        buy_eur_kwh=tariff_cfg.buy_price(pred_spot),
+                        sell_eur_kwh=tariff_cfg.sell_price(pred_spot, slot_start_utc=base_s.start_utc),
+                        is_predicted=True,
+                    )
+                )
         day_ref_slots = world.slots[today_start_idx:end_horizon_idx]
 
         soft_bal, hard_bal = balance_mon.status(cal.last_full_balance_at, now_utc=ts_utc)
+        eff_planner_cfg = (
+            planner_cfg.model_copy(update={"horizon_quarters": max(144, (cfg.forecast_tail_days + 1) * 96)})
+            if cfg.use_price_forecast_tail
+            else planner_cfg
+        )
 
         plan = build_plan(
             price_slots=avail_slots,
@@ -1065,7 +1094,7 @@ def simulate_period(
             current_soc_pct=plant_vp.soc_pct,
             calibration=cal,
             battery_cfg=batt_cfg,
-            planner_cfg=planner_cfg,
+            planner_cfg=eff_planner_cfg,
             calibration_cfg=cal_cfg,
             tariff_cfg=tariff_cfg,
             day_reference_slots=day_ref_slots,
@@ -1074,6 +1103,9 @@ def simulate_period(
             balancing_soft=soft_bal,
             balancing_hard=hard_bal,
             tomorrow_available=tomorrow_avail,
+            forecast_uncertainty_eur_kwh=(
+                cfg.forecast_uncertainty_eur_kwh if cfg.use_price_forecast_tail else 0.0
+            ),
             tz_name="Europe/Amsterdam",
             now_utc=ts_utc,
         )
@@ -1551,6 +1583,14 @@ def build_suite_b_sensitivities() -> list[RunConfig]:
             title="EPEX High Volatility (1.5× spreads, 2028+)",
             description="Steeper duck curve with deeper midday negative dips and sharper evening peaks.",
             epex_vol_mult=1.5,
+        ),
+        RunConfig(
+            key="sens_epex_predictor",
+            title="EpexPredictor Forecast Tail (3d, ~1.7 ct MAE)",
+            description="Appends 3-day ML price forecast tail (NL MAE ~1.7–2.0 ct/kWh, 1.5 ct LP uncertainty margin) after official EPEX.",
+            use_price_forecast_tail=True,
+            forecast_tail_days=3,
+            forecast_uncertainty_eur_kwh=0.015,
         ),
         RunConfig(
             key="sens_fixed_2027",

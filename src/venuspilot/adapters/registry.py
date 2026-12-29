@@ -44,6 +44,7 @@ _BUILTIN_MODULES: tuple[str, ...] = (
     "venuspilot.adapters.batteries.marstek_venus_e3",
     "venuspilot.adapters.batteries.simulator",
     "venuspilot.adapters.prices.energyzero_nl",
+    "venuspilot.adapters.prices.epex_predictor",
     "venuspilot.adapters.solar.open_meteo",
     "venuspilot.adapters.solar.none",
     "venuspilot.adapters.meters.p1_bridge_http",
@@ -142,7 +143,18 @@ def create_battery_driver(settings: Settings, **kwargs: Any) -> Any:
 
 def create_price_provider(settings: Settings, **kwargs: Any) -> Any:
     meta = _resolve("price", settings.prices.type)
-    return meta.factory(settings, **kwargs)
+    primary = meta.factory(settings, **kwargs)
+    if settings.prices.forecast.enabled and settings.prices.type.strip().lower() != "epex_predictor":
+        from venuspilot.adapters.prices.epex_predictor.provider import ForecastTailPriceProvider
+
+        return ForecastTailPriceProvider(
+            primary,
+            settings.prices.forecast,
+            settings.tariff,
+            latitude=settings.location.latitude,
+            longitude=settings.location.longitude,
+        )
+    return primary
 
 
 def create_solar_provider(settings: Settings, **kwargs: Any) -> Any:

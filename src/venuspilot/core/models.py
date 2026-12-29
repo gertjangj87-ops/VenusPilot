@@ -34,6 +34,7 @@ class PriceSlot:
     spot_eur_kwh: float
     buy_eur_kwh: float
     sell_eur_kwh: float
+    is_predicted: bool = False
 
 
 @dataclass(frozen=True)
@@ -69,6 +70,7 @@ class PlannedSlot:
     target_discharge_w: int = 0
     block_pv_charge: bool = False
     marginal_energy_value_eur_kwh: float | None = None
+    is_predicted: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -94,6 +96,7 @@ class PlannedSlot:
                 if self.marginal_energy_value_eur_kwh is not None
                 else None
             ),
+            "is_predicted": bool(self.is_predicted),
             "reason": self.reason,
         }
 
@@ -112,6 +115,7 @@ class PlanResult:
     slots: list[PlannedSlot] = field(default_factory=list)
     marginal_energy_value_eur_kwh: float | None = None
     expected_solar_spill_today_kwh: float = 0.0
+    predicted_quarters: int = 0
 
     @property
     def current_slot(self) -> PlannedSlot | None:
@@ -122,6 +126,7 @@ class PlanResult:
             "generated_at": self.generated_at.isoformat(),
             "current_soc_pct": round(self.current_soc_pct, 1),
             "horizon_quarters": self.horizon_quarters,
+            "predicted_quarters": self.predicted_quarters,
             "tomorrow_available": self.tomorrow_available,
             "terminal_value_eur_kwh": round(self.terminal_value_eur_kwh, 5),
             "marginal_energy_value_eur_kwh": (

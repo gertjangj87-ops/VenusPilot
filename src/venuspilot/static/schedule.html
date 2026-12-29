@@ -224,7 +224,7 @@
       const left = document.createElement("div");
       const leftMain = document.createElement("span");
       leftMain.className = "detail-main";
-      leftMain.textContent = `${range} · ${slot.mode}`;
+      leftMain.textContent = `${range} · ${slot.mode}${slot.is_predicted ? " · Predicted" : ""}`;
       const leftSub = document.createElement("div");
       leftSub.className = "detail-sub";
       leftSub.textContent = slot.reason || "";
@@ -328,10 +328,10 @@
         const rect = add("rect", {
           x: x + 0.4,
           y: top,
-          width: Math.max(1.5, barW - 0.8),
+          width: Math.max(1.2, barW - 0.5),
           height: h,
           fill: COLORS[slot.mode] || "#475569",
-          opacity: i === 0 ? "1" : "0.78",
+          opacity: i === 0 ? "1" : (slot.is_predicted ? "0.45" : "0.78"),
           rx: 1,
           stroke: (slot.mode === "HOLD" && slot.block_pv_charge) ? "#fbbf24" : "none",
           "stroke-width": (slot.mode === "HOLD" && slot.block_pv_charge) ? 1.2 : 0,
@@ -347,9 +347,16 @@
         if (pvVal > 10) hasAnyPv = true;
         pvPts.push(`${cx.toFixed(1)},${yPv(pvVal).toFixed(1)}`);
 
-        // X-axis tick every 4 hours
+        // X-axis ticks: every 4h for <=48h horizons, weekday at 00:00 (or 12:00) for multi-day horizons
         const hm = fmtTime(slot.start_utc, tz);
-        if (hm.endsWith(":00") && parseInt(hm.slice(0, 2), 10) % 4 === 0) {
+        const hr = parseInt(hm.slice(0, 2), 10);
+        if (n > 192) {
+          if (hm === "00:00") {
+            const dayLbl = new Intl.DateTimeFormat("en-GB", { timeZone: tz || "Europe/Amsterdam", weekday: "short" }).format(new Date(slot.start_utc));
+            const lbl = add("text", { x: cx, y: H - 6, fill: "#8b9bb0", "font-size": 10, "text-anchor": "middle" });
+            lbl.textContent = dayLbl;
+          }
+        } else if (hm.endsWith(":00") && hr % 4 === 0) {
           const lbl = add("text", {
             x: cx,
             y: H - 6,
@@ -360,6 +367,21 @@
           lbl.textContent = hm;
         }
       });
+
+      // Vertical boundary marker where predicted ML tail begins
+      const firstPredIdx = slots.findIndex(s => s.is_predicted);
+      if (firstPredIdx > 0) {
+        const bx = padL + firstPredIdx * barW;
+        add("line", {
+          x1: bx, y1: padT, x2: bx, y2: padT + plotH,
+          stroke: "#94a3b8", "stroke-width": 1, "stroke-dasharray": "3,3", "pointer-events": "none"
+        });
+        const bLbl = add("text", {
+          x: Math.min(W - padR - 4, bx + 4), y: padT + 10,
+          fill: "#94a3b8", "font-size": 9, "text-anchor": "start"
+        });
+        bLbl.textContent = "Predicted →";
+      }
 
       // Solar PV forecast curve (shaded gold area + dashed line)
       if (hasAnyPv && pvPts.length >= 2) {
@@ -458,8 +480,9 @@
         document.getElementById("st-balance").textContent =
           sched.days_since_balance != null ? `${fmtNum(sched.days_since_balance, 1)}d ago` : "never";
 
+        const predInfo = (sched.predicted_quarters || 0) > 0 ? `, +${sched.predicted_quarters} pred` : "";
         document.getElementById("updated-at").textContent = sched.generated_at
-          ? `Plan ${fmtTime(sched.generated_at, tz)} (${sched.horizon_quarters || 0} slots)`
+          ? `Plan ${fmtTime(sched.generated_at, tz)} (${sched.horizon_quarters || 0} slots${predInfo})`
           : "Waiting for first plan";
 
         renderChart(sched.slots || [], tz);
