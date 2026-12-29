@@ -238,7 +238,7 @@ async def fetch_entsoe_prices(
     latitude: float = 52.10,
     longitude: float = 5.10,
     include_past_today: bool = False,
-    timeout_s: float = 20.0,
+    timeout_s: float = 45.0,
     client: httpx.AsyncClient | None = None,
 ) -> tuple[list[PriceSlot], bool]:
     """Fetch official Day-Ahead prices for today + tomorrow from ENTSO-E Transparency Platform."""
@@ -309,7 +309,7 @@ class EntsoePriceProvider:
         tz_name: str = "Europe/Amsterdam",
         latitude: float = 52.10,
         longitude: float = 5.10,
-        timeout_s: float = 20.0,
+        timeout_s: float = 45.0,
     ) -> None:
         self.api_key = api_key
         self.tariff = tariff
@@ -354,5 +354,5 @@ def _build_entsoe_provider(settings: Settings) -> EntsoePriceProvider:
         tz_name=settings.location.timezone,
         latitude=settings.location.latitude,
         longitude=settings.location.longitude,
-        timeout_s=float(opts.get("timeout_s", 20.0)),
+        timeout_s=float(opts.get("timeout_s", 45.0)),
     )

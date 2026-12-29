@@ -60,10 +60,11 @@ class FallbackPriceProvider:
             )
         except Exception as exc:
             primary_err = exc
+            err_desc = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
             logger.warning(
                 "Primary price provider %r failed (%s); trying fallback %r",
                 self.primary_name,
-                exc,
+                err_desc,
                 self.fallback_name,
             )
 
@@ -92,17 +93,23 @@ class FallbackPriceProvider:
                 )
                 return fb_slots, fb_tmrw
         except Exception as fb_exc:
+            fb_desc = f"{type(fb_exc).__name__}: {fb_exc}" if str(fb_exc) else type(fb_exc).__name__
             if primary_slots:
                 logger.warning(
                     "Fallback price provider %r failed (%s); keeping %d slots from %r",
                     self.fallback_name,
-                    fb_exc,
+                    fb_desc,
                     len(primary_slots),
                     self.primary_name,
                 )
                 return primary_slots, primary_tmrw
+            p_desc = (
+                f"{type(primary_err).__name__}: {primary_err}"
+                if (primary_err is not None and str(primary_err))
+                else (type(primary_err).__name__ if primary_err is not None else "empty")
+            )
             raise RuntimeError(
-                f"Both primary ({self.primary_name}: {primary_err}) and fallback ({self.fallback_name}: {fb_exc}) price providers failed"
+                f"Both primary ({self.primary_name}: {p_desc}) and fallback ({self.fallback_name}: {fb_desc}) price providers failed"
             ) from fb_exc
 
         if primary_slots:
