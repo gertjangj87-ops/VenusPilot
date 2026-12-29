@@ -58,7 +58,16 @@ async def _cmd_probe_modbus(
             f"Connecting to Marstek Venus E 3.0 at {settings.modbus.host}:{settings.modbus.port} "
             f"(unit={settings.modbus.unit_id})..."
         )
-        tel = await driver.poll()
+        try:
+            tel = await driver.poll()
+        except Exception as exc:
+            print(
+                f"\n[ERROR] Modbus TCP poll failed ({exc}).\n"
+                "  Hint: Marstek Venus E 3.0 allows ONLY ONE active TCP client on port 502 and requires wired Ethernet.\n"
+                "  If the live `venuspilot` container (or Home Assistant / evcc) is running, pause it first:\n"
+                "    docker compose stop venuspilot"
+            )
+            return 1
         async with driver._lock:
             await driver._ensure_connected()
             raw_energy = await driver._read_regs(REG_TOTAL_CHARGE_KWH, 4)
@@ -153,8 +162,11 @@ async def _cmd_probe_modbus(
                 async with driver._lock:
                     await driver._ensure_connected()
                     await driver._write_reg(REG_FORCE_MODE, FORCE_MODE_STOP)
+                    await driver._inter_request_pause()
                     await driver._write_reg(REG_RS485_CONTROL, RS485_DISABLE)
+                    await driver._inter_request_pause()
                     await driver._write_reg(REG_USER_WORK_MODE, WORK_MODE_SELF_CONSUMPTION)
+                    await driver._inter_request_pause()
                     await driver._write_reg(REG_MAX_DISCHARGE_W, 0)
                 await asyncio.sleep(3.0)
                 check = await driver.poll()
@@ -174,9 +186,12 @@ async def _cmd_probe_modbus(
                 async with driver._lock:
                     await driver._ensure_connected()
                     await driver._write_reg(REG_MAX_DISCHARGE_W, orig_max_dis)
+                    await driver._inter_request_pause()
                     await driver._write_reg(REG_USER_WORK_MODE, orig_work)
+                    await driver._inter_request_pause()
                     await driver._write_reg(REG_RS485_CONTROL, orig_rs485)
                     if orig_force != FORCE_MODE_STOP and orig_rs485 == RS485_ENABLE:
+                        await driver._inter_request_pause()
                         await driver._write_reg(REG_FORCE_MODE, orig_force)
 
         if test_charge_order:
@@ -194,8 +209,11 @@ async def _cmd_probe_modbus(
                 async with driver._lock:
                     await driver._ensure_connected()
                     await driver._write_reg(REG_RS485_CONTROL, RS485_ENABLE)
+                    await driver._inter_request_pause()
                     await driver._write_reg(REG_FORCE_CHARGE_W, 100)
+                    await driver._inter_request_pause()
                     await driver._write_reg(REG_TARGET_SOC, safe_target_soc)
+                    await driver._inter_request_pause()
                     await driver._write_reg(REG_FORCE_MODE, FORCE_MODE_CHARGE)
                 await asyncio.sleep(3.0)
                 chk_a = await driver.poll()
@@ -211,10 +229,15 @@ async def _cmd_probe_modbus(
                     async with driver._lock:
                         await driver._ensure_connected()
                         await driver._write_reg(REG_FORCE_MODE, FORCE_MODE_STOP)
+                        await driver._inter_request_pause()
                         await driver._write_reg(REG_RS485_CONTROL, RS485_DISABLE)
+                        await driver._inter_request_pause()
                         await driver._write_reg(REG_FORCE_CHARGE_W, 100)
+                        await driver._inter_request_pause()
                         await driver._write_reg(REG_TARGET_SOC, safe_target_soc)
+                        await driver._inter_request_pause()
                         await driver._write_reg(REG_FORCE_MODE, FORCE_MODE_CHARGE)
+                        await driver._inter_request_pause()
                         await driver._write_reg(REG_RS485_CONTROL, RS485_ENABLE)
                     await asyncio.sleep(3.0)
                     chk_b = await driver.poll()
@@ -231,10 +254,14 @@ async def _cmd_probe_modbus(
                 async with driver._lock:
                     await driver._ensure_connected()
                     await driver._write_reg(REG_FORCE_MODE, FORCE_MODE_STOP)
+                    await driver._inter_request_pause()
                     await driver._write_reg(REG_TARGET_SOC, orig_target)
+                    await driver._inter_request_pause()
                     await driver._write_reg(REG_FORCE_CHARGE_W, orig_chg_w)
+                    await driver._inter_request_pause()
                     await driver._write_reg(REG_RS485_CONTROL, orig_rs485)
                     if orig_force != FORCE_MODE_STOP and orig_rs485 == RS485_ENABLE:
+                        await driver._inter_request_pause()
                         await driver._write_reg(REG_FORCE_MODE, orig_force)
 
         return 0

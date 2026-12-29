@@ -1,14 +1,14 @@
 """Module 4: Marstek Venus E 3.0 Modbus TCP driver & safety watchdog.
 
 Key safety guarantees:
-- Single TCP connection (:502) protected by an `asyncio.Lock`.
-- Shadow Mode (`dry_run=True` default): full polling, zero register writes.
-- Write-on-change only (minimizes flash/EEPROM wear).
-- Strict CHARGE write sequence: `42020` (power) and `42011` (TARGET_SOC) ALWAYS
-  written first; `42000` (0x55AA) / `42010=1` order configurable (`probe-modbus` verified).
-- Read-back verification (trust, but verify) that treats automatic `42010 -> 0` reset
-  when `SoC >= target_soc` (or ~100%) as normal target completion, NOT an error.
-- BMS 0% / sudden SoC glitch filter + periodic 100% LFP balancing tracker.
+- Single TCP connection (:502) protected by an `asyncio.Lock` + hard `asyncio.wait_for` bounds.
+- Shadow Mode (`dry_run=True` default): full polling, zero register writes (tracks shadow writes separately).
+- Write-on-change with explicit EEPROM (`43000`, `44002`, `44003`) vs. RAM (`42000`–`42021`) preservation.
+- Strict Gen 3 CHARGE/EXPORT write sequence: `42000` (`0x55AA`) enabled first, `42020`/`42021` (power)
+  and `42011` (`TARGET_SOC`) written before `42010` (`FORCE_MODE`), and `42010` always re-asserted last
+  even on incremental `42011` / power updates (because Gen 3 resets `42010 -> 0` when `42011` is written).
+- Read-back verification + 60m drift/error circuit breaker across both mismatches and Modbus exceptions.
+- OTA firmware update (`35100 == 5`) write suppression, extended sentinel guards, BMS glitch filter & LFP balancing.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from typing import Any
 
 from pymodbus.client import AsyncModbusTcpClient
 
-from venuspilot.adapters.batteries.base import BatteryCapabilities
+from venuspilot.adapters.batteries.base import BatteryCapabilities, empty_modbus_stats
 from venuspilot.adapters.registry import register_battery
 from venuspilot.core.config import BatteryConfig, ModbusConfig, Settings
 from venuspilot.core.models import BatteryMode, BatteryTelemetry, NeutralStrategy
@@ -61,6 +61,21 @@ WORK_MODE_SELF_CONSUMPTION = 1
 FORCE_MODE_STOP = 0
 FORCE_MODE_CHARGE = 1
 FORCE_MODE_DISCHARGE = 2
+INVERTER_STATE_OTA = 5
+
+# Explicit hardware persistence classification (protects flash/EEPROM endurance on V144-V150)
+EEPROM_REGISTERS: frozenset[int] = frozenset({
+    REG_USER_WORK_MODE,   # 43000
+    REG_MAX_CHARGE_W,     # 44002
+    REG_MAX_DISCHARGE_W,  # 44003
+})
+RAM_REGISTERS: frozenset[int] = frozenset({
+    REG_RS485_CONTROL,     # 42000
+    REG_FORCE_MODE,        # 42010
+    REG_TARGET_SOC,        # 42011
+    REG_FORCE_CHARGE_W,    # 42020
+    REG_FORCE_DISCHARGE_W, # 42021
+})
 
 
 def _to_int16(reg: int) -> int:
@@ -81,7 +96,9 @@ _DRIFT_BACKOFF_STEPS_S: tuple[float, ...] = (30.0, 300.0, 900.0, 3600.0)
 _DRIFT_CIRCUIT_BREAKER_FAILURES = 3
 _DRIFT_CIRCUIT_COOLDOWN_S = 3600.0
 _MAX_PLAUSIBLE_AC_POWER_W = 5000
+_MIN_PLAUSIBLE_BATT_VOLTAGE_V = 10.0
 _MAX_PLAUSIBLE_BATT_VOLTAGE_V = 100.0
+_MAX_PLAUSIBLE_AC_VOLTAGE_V = 350.0
 
 
 class MarstekModbusDriver:
@@ -115,6 +132,7 @@ class MarstekModbusDriver:
         self._last_applied: ModeCommand | None = None
         self._last_attempted: ModeCommand | None = None
         self._last_verified_registers: dict[int, int] = {}
+        self._hardware_eeprom_cache: dict[int, int] = {}
         self._applying_mode: bool = False
         self._drift_detected: bool = False
         self._drift_streak: int = 0
@@ -129,13 +147,23 @@ class MarstekModbusDriver:
         self.poll_successes: int = 0
         self.poll_attempts: int = 0
         self._write_register_calls: int = 0
+        self._stats: dict[str, int] = empty_modbus_stats()
         self._sign_mismatch_warned: bool = False
+        self._last_inverter_state: int | None = None
+        self._max_seen_charge_kwh: float = 0.0
+        self._max_seen_discharge_kwh: float = 0.0
 
     def consume_write_register_calls(self) -> int:
         """Return and reset count of real Modbus `write_register` calls since last consume."""
         count = self._write_register_calls
         self._write_register_calls = 0
         return count
+
+    def consume_modbus_stats(self) -> dict[str, int]:
+        """Return and reset granular Modbus write (EEPROM vs. RAM vs. shadow) & error counters."""
+        snap = dict(self._stats)
+        self._stats = empty_modbus_stats()
+        return snap
 
     @property
     def is_configured(self) -> bool:
@@ -155,8 +183,19 @@ class MarstekModbusDriver:
         """True if AC power register (30006) sign contradicted inverter_state (35100) on last poll."""
         return self._sign_mismatch_warned
 
+    @property
+    def ota_active(self) -> bool:
+        """True if inverter register 35100 reported OTA firmware update (5) on the last poll."""
+        return self._last_inverter_state == INVERTER_STATE_OTA
+
+    @property
+    def _op_timeout_s(self) -> float:
+        """Hard asyncio timeout upper bound so `_lock` can never hang on a wedged TCP stream (DRV-04)."""
+        return max(0.5, float(self.cfg.timeout_s) + 0.5)
+
     def invalidate_verified_registers(self) -> None:
         self._last_verified_registers.clear()
+        self._hardware_eeprom_cache.clear()
 
     def reset_drift_circuit_breaker(self) -> None:
         """Reset drift recovery backoff & circuit breaker (new command, clean poll, or override)."""
@@ -182,6 +221,8 @@ class MarstekModbusDriver:
         return flag
 
     def _safe_close_client(self) -> None:
+        self._last_verified_registers.clear()
+        self._hardware_eeprom_cache.clear()
         if self._client is not None:
             try:
                 self._client.close()
@@ -220,6 +261,7 @@ class MarstekModbusDriver:
     async def close(self) -> None:
         async with self._lock:
             self._last_verified_registers.clear()
+            self._hardware_eeprom_cache.clear()
             if self._client is not None and getattr(self._client, "connected", False):
                 self._safe_close_client()
 
@@ -235,7 +277,8 @@ class MarstekModbusDriver:
         if not getattr(self._client, "connected", False):
             # Clear cached register state on reconnect so full sequence is re-written cleanly
             self._last_verified_registers.clear()
-            ok = await self._client.connect()
+            self._hardware_eeprom_cache.clear()
+            ok = await asyncio.wait_for(self._client.connect(), timeout=self._op_timeout_s)
             if not ok:
                 self._safe_close_client()
                 raise ConnectionError(
@@ -244,24 +287,38 @@ class MarstekModbusDriver:
             self._configure_tcp_keepalive()
 
     async def _read_regs(self, address: int, count: int) -> list[int]:
-        resp = await self._client.read_holding_registers(
-            address=address,
-            count=count,
-            device_id=self.cfg.unit_id,
+        resp = await asyncio.wait_for(
+            self._client.read_holding_registers(
+                address=address,
+                count=count,
+                device_id=self.cfg.unit_id,
+            ),
+            timeout=self._op_timeout_s,
         )
         if resp is None or resp.isError():
             raise IOError(f"Modbus read error at reg {address} (count={count}): {resp}")
         return list(resp.registers)
 
     async def _write_reg(self, address: int, value: int) -> None:
+        ival = int(value)
+        if not (0 <= ival <= 0xFFFF):
+            raise ValueError(f"Modbus register {address} value out of uint16 range [0, 65535]: {value}")
         self._write_register_calls += 1
-        resp = await self._client.write_register(
-            address=address,
-            value=int(value),
-            device_id=self.cfg.unit_id,
+        self._stats["writes"] += 1
+        if address in EEPROM_REGISTERS:
+            self._stats["eeprom_writes"] += 1
+        else:
+            self._stats["ram_writes"] += 1
+        resp = await asyncio.wait_for(
+            self._client.write_register(
+                address=address,
+                value=ival,
+                device_id=self.cfg.unit_id,
+            ),
+            timeout=self._op_timeout_s,
         )
         if resp is None or resp.isError():
-            raise IOError(f"Modbus write error at reg {address} value={value}: {resp}")
+            raise IOError(f"Modbus write error at reg {address} value={ival}: {resp}")
 
     async def _read_soc_raw_pct(self) -> float:
         """Read raw SoC (%) using configured Gen 3 (`34002 * 0.1%`) or legacy (`32104 * 1%`) register."""
@@ -313,10 +370,12 @@ class MarstekModbusDriver:
                 work_mode = (await self._read_regs(REG_USER_WORK_MODE, 1))[0]
                 await self._inter_request_pause()
                 limit_block = await self._read_regs(REG_MAX_CHARGE_W, 2)       # 44002..44003
-            except Exception:
-                if self._first_failure_mono is None:
-                    self._first_failure_mono = ts_mono
-                # Force reconnect on next attempt
+            except BaseException as exc:
+                if isinstance(exc, Exception):
+                    self._stats["poll_errors"] += 1
+                    if self._first_failure_mono is None:
+                        self._first_failure_mono = ts_mono
+                # Force reconnect & clear caches on next attempt (incl. CancelledError)
                 self._safe_close_client()
                 raise
 
@@ -329,21 +388,63 @@ class MarstekModbusDriver:
         if self.cfg.ac_power_invert_sign:
             ac_w = -ac_w
 
-        # Plausibility sentinel guard (e.g. rejects 0x8000_0000 = -2147483648 W or corrupt batt_v)
-        if abs(ac_w) > _MAX_PLAUSIBLE_AC_POWER_W or not (0.0 <= batt_v <= _MAX_PLAUSIBLE_BATT_VOLTAGE_V):
+        total_chg = round(_to_uint32(energy_block[0], energy_block[1]) * 0.01, 2)
+        total_dis = round(_to_uint32(energy_block[2], energy_block[3]) * 0.01, 2)
+        counter_drop_glitch = (
+            (self._max_seen_charge_kwh > 1.0 or self._max_seen_discharge_kwh > 1.0)
+            and total_chg == 0.0
+            and total_dis == 0.0
+        )
+
+        # Plausibility sentinel guard (DRV-06: rejects dead BMS 0.0V, >100V, DC/AC int16 sentinels, >350V AC, zeroed counters)
+        if (
+            abs(ac_w) > _MAX_PLAUSIBLE_AC_POWER_W
+            or abs(batt_dc_w) > _MAX_PLAUSIBLE_AC_POWER_W
+            or not (_MIN_PLAUSIBLE_BATT_VOLTAGE_V <= batt_v <= _MAX_PLAUSIBLE_BATT_VOLTAGE_V)
+            or not (0.0 <= ac_v <= _MAX_PLAUSIBLE_AC_VOLTAGE_V)
+            or counter_drop_glitch
+        ):
+            self._stats["poll_errors"] += 1
             if self._first_failure_mono is None:
                 self._first_failure_mono = ts_mono
             logger.warning(
-                "Rejecting implausible Modbus sentinel telemetry (ac_power_w=%d, batt_v=%.2f V)",
+                "Rejecting implausible Modbus sentinel telemetry "
+                "(ac_power_w=%d, dc_power_w=%d, batt_v=%.2f V, ac_v=%.1f V, chg=%.2f, dis=%.2f)",
                 ac_w,
+                batt_dc_w,
                 batt_v,
+                ac_v,
+                total_chg,
+                total_dis,
             )
             raise ValueError(
-                f"Implausible Modbus telemetry sentinel (ac_power_w={ac_w}, batt_v={batt_v})"
+                f"Implausible Modbus telemetry sentinel (ac_power_w={ac_w}, dc_power_w={batt_dc_w}, "
+                f"batt_v={batt_v}, ac_v={ac_v}, total_chg={total_chg}, total_dis={total_dis})"
             )
 
         self.poll_successes += 1
         self._first_failure_mono = None
+        self._max_seen_charge_kwh = max(self._max_seen_charge_kwh, total_chg)
+        self._max_seen_discharge_kwh = max(self._max_seen_discharge_kwh, total_dis)
+
+        prev_inv_state = self._last_inverter_state
+        self._last_inverter_state = inv_state
+        if inv_state == INVERTER_STATE_OTA:
+            if prev_inv_state != INVERTER_STATE_OTA:
+                logger.warning(
+                    "Marstek inverter reported OTA firmware update in progress (reg 35100=5); "
+                    "pausing Modbus register writes and drift checks until OTA finishes",
+                    extra={"event": "inverter_ota_active"},
+                )
+        elif prev_inv_state == INVERTER_STATE_OTA:
+            logger.info(
+                "Marstek inverter exited OTA state (reg 35100=%d); clearing verified cache to re-sync",
+                inv_state,
+                extra={"event": "inverter_ota_complete"},
+            )
+            self._last_verified_registers.clear()
+            self._hardware_eeprom_cache.clear()
+
         soc_filtered = self.soc_filter.filter(soc_raw)
 
         # Sign-convention guard: inverter_state 35100 (2=charge, 3=discharge) vs AC power 30006
@@ -366,9 +467,6 @@ class MarstekModbusDriver:
         elif (inv_state == 2 and ac_w > 100) or (inv_state == 3 and ac_w < -100):
             self._sign_mismatch_warned = False
 
-        total_chg = round(_to_uint32(energy_block[0], energy_block[1]) * 0.01, 2)
-        total_dis = round(_to_uint32(energy_block[2], energy_block[3]) * 0.01, 2)
-
         polled_ctrl = {
             REG_RS485_CONTROL: rs485_ctrl,
             REG_FORCE_MODE: force_block[0],
@@ -378,6 +476,9 @@ class MarstekModbusDriver:
             REG_USER_WORK_MODE: work_mode,
             REG_MAX_CHARGE_W: limit_block[0],
             REG_MAX_DISCHARGE_W: limit_block[1],
+        }
+        self._hardware_eeprom_cache = {
+            addr: val for addr, val in polled_ctrl.items() if addr in EEPROM_REGISTERS
         }
         self._reconcile_polled_registers(polled_ctrl, soc_filtered=soc_filtered, now_mono=ts_mono)
 
@@ -420,8 +521,8 @@ class MarstekModbusDriver:
         now_mono: float | None = None,
     ) -> None:
         """Seed cold-start register cache and detect external drift with backoff & circuit breaker."""
-        # Do NOT flag our own in-progress mode transition during the 3s read-back delay!
-        if self._applying_mode:
+        # Do NOT flag our own in-progress mode transition during the 3s read-back delay or during OTA (DRV-05)!
+        if self._applying_mode or self._last_inverter_state == INVERTER_STATE_OTA:
             return
 
         if not self._last_verified_registers and self._last_applied is None:
@@ -483,6 +584,7 @@ class MarstekModbusDriver:
             return
 
         # Register drift detected: clear cache, but gate recovery writes via circuit breaker + backoff
+        self._stats["drift_events"] += 1
         self._last_verified_registers.clear()
         if self._drift_circuit_open:
             opened = self._drift_circuit_opened_mono or 0.0
@@ -778,7 +880,9 @@ class MarstekModbusDriver:
         return False, "unknown mode"
 
     def _is_target_cutoff_satisfied(self, cmd: ModeCommand, full_writes: list[tuple[int, int]]) -> bool:
-        """MOD-02: Avoid re-writing 42010=1/2 every 15m after firmware auto-stopped at target/min SoC."""
+        """MOD-02 & DRV-07: Avoid re-writing 42010=1/2 every 15m after firmware auto-stopped at target/min SoC,
+        even when 2-tier power (`42020`/`42021`) shifts slightly on the next quarter while target_soc is unchanged.
+        """
         if not self._last_verified_registers:
             return False
         if self._last_verified_registers.get(REG_FORCE_MODE) != FORCE_MODE_STOP:
@@ -786,10 +890,11 @@ class MarstekModbusDriver:
         soc = self.soc_filter.last_valid_soc
         if soc is None:
             return False
+        ignored_addrs = {REG_FORCE_MODE, REG_FORCE_CHARGE_W, REG_FORCE_DISCHARGE_W}
         non_force_match = all(
             self._last_verified_registers.get(addr) == val
             for addr, val in full_writes
-            if addr != REG_FORCE_MODE
+            if addr not in ignored_addrs
         )
         if not non_force_match:
             return False
@@ -804,6 +909,63 @@ class MarstekModbusDriver:
         if cmd.mode == BatteryMode.EXPORT:
             return soc <= (exp_soc + 1.0)
         return False
+
+    def _compute_pending_writes(
+        self,
+        cmd: ModeCommand,
+        full_writes: list[tuple[int, int]],
+        *,
+        force: bool,
+        is_retry: bool = False,
+    ) -> list[tuple[int, int]]:
+        """Compute minimal ordered register writes preserving EEPROM and re-asserting 42010 last (DRV-01 & DRV-02)."""
+        if force:
+            return list(full_writes)
+
+        # Normal incremental write-on-change when verified cache is populated
+        if not is_retry and self._last_verified_registers:
+            diff_addrs = {
+                addr for addr, val in full_writes if self._last_verified_registers.get(addr) != val
+            }
+            if not diff_addrs:
+                return []
+            # DRV-01: Writing 42011 (target SoC) on Gen 3 resets 42010 -> 0 in firmware.
+            # Whenever 42000/42011/42020/42021 changes in CHARGE or EXPORT, re-assert 42010 last!
+            if cmd.mode in {BatteryMode.CHARGE, BatteryMode.EXPORT} and (
+                diff_addrs
+                & {REG_RS485_CONTROL, REG_TARGET_SOC, REG_FORCE_CHARGE_W, REG_FORCE_DISCHARGE_W}
+            ):
+                diff_addrs.add(REG_FORCE_MODE)
+            return [(addr, val) for addr, val in full_writes if addr in diff_addrs]
+
+        # Drift recovery (`_last_verified_registers` cleared after poll) or read-back retry (`is_retry=True`):
+        # DRV-02: Rewrite all RAM registers in sequence, but skip EEPROM registers already confirmed equal on hardware!
+        if self._hardware_eeprom_cache:
+            return [
+                (addr, val)
+                for addr, val in full_writes
+                if not (addr in EEPROM_REGISTERS and self._hardware_eeprom_cache.get(addr) == val)
+            ]
+
+        return list(full_writes)
+
+    def _record_apply_failure(self, cmd: ModeCommand, *, ts_mono: float, detail: str) -> None:
+        """Advance backoff & trip 60m circuit breaker at 3 consecutive failures (read-back OR IO/timeout; DRV-03)."""
+        self._drift_consecutive_failures += 1
+        backoff_idx = min(self._drift_consecutive_failures - 1, len(_DRIFT_BACKOFF_STEPS_S) - 1)
+        self._drift_next_retry_mono = ts_mono + _DRIFT_BACKOFF_STEPS_S[backoff_idx]
+        if self._drift_consecutive_failures >= _DRIFT_CIRCUIT_BREAKER_FAILURES:
+            if not self._drift_circuit_open:
+                self._drift_circuit_alert_pending = True
+                logger.critical(
+                    "Modbus drift circuit breaker OPEN after %d consecutive apply failures for %s "
+                    "(%s); halting recovery writes for 60m to protect flash/EEPROM",
+                    self._drift_consecutive_failures,
+                    cmd.mode.value,
+                    detail,
+                )
+            self._drift_circuit_open = True
+            self._drift_circuit_opened_mono = ts_mono
 
     async def apply_mode(
         self,
@@ -828,6 +990,14 @@ class MarstekModbusDriver:
         force: bool = False,
         now_mono: float | None = None,
     ) -> tuple[bool, bool]:
+        # DRV-05: Never write holding/EEPROM registers while inverter reports OTA firmware update (35100 == 5)
+        if not self.cfg.dry_run and self._last_inverter_state == INVERTER_STATE_OTA:
+            logger.warning(
+                "Deferring Modbus apply_mode(%s) while inverter OTA firmware update is active (reg 35100=5)",
+                cmd.mode.value,
+            )
+            return False, False
+
         # MOD-03 & M3: Reset drift circuit breaker ONLY when forced OR on a genuine mode change
         # (NOT on a 1% target_soc_pct shift for the same failing mode!).
         if force or (self._last_attempted is not None and cmd.mode != self._last_attempted.mode):
@@ -837,7 +1007,10 @@ class MarstekModbusDriver:
         cache_matches_all = bool(self._last_verified_registers) and all(
             self._last_verified_registers.get(addr) == val for addr, val in full_writes
         )
-        if not force and (cache_matches_all or (self._last_applied == cmd and self._is_target_cutoff_satisfied(cmd, full_writes))):
+        same_active_mode = self._last_applied is not None and self._last_applied.mode == cmd.mode
+        if not force and (
+            cache_matches_all or (same_active_mode and self._is_target_cutoff_satisfied(cmd, full_writes))
+        ):
             self._last_attempted = cmd
             self._last_applied = cmd
             return True, False
@@ -860,18 +1033,11 @@ class MarstekModbusDriver:
         self._last_attempted = cmd
 
         if self.cfg.dry_run:
-            pending = (
-                full_writes
-                if (force or not self._last_verified_registers)
-                else [
-                    (addr, val)
-                    for addr, val in full_writes
-                    if self._last_verified_registers.get(addr) != val
-                ]
-            )
+            pending = self._compute_pending_writes(cmd, full_writes, force=force, is_retry=False)
             if not pending:
                 self._last_applied = cmd
                 return True, False
+            self._stats["shadow_writes"] += len(pending)
             reg_str = ", ".join(f"{addr}={val}" for addr, val in pending)
             reason_suffix = f" | reason='{cmd.reason}'" if cmd.reason else ""
             logged_pwr_w = (
@@ -911,15 +1077,12 @@ class MarstekModbusDriver:
                 async with self._lock:
                     try:
                         await self._ensure_connected()
-                        # Re-evaluate pending registers AFTER `_ensure_connected()` (which clears cache on reconnect!)
-                        pending = (
-                            full_writes
-                            if (force or attempt > 1 or not self._last_verified_registers)
-                            else [
-                                (addr, val)
-                                for addr, val in full_writes
-                                if self._last_verified_registers.get(addr) != val
-                            ]
+                        # Re-evaluate pending registers AFTER `_ensure_connected()` (which clears caches on reconnect!)
+                        pending = self._compute_pending_writes(
+                            cmd,
+                            full_writes,
+                            force=force,
+                            is_retry=(attempt > 1),
                         )
                         if not pending:
                             self._last_applied = cmd
@@ -929,8 +1092,13 @@ class MarstekModbusDriver:
                                 await self._inter_request_pause()
                             await self._write_reg(addr, val)
                         did_write_any = True
-                    except Exception:
+                    except BaseException as exc:
                         self._safe_close_client()
+                        if isinstance(exc, Exception):
+                            self._stats["write_errors"] += 1
+                            if self._first_failure_mono is None:
+                                self._first_failure_mono = ts_mono
+                            self._record_apply_failure(cmd, ts_mono=ts_mono, detail=str(exc))
                         raise
 
                 if self.cfg.readback_delay_s > 0:
@@ -951,9 +1119,21 @@ class MarstekModbusDriver:
                         work_mode = (await self._read_regs(REG_USER_WORK_MODE, 1))[0]
                         await self._inter_request_pause()
                         limit_block = await self._read_regs(REG_MAX_CHARGE_W, 2)
-                    except Exception:
+                    except BaseException as exc:
                         self._safe_close_client()
+                        if isinstance(exc, Exception):
+                            self._stats["readback_errors"] += 1
+                            if self._first_failure_mono is None:
+                                self._first_failure_mono = ts_mono
+                            self._record_apply_failure(cmd, ts_mono=ts_mono, detail=str(exc))
                         raise
+
+                # Update hardware EEPROM truth from actual read-back so retries spare matching EEPROM registers (DRV-02)
+                self._hardware_eeprom_cache = {
+                    REG_USER_WORK_MODE: work_mode,
+                    REG_MAX_CHARGE_W: limit_block[0],
+                    REG_MAX_DISCHARGE_W: limit_block[1],
+                }
 
                 if 0.0 <= soc_raw <= 100.0:
                     verify_soc: float | None = self.soc_filter.filter(soc_raw)
@@ -1009,7 +1189,8 @@ class MarstekModbusDriver:
                     )
                     return True, did_write_any
 
-                # Clear verified cache on read-back mismatch so retry writes the complete sequence
+                # Clear verified cache on read-back mismatch (preserving _hardware_eeprom_cache for matching EEPROM regs)
+                self._stats["readback_errors"] += 1
                 self._last_verified_registers.clear()
                 logger.warning(
                     "Modbus read-back mismatch for %s (attempt %d/%d): %s",
@@ -1020,21 +1201,7 @@ class MarstekModbusDriver:
                 )
 
             # All read-back retries failed: advance exponential backoff & trip circuit breaker at 3 failures
-            self._drift_consecutive_failures += 1
-            backoff_idx = min(self._drift_consecutive_failures - 1, len(_DRIFT_BACKOFF_STEPS_S) - 1)
-            self._drift_next_retry_mono = ts_mono + _DRIFT_BACKOFF_STEPS_S[backoff_idx]
-            if self._drift_consecutive_failures >= _DRIFT_CIRCUIT_BREAKER_FAILURES:
-                if not self._drift_circuit_open:
-                    self._drift_circuit_alert_pending = True
-                    logger.critical(
-                        "Modbus drift circuit breaker OPEN after %d consecutive read-back failures for %s "
-                        "(%s); halting recovery writes for 60m to protect flash/EEPROM",
-                        self._drift_consecutive_failures,
-                        cmd.mode.value,
-                        last_detail,
-                    )
-                self._drift_circuit_open = True
-                self._drift_circuit_opened_mono = ts_mono
+            self._record_apply_failure(cmd, ts_mono=ts_mono, detail=last_detail)
             logger.error(
                 "Modbus read-back verification FAILED for %s after %d attempts: %s",
                 cmd.mode.value,

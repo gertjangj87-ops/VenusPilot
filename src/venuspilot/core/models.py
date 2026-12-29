@@ -238,5 +238,8 @@ class DailySummary:
     modbus_uptime_pct: float
     balanced_full: bool
     modbus_writes: int = 0
+    modbus_eeprom_writes: int = 0
+    modbus_shadow_writes: int = 0
+    modbus_errors: int = 0
     bms_glitches: int = 0
     p1_stale_seconds: int = 0
