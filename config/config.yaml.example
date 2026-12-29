@@ -1,199 +1,114 @@
 # ==============================================================================
-# VenusPilot configuration (copy to config/config.yaml)
-# Secrets and host overrides from `.env` override these values automatically.
+# VenusPilot configuration (copy to `config/config.yaml`)
 #
-# GEOGRAPHIC SCOPE — NETHERLANDS DEFAULTS:
-# Built-in defaults target the Netherlands (2027 dynamic tariffs without net
-# metering, EnergyZero NL 15m EPEX SPOT, DSMR P1 smart meter, Europe/Amsterdam).
-# Outside the Netherlands, electricity taxes, VAT, export rules, capacity/peak
-# tariffs, and bidding-zone prices differ — adapt `location`, `prices`, and
-# select or contribute matching adapters under `src/venuspilot/adapters/`.
+# Defaults target the Netherlands (2027 dynamic tariffs without net metering,
+# DSMR P1 smart meter, Europe/Amsterdam). Secrets & DRY_RUN live in `.env`.
 #
-# Run `python -m venuspilot.cli list-adapters` to see all available adapters.
+# Tip: Only adjust the sections marked [FILL IN]. Everything marked [DEFAULT]
+# is already tuned and self-calibrates automatically — best left untouched.
+# Run `python -m venuspilot.cli list-adapters` to list all built-in adapters.
 # ==============================================================================
 
+# 1. Location [FILL IN] — used for solar irradiance, daylight Zonnebonus & timezone
 location:
   latitude: 52.10
   longitude: 5.10
   timezone: "Europe/Amsterdam"
 
-# 1. Home Battery Adapter (`adapters/batteries/`)
+# 2. Home Battery [FILL IN: type, power limits & driver.host]
 battery:
-  type: "marstek_venus_e3"       # Built-in: "marstek_venus_e3" | "simulator"
-  # Nameplate vs. usable AC-dischargeable capacity across [min_soc_pct, max_soc_pct]
-  nominal_capacity_kwh: 5.12
-  usable_capacity_kwh: 4.10      # AC-dischargeable kWh across [min_soc_pct, max_soc_pct] (~4.10 at 15%; ~3.83 at 20%)
-  min_soc_pct: 15.0              # Recommended 15% indoors (~14h standby buffer above 12% V3 floor); 20% in unheated winter garage
+  type: "marstek_venus_e3"       # "marstek_venus_e3" (physical) | "simulator" (virtual twin)
+  nominal_capacity_kwh: 5.12     # Nameplate DC capacity (Marstek Venus E 3.0 = 5.12 kWh)
+  usable_capacity_kwh: 4.10      # AC-dischargeable kWh across [min_soc, max_soc]; self-calibrates over time
+  min_soc_pct: 15.0              # 15% indoors (~14h buffer above 12% V3 floor); 20% in unheated winter garage
   max_soc_pct: 100.0
-  # Separate charge/discharge power limits (Watts, rounded in `power_step_w` steps)
-  max_charge_w: 800
-  max_discharge_w: 800
-  # Optional 2-tier efficiency (high tier auto-disables when low_tier_w >= max_*_w, e.g. 800 W plug-in)
+  max_charge_w: 800              # 800 W on standard wall socket; up to 2500 W on dedicated 16A circuit
+  max_discharge_w: 800           # 800 W on standard wall socket; e.g. 1200–2500 W on dedicated 16A circuit
+  # 2-tier efficiency [DEFAULT] — auto-disabled when low_tier_w >= max_*_w (e.g. 800 W)
   charge_low_tier_w: 1500
-  charge_high_tier_rte_penalty: 0.03     # Extra RTE loss above charge_low_tier_w (0.0 = single-tier)
+  charge_high_tier_rte_penalty: 0.03
   discharge_low_tier_w: 1500
-  discharge_high_tier_rte_penalty: 0.03  # Extra RTE loss above discharge_low_tier_w (0.0 = single-tier)
-  # Wear cost per DISCHARGED kWh (€/kWh). Default 0.02 reflects calendar-life-limited LFP;
-  # compare 0.02 vs 0.03 or 0.06 on your own history via `cli.py regret --deg 0.03`.
-  degradation_eur_per_kwh: 0.02
-  power_step_w: 50
-  # Driver-specific settings (for `marstek_venus_e3` over Modbus TCP :502)
+  discharge_high_tier_rte_penalty: 0.03
+  degradation_eur_per_kwh: 0.02  # [DEFAULT] LFP wear cost per discharged kWh (€/kWh)
   driver:
-    host: ""                     # e.g. "192.168.1.50" — leave empty for pre-hardware standby
-    port: 502
-    unit_id: 1
-    soc_register_mode: "gen3_34002"  # "gen3_34002" (34002 * 0.1%, V144+) | "legacy_32104" (32104 * 1%)
-    timeout_s: 2.0
-    retries: 0
-    inter_request_delay_ms: 50
-    poll_interval_s: 30
-    dry_run: true                # Shadow Mode ON by default (zero battery writes)
-    # "max_discharge_zero": Self-Consumption (43000=1) with 44003=0 (still absorbs PV)
-    # "force_standby": Fallback via Force Mode 42010=0 if firmware ignores 44003=0
-    neutral_strategy: "max_discharge_zero"
-    enable_rs485_before_force_mode: true
-    ac_power_invert_sign: false
-    readback_delay_s: 3.0
-    readback_retries: 3
-    outage_alert_after_s: 180
-    soc_glitch_max_jump_pct: 15.0
-    soc_glitch_confirm_reads: 3
-    # Periodic 100% LFP cell balancing
-    balance_soft_days: 7
-    balance_hard_days: 14
-    balance_taper_w: 50
-    balance_taper_minutes: 10
-    balance_timeout_minutes: 120
+    host: ""                     # [FILL IN] Battery LAN IP (e.g. "192.168.1.50"); empty = pre-hardware standby
+    port: 502                    # [DEFAULT] Modbus TCP port
+    unit_id: 1                   # [DEFAULT] Modbus unit ID
+    soc_register_mode: "gen3_34002"        # [DEFAULT] "gen3_34002" (0.1%, V144+) | "legacy_32104" (1%)
+    neutral_strategy: "max_discharge_zero" # [DEFAULT] "max_discharge_zero" (absorbs PV) | "force_standby"
+    poll_interval_s: 30          # [DEFAULT] Telemetry poll interval (seconds)
+    balance_soft_days: 7         # [DEFAULT] Prefer opportunistic 100% LFP balance after 7 days
+    balance_hard_days: 14        # [DEFAULT] Force 100% LFP balance after 14 days
 
-# 2. Electricity Prices & Tariff Formula (`adapters/prices/`)
-# Default formula: Dutch 2027 Zonneplan dynamic tariff (no net metering)
-#   Buy    = (1 + vat_rate) * spot + buy_markup_eur_kwh + energy_tax_eur_kwh
-#   Export = (spot + sell_bonus_eur_kwh) * sell_bonus_multiplier during daylight when > 0
-#            (Zonnebonus 2027); bare `spot` outside daylight or when `spot + bonus <= 0`.
+# 3. Electricity Prices & Tariffs [FILL IN: provider & contract tariff]
 prices:
-  type: "energyzero_nl"          # Built-in: "energyzero_nl" (zero-config NL) | "entsoe" (official pan-EU A44, needs ENTSOE_API_KEY)
-  fallback_type: null            # Optional backup provider, e.g. "energyzero_nl" when type="entsoe"
+  type: "energyzero_nl"          # "energyzero_nl" (zero-config NL) | "entsoe" (official pan-EU, needs ENTSOE_API_KEY)
+  fallback_type: null            # Optional backup, e.g. "energyzero_nl" when type="entsoe"
   options:
-    bidding_zone: "NL"           # Used by "entsoe" (NL, DE_LU, BE, FR, AT, DK_1, DK_2, SE_1..4, ES, PT, ...)
+    bidding_zone: "NL"           # Used by "entsoe" (NL, DE_LU, BE, FR, AT, DK_1, ES, ...)
   tariff:
     type: "nl_dynamic_2027"      # "nl_dynamic_2027" | "fixed" | "passthrough"
     vat_rate: 0.21
-    buy_markup_eur_kwh: 0.0200   # Purchasing fee incl. VAT
-    energy_tax_eur_kwh: 0.1065   # Energy tax incl. VAT (Belastingplan 2027)
-    sell_bonus_eur_kwh: 0.0200   # Zonnebonus base addition (check 0.01653 if excl. VAT on invoice)
-    sell_bonus_multiplier: 1.10  # Zonnebonus +10% daylight multiplier
-    sell_bonus_daylight_only: true   # Only between astronomical sunrise & sunset
-    sell_bonus_positive_only: true   # Disabled when `spot + sell_bonus_eur_kwh <= 0`
-  # Optional ML forecast tail (b3nn0/EpexPredictor) appended strictly after official EPEX slots.
-  # Enable `COMPOSE_PROFILES=...,predictor` in `.env` and set `planner.horizon_quarters: 288` (72h sweet spot).
+    buy_markup_eur_kwh: 0.0200   # Supplier purchasing fee incl. VAT
+    energy_tax_eur_kwh: 0.1065   # Energy tax incl. VAT (NL Belastingplan 2027)
+    sell_bonus_eur_kwh: 0.0200   # Export bonus on top of spot (0.0000 if none)
+    sell_bonus_multiplier: 1.10  # Daylight export multiplier (e.g. 1.10 for Zonnebonus, 1.00 if none)
+    sell_bonus_daylight_only: true
+    sell_bonus_positive_only: true
+  # Optional ML forecast tail (b3nn0/EpexPredictor). Enable `predictor` profile in `.env`
+  # and set `planner.horizon_quarters: 288` (72h sweet spot).
   forecast:
     enabled: false
-    type: "epex_predictor"
-    url: "http://epexpredictor"      # Internal Docker Compose port 80
+    url: "http://epexpredictor"  # [DEFAULT] Internal Docker Compose URL
     region: "NL"
-    hours: 72                        # 72h (288q) optimal for daily-cycle home batteries (max 168h)
-    uncertainty_eur_kwh: 0.0         # Optional extra LP margin on predicted slots (0.0 = trust model)
-    timeout_s: 10.0
+    hours: 72                    # [DEFAULT] 72h (288 quarters) optimal for daily-cycle batteries
 
-# 3. Solar Forecast Provider (`adapters/solar/`)
-# Azimuth convention (Open-Meteo): 0 = South, -90 = East, +90 = West, ±180 = North.
-# Set `type: "none"` (or `kwp: 0.0`) if you have no solar panels.
+# 4. Solar PV Forecast [FILL IN: your roof planes, or set type: "none" without panels]
+#    Azimuth (Open-Meteo): 0 = South, -90 = East, +90 = West, ±180 = North.
 solar:
-  type: "open_meteo"             # Built-in: "open_meteo" | "none"
+  type: "open_meteo"             # "open_meteo" (free, no key) | "none"
   planes:
     - name: "main_roof"
-      kwp: 4.0
-      tilt: 35.0
-      azimuth: 0.0
+      kwp: 4.0                   # Installed peak power in kWp
+      tilt: 35.0                 # Roof angle in degrees (0 = flat)
+      azimuth: 0.0               # Orientation in degrees (0 = South)
 
-# 4. Smart Meter Provider (`adapters/meters/`)
+# 5. Smart Meter [FILL IN: dongle_ws_url for your P1 meter]
 meter:
-  type: "p1_bridge_http"         # Built-in: "p1_bridge_http"
-  url: "http://p1-bridge:8081/api/p1"
-  stale_alert_after_s: 60.0
-  # Options for the standalone `p1-bridge` container (DSMR WebSocket -> HTTP JSON)
+  type: "p1_bridge_http"         # [DEFAULT] Reads standalone `p1-bridge` container
+  url: "http://p1-bridge:8081/api/p1"  # [DEFAULT] Internal Docker Compose URL
   options:
-    source_type: "homey_dongle_ws"
-    dongle_ws_url: ""            # e.g. "ws://192.168.1.60/ws" (or set P1_DONGLE_WS_URL in .env)
-    listen_host: "0.0.0.0"
-    listen_port: 8081
-    stale_after_s: 15.0
-    stale_http_mode: "503"       # "503" (fail-safe) or "zero" (HTTP 200 with 0 W)
-    max_plausible_power_w: 30000.0
+    source_type: "homey_dongle_ws"     # [DEFAULT] DSMR WebSocket source
+    dongle_ws_url: ""                  # [FILL IN] e.g. "ws://192.168.1.60/ws"
+    stale_http_mode: "503"             # [DEFAULT] "503" (fail-safe) | "zero"
 
-# 5. Strategic LP Planner & EV Safety
+# 6. LP Planner & EV Safety [DEFAULT — only adjust horizon_quarters or EV flags if needed]
 planner:
-  horizon_quarters: 144          # Up to 36h official EPEX (set 288 = 72h sweet spot with prices.forecast.enabled)
-  mode_threshold_kwh: 0.025      # Min. 25 Wh per 15 min (~100 W avg)
-  min_arbitrage_margin_eur: 0.01 # Extra safety margin on grid charging & EXPORT (not PV)
-  tie_breaker_eur_per_kwh: 0.001
-  mode_hysteresis_eur: 0.015     # Reduces HOLD <-> DISCHARGE switching noise
-  min_charge_block_quarters: 2   # Avoids isolated 15m grid-charge spikes
-  ev_release_debounce_s: 45
-  ev_max_pause_hours: 12.0
-  ev_lookahead_quarters: 8       # Block discharge for 2h (8 quarters) in LP while EV is charging (0 = slot 0 only)
-  # Set to `true` on a single-phase connection or shared circuit without dynamic EV load-balancing
-  ev_block_grid_charging: false
-  # Enable active Force Discharge grid export (EXPORT) on genuinely profitable spreads
-  allow_grid_export_arbitrage: true
+  horizon_quarters: 144          # 144 (36h official EPEX) | 288 (72h with prices.forecast.enabled)
+  min_arbitrage_margin_eur: 0.01 # [DEFAULT] Extra margin on grid charge & export
+  mode_hysteresis_eur: 0.010     # [DEFAULT] Reduces HOLD <-> DISCHARGE switching noise
+  ev_lookahead_quarters: 8       # [DEFAULT] Block discharge for 2h in LP while EV is charging
+  ev_block_grid_charging: false  # Set `true` on single-phase / shared fuse without EV load-balancing
+  allow_grid_export_arbitrage: true    # Allow forced grid export (EXPORT) on profitable spreads
 
-# 7. Self-Calibration (5 local-time blocks covering [0, 24) contiguously)
+# 7. Self-Calibration [DEFAULT — learns 24h load profile, PV multi-plane, RTE & capacity automatically]
 calibration:
-  load_profile_window_days: 7
-  load_profile_recency_half_life_days: 5.0
-  load_profile_min_day_coverage: 0.60
-  load_profile_min_days: 3
+  load_profile_window_days: 14   # [DEFAULT] 14d rolling window for 24h + weekday/weekend profile
+  pv_multiplane_enabled: true    # [DEFAULT] Auto-learns East/South/West/Flat PV weights from DNI+DHI
+  # Initial fallback blocks (used until >= 3 days of real P1 data are collected)
   load_profile_blocks:
-    - name: night
-      start_hour: 0
-      end_hour: 7
-      default_w: 400
-      min_w: 200
-      max_w: 700
-    - name: morning
-      start_hour: 7
-      end_hour: 12
-      default_w: 450
-      min_w: 200
-      max_w: 1200
-    - name: afternoon
-      start_hour: 12
-      end_hour: 17
-      default_w: 450
-      min_w: 200
-      max_w: 1500
-    - name: evening_peak
-      start_hour: 17
-      end_hour: 21
-      default_w: 600
-      min_w: 200
-      max_w: 1500
-    - name: late_evening
-      start_hour: 21
-      end_hour: 24
-      default_w: 450
-      min_w: 200
-      max_w: 1200
-  pv_factor_default: 0.85
-  pv_factor_alpha: 0.10
-  pv_factor_min: 0.50
-  pv_factor_max: 1.30
-  pv_factor_min_pred_kwh: 1.0
-  pv_factor_min_coverage: 0.80
-  rte_default: 0.80
-  rte_alpha: 0.05
-  rte_min: 0.74
-  rte_max: 0.86
-  rte_min_charged_kwh: 15.0
-  rte_min_days: 7
+    - { name: night,        start_hour: 0,  end_hour: 7,  default_w: 400, min_w: 200, max_w: 700  }
+    - { name: morning,      start_hour: 7,  end_hour: 12, default_w: 450, min_w: 200, max_w: 1200 }
+    - { name: afternoon,    start_hour: 12, end_hour: 17, default_w: 450, min_w: 200, max_w: 1500 }
+    - { name: evening_peak, start_hour: 17, end_hour: 21, default_w: 600, min_w: 200, max_w: 1500 }
+    - { name: late_evening, start_hour: 21, end_hour: 24, default_w: 450, min_w: 200, max_w: 1200 }
 
+# 8. API & Storage [DEFAULT — leave untouched for standard Docker deployments]
 api:
   host: "0.0.0.0"
   port: 8080
-  webhook_secret: ""
 
 storage:
   db_path: "/data/venuspilot.db"
   retention_days: 90
-  backup_dir: ""                 # Empty = `<db_dir>/backups`
   backup_retention_days: 7
